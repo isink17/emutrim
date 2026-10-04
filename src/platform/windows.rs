@@ -1171,12 +1171,89 @@ mod tests {
         });
     }
 
+    // Diagnostic only: documented NtQueryObject ObjectTypeInformation identifies
+    // types, never object names. The bounded handle scan must cover the full count.
+    // This ntdll interface is deliberately excluded from production and removed
+    // once first-use attribution is complete.
+    fn diagnostic_handle_types() -> HashMap<usize, String> {
+        #[repr(C)]
+        struct UnicodeString {
+            length: u16,
+            capacity: u16,
+            buffer: *const u16,
+        }
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn GetHandleInformation(handle: Handle, flags: *mut u32) -> i32;
+        }
+        #[link(name = "ntdll")]
+        extern "system" {
+            fn NtQueryObject(
+                handle: Handle,
+                class: i32,
+                info: *mut c_void,
+                size: u32,
+                returned: *mut u32,
+            ) -> i32;
+        }
+        let count = handle_count();
+        let mut types = HashMap::new();
+        for handle in (4..65536usize).step_by(4) {
+            let mut flags = 0;
+            if unsafe { GetHandleInformation(handle as Handle, &mut flags) } == 0 {
+                continue;
+            }
+            let mut storage = vec![0usize; 512];
+            let mut returned = 0;
+            assert_eq!(
+                unsafe {
+                    NtQueryObject(
+                        handle as Handle,
+                        2,
+                        storage.as_mut_ptr().cast(),
+                        std::mem::size_of_val(storage.as_slice()) as u32,
+                        &mut returned,
+                    )
+                },
+                0
+            );
+            let name = unsafe { &*storage.as_ptr().cast::<UnicodeString>() };
+            let start = name.buffer as usize;
+            let low = storage.as_ptr() as usize;
+            assert!(
+                start >= low
+                    && start + usize::from(name.length)
+                        <= low + std::mem::size_of_val(storage.as_slice())
+            );
+            assert_eq!(name.length % 2, 0);
+            let value = String::from_utf16(unsafe {
+                std::slice::from_raw_parts(name.buffer, usize::from(name.length) / 2)
+            })
+            .unwrap();
+            types.insert(handle, value);
+        }
+        assert_eq!(
+            types.len() as u32,
+            count,
+            "diagnostic handle scan incomplete"
+        );
+        assert_eq!(handle_count(), count, "snapshot changed process handles");
+        types
+    }
+
     #[test]
     #[ignore = "isolated first-use attribution diagnostic"]
     fn helper_cold_handle_diagnostic() {
         const MODE: &str = "EMUTRIM_ET20_DIAGNOSTIC";
         let Some(mode) = std::env::var_os(MODE) else {
-            for mode in ["control", "sleep", "attributes", "helper"] {
+            for mode in [
+                "control",
+                "sleep",
+                "attributes",
+                "native",
+                "standard",
+                "helper",
+            ] {
                 let status = Command::new(std::env::current_exe().unwrap())
                     .args([
                         "--exact",
@@ -1194,6 +1271,8 @@ mod tests {
         };
         HANDLE_STAGES.with(|stages| *stages.borrow_mut() = Some(Vec::new()));
         record_handles("cold");
+        let before = diagnostic_handle_types();
+        record_handles("snapshot-complete");
         match mode.to_str().unwrap() {
             "control" => {
                 let _ = Instant::now();
@@ -1204,6 +1283,57 @@ mod tests {
                 let attributes = HelperAttributes::new().unwrap();
                 record_handles("attributes-live");
                 drop(attributes);
+            }
+            "native" => {
+                let executable = helper_executable(std::ffi::OsStr::new("cmd")).unwrap();
+                let application = wide(executable.as_os_str()).unwrap();
+                let mut command = Vec::new();
+                quote_helper_arg(executable.as_os_str(), &mut command).unwrap();
+                command.extend(" /d /c exit 0".encode_utf16());
+                command.push(0);
+                for _ in 0..2 {
+                    let mut startup: StartupInfo = unsafe { zeroed() };
+                    startup.size = size_of::<StartupInfo>() as u32;
+                    let mut info: ProcessInformation = unsafe { zeroed() };
+                    assert_ne!(
+                        unsafe {
+                            CreateProcessW(
+                                application.as_ptr(),
+                                command.as_mut_ptr(),
+                                ptr::null(),
+                                ptr::null(),
+                                0,
+                                0x0800_0000,
+                                ptr::null(),
+                                ptr::null(),
+                                &startup,
+                                &mut info,
+                            )
+                        },
+                        0
+                    );
+                    let process = OwnedHandle(info.process);
+                    let thread = OwnedHandle(info.thread);
+                    record_handles("plain-native-created");
+                    assert_eq!(
+                        unsafe { WaitForSingleObject(process.0, 5000) },
+                        WAIT_OBJECT_0
+                    );
+                    drop(thread);
+                    drop(process);
+                    record_handles("plain-native-closed");
+                }
+            }
+            "standard" => {
+                for _ in 0..2 {
+                    let status =
+                        Command::new(helper_executable(std::ffi::OsStr::new("cmd")).unwrap())
+                            .args(["/d", "/c", "exit 0"])
+                            .status()
+                            .unwrap();
+                    assert!(status.success());
+                    record_handles("standard-closed");
+                }
             }
             "helper" => {
                 for _ in 0..2 {
@@ -1221,8 +1351,13 @@ mod tests {
             _ => panic!("unknown diagnostic mode"),
         }
         record_handles("end");
+        let after = diagnostic_handle_types();
+        let retained: Vec<_> = after
+            .iter()
+            .filter(|(handle, _)| !before.contains_key(handle))
+            .collect();
         let stages = HANDLE_STAGES.with(|stages| stages.borrow_mut().take().unwrap());
-        println!("ET20 mode={mode:?} stages={stages:?}");
+        println!("ET20 mode={mode:?} stages={stages:?} retained-types={retained:?}");
     }
 
     #[test]
