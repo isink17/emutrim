@@ -135,8 +135,16 @@ establish either baseline, and no numeric allowance masks subsequent growth.
   [a6dd723](https://github.com/isink17/emutrim/actions/runs/37204276274) passed.
   Windows CI also repeats the native lifecycle tests in three fresh processes to
   check the intermittent failure under concurrent helper starts. No timing or
-  safety assertion was relaxed. No production dependencies or runtime architecture
-  changed.
+  safety assertion was relaxed. Repetition exposed varying cold baselines (123,
+  132, 126), while successful/failing initialization still added exactly 5/16.
+  Source review identified an isolation weakness: stdlib test spawning may inherit
+  a concurrent native helper's temporary inheritable stream duplicates. The
+  isolated regression now launches through the existing bounded native helper
+  and its explicit stream allowlist, without initializing the implementation in
+  the measured child. Its execution is also bounded to 15 seconds. Production
+  helpers already use that allowlist; the production CLI flow does not overlap
+  helper enumeration with stdlib emulator creation. No production dependencies
+  or runtime architecture changed.
 
 ## Microsoft references
 

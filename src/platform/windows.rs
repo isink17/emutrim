@@ -1469,20 +1469,21 @@ mod tests {
 
     #[test]
     fn helper_repeated_creation_does_not_leak_handles() {
-        // Handle counts cover the entire process, so exclude concurrent test activity.
-        const ISOLATED: &str = "EMUTRIM_ET20_HANDLE_TEST";
-        if std::env::var_os(ISOLATED).is_none() {
-            let status = Command::new(std::env::current_exe().unwrap())
-                .args([
-                    "--exact",
-                    "platform::windows::tests::helper_repeated_creation_does_not_leak_handles",
-                    "--test-threads=1",
-                    "--nocapture",
-                ])
-                .env(ISOLATED, "1")
-                .status()
-                .unwrap();
-            assert!(status.success());
+        // Exclude concurrent test activity and parent handles: stdlib spawning can
+        // inherit another native helper's temporary stream duplicates. Our existing
+        // bounded launcher explicitly allows only its three standard streams.
+        const NAME: &str =
+            "platform::windows::tests::helper_repeated_creation_does_not_leak_handles";
+        let args: Vec<_> = std::env::args_os().collect();
+        let isolated = args
+            .windows(2)
+            .any(|args| args[0] == "--exact" && args[1] == NAME);
+        if !isolated {
+            let mut command = Command::new(std::env::current_exe().unwrap());
+            command.args(["--exact", NAME, "--test-threads=1", "--nocapture"]);
+            let output =
+                run_shutdown_helper(command, Instant::now() + Duration::from_secs(15)).unwrap();
+            print!("{}", String::from_utf8_lossy(&output));
             return;
         }
         fn count() -> u32 {
