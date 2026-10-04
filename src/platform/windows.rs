@@ -1412,6 +1412,16 @@ mod tests {
             );
             value
         }
+        // First use adds five persistent handles on windows-latest; measure repeated
+        // creation after initialization, without relaxing the per-run leak threshold.
+        assert_eq!(
+            run_shutdown_helper(
+                script_command("[Console]::Out.Write('123')"),
+                Instant::now() + Duration::from_secs(5)
+            )
+            .unwrap(),
+            b"123"
+        );
         let before = count();
         let mut counts = Vec::new();
         for _ in 0..12 {
