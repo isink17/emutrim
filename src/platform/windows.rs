@@ -1222,7 +1222,7 @@ mod tests {
     fn helper_failed_create_diagnostic() {
         const MODE: &str = "EMUTRIM_ET20_FAILURE_DIAGNOSTIC";
         let Some(mode) = std::env::var_os(MODE) else {
-            for mode in ["native", "standard", "helper"] {
+            for mode in ["metadata", "native", "standard", "helper"] {
                 let status = Command::new(std::env::current_exe().unwrap())
                     .args([
                         "--exact",
@@ -1247,10 +1247,15 @@ mod tests {
         let before = diagnostic_handle_types();
         let baseline = handle_count();
         let missing = std::env::temp_dir().join(format!("et20-missing-{}.exe", std::process::id()));
+        let before_exists = handle_count();
         assert!(!missing.exists());
+        let after_exists = handle_count();
         let mut counts = Vec::new();
         for _ in 0..12 {
             match mode.to_str().unwrap() {
+                "metadata" => {
+                    assert!(!missing.exists());
+                }
                 "native" => {
                     let application = wide(missing.as_os_str()).unwrap();
                     let mut command = application.clone();
@@ -1295,7 +1300,7 @@ mod tests {
             .iter()
             .filter(|(handle, _)| !before.contains_key(handle))
             .collect();
-        println!("ET20 failed-mode={mode:?} cold={cold} baseline={baseline} counts={counts:?} retained-types={retained:?}");
+        println!("ET20 failed-mode={mode:?} cold={cold} baseline={baseline} before-exists={before_exists} after-exists={after_exists} counts={counts:?} retained-types={retained:?}");
     }
 
     #[test]
