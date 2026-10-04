@@ -13,6 +13,7 @@ jobs:
   verify:
     name: Verify (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
     strategy:
       fail-fast: false
       matrix:
@@ -23,6 +24,14 @@ jobs:
         with:
           components: rustfmt, clippy
       - run: cargo fmt --check
-      - run: cargo test
-      - run: cargo clippy --all-targets --all-features -- -D warnings
-      - run: cargo build --release
+      - run: cargo test --locked
+      - name: Repeat native Windows lifecycle tests
+        if: runner.os == 'Windows'
+        run: |
+          # Fresh test processes exercise cold initialization and concurrent helpers.
+          for ($attempt = 1; $attempt -le 3; $attempt++) {
+            cargo test --locked platform::windows::tests:: -- --nocapture
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+      - run: cargo clippy --locked --all-targets --all-features -- -D warnings
+      - run: cargo build --release --locked

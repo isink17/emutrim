@@ -1,12 +1,17 @@
 use super::ProcessStats;
 use std::collections::HashMap;
 use std::ffi::c_void;
+use std::fs::{self, OpenOptions};
 use std::io;
 use std::mem::{size_of, zeroed};
 use std::net::Ipv4Addr;
-use std::os::windows::ffi::OsStringExt;
+use std::os::windows::ffi::{OsStrExt, OsStringExt};
+use std::os::windows::io::AsRawHandle;
 use std::path::PathBuf;
+use std::process::Command;
 use std::ptr;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::thread;
 use std::time::{Duration, Instant};
 
 type Handle = *mut c_void;
@@ -25,6 +30,359 @@ const WAIT_TIMEOUT: u32 = 258;
 const WAIT_FAILED: u32 = u32::MAX;
 const PROCESS_TERMINATE: u32 = 0x0001;
 const ERROR_INVALID_PARAMETER: i32 = 87;
+
+#[repr(C)]
+struct JobBasicLimits {
+    process_time: i64,
+    job_time: i64,
+    flags: u32,
+    min_working_set: usize,
+    max_working_set: usize,
+    active_processes: u32,
+    affinity: usize,
+    priority: u32,
+    scheduling: u32,
+}
+
+#[repr(C)]
+struct JobExtendedLimits {
+    basic: JobBasicLimits,
+    io_counters: [u64; 6],
+    memory_limits: [usize; 4],
+}
+
+#[repr(C)]
+struct StartupInfo {
+    size: u32,
+    reserved: *mut u16,
+    desktop: *mut u16,
+    title: *mut u16,
+    x: u32,
+    y: u32,
+    x_size: u32,
+    y_size: u32,
+    x_chars: u32,
+    y_chars: u32,
+    fill: u32,
+    flags: u32,
+    show: u16,
+    reserved_size: u16,
+    reserved_bytes: *mut u8,
+    stdin: Handle,
+    stdout: Handle,
+    stderr: Handle,
+}
+
+#[repr(C)]
+struct StartupInfoEx {
+    basic: StartupInfo,
+    attributes: *mut c_void,
+}
+
+#[repr(C)]
+struct ProcessInformation {
+    process: Handle,
+    thread: Handle,
+    pid: u32,
+    tid: u32,
+}
+
+#[link(name = "kernel32")]
+extern "system" {
+    fn CreateJobObjectW(security: *const c_void, name: *const u16) -> Handle;
+    fn SetInformationJobObject(job: Handle, class: i32, info: *const c_void, size: u32) -> i32;
+    fn InitializeProcThreadAttributeList(
+        list: *mut c_void,
+        count: u32,
+        flags: u32,
+        size: *mut usize,
+    ) -> i32;
+    fn UpdateProcThreadAttribute(
+        list: *mut c_void,
+        flags: u32,
+        attribute: usize,
+        value: *mut c_void,
+        size: usize,
+        previous: *mut c_void,
+        returned: *mut usize,
+    ) -> i32;
+    fn DeleteProcThreadAttributeList(list: *mut c_void);
+    fn CreateProcessW(
+        application: *const u16,
+        command: *mut u16,
+        process_security: *const c_void,
+        thread_security: *const c_void,
+        inherit: i32,
+        flags: u32,
+        environment: *const c_void,
+        directory: *const u16,
+        startup: *const StartupInfo,
+        info: *mut ProcessInformation,
+    ) -> i32;
+    fn GetCurrentProcess() -> Handle;
+    fn DuplicateHandle(
+        source_process: Handle,
+        source: Handle,
+        target_process: Handle,
+        target: *mut Handle,
+        access: u32,
+        inherit: i32,
+        options: u32,
+    ) -> i32;
+    fn GetExitCodeProcess(process: Handle, code: *mut u32) -> i32;
+    fn GetSystemDirectoryW(buffer: *mut u16, size: u32) -> u32;
+    #[cfg(test)]
+    fn IsProcessInJob(process: Handle, job: Handle, result: *mut i32) -> i32;
+}
+
+// Opaque attribute storage is pointer-aligned and never resized after initialization.
+struct HelperAttributes(Vec<usize>);
+
+impl HelperAttributes {
+    fn new() -> io::Result<Self> {
+        let mut size = 0;
+        let result = unsafe { InitializeProcThreadAttributeList(ptr::null_mut(), 2, 0, &mut size) };
+        let error = io::Error::last_os_error();
+        if result != 0
+            || error.raw_os_error() != Some(ERROR_INSUFFICIENT_BUFFER as i32)
+            || size == 0
+        {
+            return Err(error);
+        }
+        let mut storage = vec![0usize; size.div_ceil(size_of::<usize>())];
+        if unsafe {
+            InitializeProcThreadAttributeList(storage.as_mut_ptr().cast(), 2, 0, &mut size)
+        } == 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(Self(storage))
+    }
+
+    fn set<T>(&mut self, key: usize, value: &mut [T]) -> io::Result<()> {
+        if unsafe {
+            UpdateProcThreadAttribute(
+                self.0.as_mut_ptr().cast(),
+                0,
+                key,
+                value.as_mut_ptr().cast(),
+                std::mem::size_of_val(value),
+                ptr::null_mut(),
+                ptr::null_mut(),
+            )
+        } == 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
+}
+
+impl Drop for HelperAttributes {
+    fn drop(&mut self) {
+        unsafe { DeleteProcThreadAttributeList(self.0.as_mut_ptr().cast()) };
+    }
+}
+
+// Only this owner holds the unnamed, non-inheritable job handle. Dropping it requests
+// termination even when exit observation fails; it never waits or claims confirmed exit.
+struct OwnedHelper {
+    job: Option<OwnedHandle>,
+    process: OwnedHandle,
+}
+
+impl OwnedHelper {
+    fn try_wait(&self) -> io::Result<Option<u32>> {
+        if process_wait_result(unsafe { WaitForSingleObject(self.process.0, 0) })? {
+            return Ok(None);
+        }
+        let mut code = 0;
+        if unsafe { GetExitCodeProcess(self.process.0, &mut code) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(Some(code))
+    }
+
+    fn close_job(&mut self) -> io::Result<()> {
+        if let Some(job) = self.job.as_ref() {
+            if unsafe { CloseHandle(job.0) } == 0 {
+                return Err(io::Error::last_os_error());
+            }
+            // Close succeeded: suppress the RAII second close.
+            std::mem::forget(self.job.take());
+        }
+        Ok(())
+    }
+}
+
+fn wide(value: &std::ffi::OsStr) -> io::Result<Vec<u16>> {
+    let mut value: Vec<u16> = value.encode_wide().collect();
+    if value.contains(&0) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "embedded NUL in helper command",
+        ));
+    }
+    value.push(0);
+    Ok(value)
+}
+
+// Windows CRT argv quoting; PowerShell script remains one literal argument.
+fn quote_helper_arg(value: &std::ffi::OsStr, command: &mut Vec<u16>) -> io::Result<()> {
+    let value = wide(value)?;
+    command.push(b'"' as u16);
+    let mut slashes = 0;
+    for &ch in &value[..value.len() - 1] {
+        if ch == b'\\' as u16 {
+            slashes += 1;
+            continue;
+        }
+        command.extend(std::iter::repeat_n(
+            b'\\' as u16,
+            if ch == b'"' as u16 {
+                slashes * 2 + 1
+            } else {
+                slashes
+            },
+        ));
+        slashes = 0;
+        command.push(ch);
+    }
+    command.extend(std::iter::repeat_n(b'\\' as u16, slashes * 2));
+    command.push(b'"' as u16);
+    Ok(())
+}
+
+fn helper_executable(program: &std::ffi::OsStr) -> io::Result<PathBuf> {
+    let path = PathBuf::from(program);
+    if path.is_absolute() {
+        return Ok(path);
+    }
+    // No PATH/current-directory executable ambiguity. Production uses inbox PowerShell.
+    let suffix = match program.to_str() {
+        Some("powershell") => "WindowsPowerShell\\v1.0\\powershell.exe",
+        Some("cmd") => "cmd.exe",
+        _ => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "helper executable must be absolute",
+            ))
+        }
+    };
+    let mut buffer = vec![0u16; 32768];
+    let size = unsafe { GetSystemDirectoryW(buffer.as_mut_ptr(), buffer.len() as u32) };
+    if size == 0 || size as usize >= buffer.len() {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(PathBuf::from(std::ffi::OsString::from_wide(&buffer[..size as usize])).join(suffix))
+}
+
+fn inherit_helper_handle(handle: Handle) -> io::Result<OwnedHandle> {
+    let mut duplicate = ptr::null_mut();
+    let current = unsafe { GetCurrentProcess() };
+    if unsafe { DuplicateHandle(current, handle, current, &mut duplicate, 0, 1, 2) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(OwnedHandle(duplicate))
+}
+
+fn spawn_owned_helper(
+    command: &Command,
+    stdout: &std::fs::File,
+    stderr: &std::fs::File,
+    deadline: Instant,
+) -> io::Result<OwnedHelper> {
+    // Reject unsupported Command features rather than silently changing their meaning.
+    if command.get_envs().next().is_some() || command.get_current_dir().is_some() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "helper environment/directory overrides unsupported",
+        ));
+    }
+    let executable = helper_executable(command.get_program())?;
+    let application = wide(executable.as_os_str())?;
+    let mut argv = Vec::new();
+    quote_helper_arg(executable.as_os_str(), &mut argv)?;
+    for arg in command.get_args() {
+        argv.push(b' ' as u16);
+        quote_helper_arg(arg, &mut argv)?;
+    }
+    argv.push(0);
+    if argv.len() > 32767 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "helper command line too long",
+        ));
+    }
+    let job = unsafe { CreateJobObjectW(ptr::null(), ptr::null()) };
+    if job.is_null() {
+        return Err(io::Error::last_os_error());
+    }
+    let job = OwnedHandle(job);
+    let mut limits: JobExtendedLimits = unsafe { zeroed() };
+    limits.basic.flags = 0x2000; // JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE; no breakaway.
+    if unsafe {
+        SetInformationJobObject(
+            job.0,
+            9,
+            ptr::addr_of!(limits).cast(),
+            size_of::<JobExtendedLimits>() as u32,
+        )
+    } == 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    let stdin = OpenOptions::new().read(true).open("NUL")?;
+    let inherited = [
+        inherit_helper_handle(stdin.as_raw_handle())?,
+        inherit_helper_handle(stdout.as_raw_handle())?,
+        inherit_helper_handle(stderr.as_raw_handle())?,
+    ];
+    let mut handles = inherited.each_ref().map(|handle| handle.0);
+    let mut jobs = [job.0];
+    // Values outlive attributes (including their destructor).
+    let mut attributes = HelperAttributes::new()?;
+    attributes.set(0x0002_000d, &mut jobs)?; // PROC_THREAD_ATTRIBUTE_JOB_LIST (Windows 10+).
+    attributes.set(0x0002_0002, &mut handles)?; // PROC_THREAD_ATTRIBUTE_HANDLE_LIST.
+    let mut startup: StartupInfoEx = unsafe { zeroed() };
+    startup.basic.size = size_of::<StartupInfoEx>() as u32;
+    startup.basic.flags = 0x100; // STARTF_USESTDHANDLES.
+    startup.basic.stdin = handles[0];
+    startup.basic.stdout = handles[1];
+    startup.basic.stderr = handles[2];
+    startup.attributes = attributes.0.as_mut_ptr().cast();
+    let mut info: ProcessInformation = unsafe { zeroed() };
+    if Instant::now() >= deadline {
+        return Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            "Emulator shutdown helper deadline expired before spawn",
+        ));
+    }
+    // Assignment occurs before the initial thread runs. Incompatible inherited jobs
+    // or unavailable attributes fail creation; never retry with an unprotected spawn.
+    if unsafe {
+        CreateProcessW(
+            application.as_ptr(),
+            argv.as_mut_ptr(),
+            ptr::null(),
+            ptr::null(),
+            1,
+            0x0008_0000 | 0x0800_0000,
+            ptr::null(),
+            ptr::null(),
+            &startup.basic,
+            &mut info,
+        )
+    } == 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    let _thread = OwnedHandle(info.thread);
+    Ok(OwnedHelper {
+        job: Some(job),
+        process: OwnedHandle(info.process),
+    })
+}
 
 #[link(name = "shell32")]
 extern "system" {
@@ -333,20 +691,188 @@ pub fn process_parent_pid(pid: u32) -> io::Result<Option<u32>> {
     Ok((parent != 0 && parent != pid).then_some(parent))
 }
 
-pub fn shutdown_helper_pids(pid: u32) -> io::Result<Vec<u32>> {
+pub fn shutdown_helper_pids(pid: u32, deadline: Instant) -> io::Result<Vec<u32>> {
     let target = pid.to_string();
     let script = format!(
-        "$target='{target}'; Get-CimInstance Win32_Process | Where-Object {{ $_.Name -ieq 'emulator.exe' -and $_.CommandLine -match ('(?:^|\\s)-kill\\s+' + [regex]::Escape($target) + '(?:\\s|$)') }} | ForEach-Object {{ $_.ProcessId }}"
+        "$ErrorActionPreference='Stop'; $target='{target}'; Get-CimInstance Win32_Process | Where-Object {{ $_.Name -ieq 'emulator.exe' -and $_.CommandLine -match ('(?:^|\\s)-kill\\s+' + [regex]::Escape($target) + '(?:\\s|$)') }} | ForEach-Object {{ $_.ProcessId }}"
     );
-    let output = std::process::Command::new("powershell")
-        .args(["-NoProfile", "-Command", &script])
-        .output()?;
-    if !output.status.success() {
-        return Err(io::Error::other(
-            "failed to inspect Emulator shutdown helper processes",
+    let mut command = Command::new("powershell");
+    command.args(["-NoProfile", "-NonInteractive", "-Command", &script]);
+    parse_shutdown_helper_pids(&run_shutdown_helper(command, deadline)?)
+}
+
+static HELPER_OUTPUT_ID: AtomicU64 = AtomicU64::new(0);
+
+struct HelperOutputDir(PathBuf);
+
+impl HelperOutputDir {
+    fn new(deadline: Instant) -> io::Result<Self> {
+        loop {
+            if Instant::now() >= deadline {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "Emulator shutdown helper deadline expired during output setup",
+                ));
+            }
+            let id = HELPER_OUTPUT_ID.fetch_add(1, Ordering::Relaxed);
+            let path =
+                std::env::temp_dir().join(format!("emutrim-helper-{}-{id}", std::process::id()));
+            match fs::create_dir(&path) {
+                Ok(()) => return Ok(Self(path)),
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(error) => return Err(error),
+            }
+        }
+    }
+
+    fn cleanup(&self) -> io::Result<()> {
+        let mut first_error = None;
+        for path in [self.0.join("stdout"), self.0.join("stderr"), self.0.clone()] {
+            let result = if path == self.0 {
+                fs::remove_dir(&path)
+            } else {
+                fs::remove_file(&path)
+            };
+            if let Err(error) = result {
+                if error.kind() != io::ErrorKind::NotFound && first_error.is_none() {
+                    first_error = Some(error);
+                }
+            }
+        }
+        first_error.map_or(Ok(()), Err)
+    }
+}
+
+impl Drop for HelperOutputDir {
+    fn drop(&mut self) {
+        let _ = self.cleanup();
+    }
+}
+
+fn run_shutdown_helper(command: Command, deadline: Instant) -> io::Result<Vec<u8>> {
+    if Instant::now() >= deadline {
+        return Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            "Emulator shutdown helper deadline expired",
         ));
     }
-    parse_shutdown_helper_pids(&output.stdout)
+    let output_dir = HelperOutputDir::new(deadline)?;
+    run_shutdown_helper_in(command, deadline, output_dir)
+}
+
+fn run_shutdown_helper_in(
+    command: Command,
+    deadline: Instant,
+    output_dir: HelperOutputDir,
+) -> io::Result<Vec<u8>> {
+    let stdout_path = output_dir.0.join("stdout");
+    let stderr_path = output_dir.0.join("stderr");
+    let stdout = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&stdout_path)?;
+    let stderr = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&stderr_path)?;
+    let spawned = spawn_owned_helper(&command, &stdout, &stderr, deadline);
+    drop(command);
+    drop(stdout);
+    drop(stderr);
+    let result = (|| {
+        let mut child = spawned?;
+        let status = wait_for_shutdown_helper(&mut child, deadline)?;
+        if status != 0 {
+            let stderr = fs::read(&stderr_path)?;
+            return Err(io::Error::other(format!(
+                "failed to inspect Emulator shutdown helper processes ({status}): {}",
+                String::from_utf8_lossy(&stderr).trim()
+            )));
+        }
+        fs::read(stdout_path)
+    })();
+    match (result, output_dir.cleanup()) {
+        (Ok(output), Ok(())) => Ok(output),
+        (Err(primary), Ok(())) => Err(primary),
+        (Ok(_), Err(cleanup)) => Err(io::Error::new(
+            cleanup.kind(),
+            format!("helper output cleanup failed: {cleanup}"),
+        )),
+        (Err(primary), Err(cleanup)) => Err(io::Error::new(
+            primary.kind(),
+            format!("{primary}; helper output cleanup failed: {cleanup}"),
+        )),
+    }
+}
+
+fn wait_for_shutdown_helper(child: &mut OwnedHelper, deadline: Instant) -> io::Result<u32> {
+    loop {
+        if Instant::now() >= deadline {
+            let error = io::Error::new(
+                io::ErrorKind::TimedOut,
+                "Emulator shutdown helper inspection timed out",
+            );
+            return Err(cleanup_shutdown_helper(child, error));
+        }
+        match child.try_wait() {
+            Ok(Some(status)) => return Ok(status),
+            Ok(None) => {}
+            Err(error) => return Err(cleanup_shutdown_helper(child, error)),
+        }
+        thread::sleep(
+            Duration::from_millis(20).min(deadline.saturating_duration_since(Instant::now())),
+        );
+    }
+}
+
+fn cleanup_shutdown_helper(child: &mut OwnedHelper, primary: io::Error) -> io::Error {
+    cleanup_shutdown_helper_until(child, primary, Instant::now() + Duration::from_secs(1))
+}
+
+fn cleanup_shutdown_helper_until(
+    child: &mut OwnedHelper,
+    primary: io::Error,
+    cleanup_deadline: Instant,
+) -> io::Error {
+    let cleanup = match child.try_wait() {
+        Ok(Some(_)) => Ok(()),
+        _ => {
+            if let Err(error) = child.close_job() {
+                return io::Error::new(primary.kind(), format!("{primary}; helper cleanup failed: job close failed: {error}; exit unconfirmed"));
+            }
+            loop {
+                if Instant::now() >= cleanup_deadline {
+                    break Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "owned helper exit unconfirmed after job-close termination request",
+                    ));
+                }
+                match child.try_wait() {
+                    Ok(Some(_)) => break Ok(()),
+                    Ok(None) if Instant::now() < cleanup_deadline => {
+                        thread::sleep(
+                            Duration::from_millis(20)
+                                .min(cleanup_deadline.saturating_duration_since(Instant::now())),
+                        );
+                    }
+                    Ok(None) => {
+                        break Err(io::Error::new(
+                            io::ErrorKind::TimedOut,
+                            "owned helper exit unconfirmed after job-close termination request",
+                        ));
+                    }
+                    Err(error) => break Err(error),
+                }
+            }
+        }
+    };
+    match cleanup {
+        Ok(()) => primary,
+        Err(error) => io::Error::new(
+            primary.kind(),
+            format!("{primary}; helper cleanup failed: {error}; exit unconfirmed"),
+        ),
+    }
 }
 
 fn parse_shutdown_helper_pids(output: &[u8]) -> io::Result<Vec<u32>> {
@@ -676,5 +1202,406 @@ mod tests {
         assert!(parse_shutdown_helper_pids(b"PID\n").is_err());
         assert!(parse_shutdown_helper_pids(b"0\n").is_err());
         assert!(parse_shutdown_helper_pids(b"\xff").is_err());
+    }
+
+    #[test]
+    fn shutdown_helper_command_completes_and_reports_execution_errors() {
+        let success = script_command("[Console]::Out.WriteLine('123')");
+        let output = run_shutdown_helper(success, Instant::now() + Duration::from_secs(3)).unwrap();
+        assert_eq!(parse_shutdown_helper_pids(&output).unwrap(), [123]);
+
+        let failure = script_command("[Console]::Error.WriteLine('synthetic-error'); exit 7");
+        let error =
+            run_shutdown_helper(failure, Instant::now() + Duration::from_secs(3)).unwrap_err();
+        assert!(error.to_string().contains("synthetic-error"));
+        assert!(error.to_string().contains("7"));
+
+        let failure = script_command(
+            "$ErrorActionPreference='Stop'; [Console]::Out.WriteLine('123'); Write-Error 'enumeration-error'",
+        );
+        let error =
+            run_shutdown_helper(failure, Instant::now() + Duration::from_secs(3)).unwrap_err();
+        assert!(error.to_string().contains("enumeration-error"));
+    }
+
+    fn script_command(script: &str) -> Command {
+        const BASE64: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let bytes: Vec<u8> = script.encode_utf16().flat_map(u16::to_le_bytes).collect();
+        let mut encoded = String::new();
+        for chunk in bytes.chunks(3) {
+            let a = chunk[0];
+            let b = chunk.get(1).copied().unwrap_or(0);
+            let c = chunk.get(2).copied().unwrap_or(0);
+            encoded.push(BASE64[(a >> 2) as usize] as char);
+            encoded.push(BASE64[(((a & 3) << 4) | (b >> 4)) as usize] as char);
+            encoded.push(if chunk.len() > 1 {
+                BASE64[(((b & 15) << 2) | (c >> 6)) as usize] as char
+            } else {
+                '='
+            });
+            encoded.push(if chunk.len() > 2 {
+                BASE64[(c & 63) as usize] as char
+            } else {
+                '='
+            });
+        }
+        let mut command = Command::new("powershell");
+        command.args(["-NoProfile", "-NonInteractive", "-EncodedCommand", &encoded]);
+        command
+    }
+
+    fn sleeper_command() -> Command {
+        script_command("Start-Sleep -Seconds 30")
+    }
+
+    #[test]
+    fn helper_timeout_reaps_only_its_owned_process() {
+        let output = HelperOutputDir::new(Instant::now() + Duration::from_secs(5)).unwrap();
+        let stdout = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(output.0.join("stdout"))
+            .unwrap();
+        let stderr = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(output.0.join("stderr"))
+            .unwrap();
+        let mut target = spawn_owned_helper(
+            &sleeper_command(),
+            &stdout,
+            &stderr,
+            Instant::now() + Duration::from_secs(3),
+        )
+        .unwrap();
+        let mut in_job = 0;
+        assert_ne!(
+            unsafe {
+                IsProcessInJob(
+                    target.process.0,
+                    target.job.as_ref().unwrap().0,
+                    &mut in_job,
+                )
+            },
+            0
+        );
+        assert_ne!(in_job, 0);
+        let mut unrelated = sleeper_command().spawn().unwrap();
+        let error =
+            wait_for_shutdown_helper(&mut target, Instant::now() + Duration::from_millis(100))
+                .unwrap_err();
+        let target_reaped = target.try_wait().unwrap().is_some();
+        let unrelated_alive = unrelated.try_wait().unwrap().is_none();
+        if !target_reaped {
+            target.close_job().unwrap();
+        }
+        unrelated.kill().unwrap();
+        unrelated.wait().unwrap();
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+        assert!(target_reaped);
+        assert!(unrelated_alive);
+    }
+
+    #[test]
+    fn helper_job_drop_terminates_owned_descendant() {
+        let output = HelperOutputDir::new(Instant::now() + Duration::from_secs(5)).unwrap();
+        let stdout_path = output.0.join("stdout");
+        let stdout = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&stdout_path)
+            .unwrap();
+        let stderr = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(output.0.join("stderr"))
+            .unwrap();
+        let command = script_command("$child = Start-Process -FilePath (Join-Path $PSHOME 'powershell.exe') -ArgumentList '-NoProfile','-NonInteractive','-Command','Start-Sleep -Seconds 30' -PassThru; [Console]::Out.WriteLine($child.Id); Start-Sleep -Seconds 30");
+        let helper = spawn_owned_helper(
+            &command,
+            &stdout,
+            &stderr,
+            Instant::now() + Duration::from_secs(5),
+        )
+        .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let descendant = loop {
+            let bytes = fs::read(&stdout_path).unwrap();
+            if bytes.ends_with(b"\n") {
+                let pids = parse_shutdown_helper_pids(&bytes).unwrap();
+                assert_eq!(pids.len(), 1);
+                break open_process(pids[0], SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION)
+                    .unwrap()
+                    .unwrap();
+            }
+            assert!(
+                Instant::now() < deadline,
+                "helper did not report descendant PID"
+            );
+            thread::sleep(Duration::from_millis(20));
+        };
+        let mut in_job = 0;
+        assert_ne!(
+            unsafe { IsProcessInJob(descendant.0, helper.job.as_ref().unwrap().0, &mut in_job) },
+            0
+        );
+        assert_ne!(in_job, 0);
+        // Keep a second, non-inheritable process handle to observe exit after Drop.
+        let mut process = ptr::null_mut();
+        let current = unsafe { GetCurrentProcess() };
+        assert_ne!(
+            unsafe { DuplicateHandle(current, helper.process.0, current, &mut process, 0, 0, 2) },
+            0
+        );
+        let process = OwnedHandle(process);
+        drop(helper);
+        assert_eq!(
+            unsafe { WaitForSingleObject(process.0, 1000) },
+            WAIT_OBJECT_0
+        );
+        assert_eq!(
+            unsafe { WaitForSingleObject(descendant.0, 1000) },
+            WAIT_OBJECT_0
+        );
+    }
+
+    #[test]
+    fn helper_output_is_removed_after_success_failure_and_timeout() {
+        let success = script_command("[Console]::Out.WriteLine('123')");
+        let output_dir = HelperOutputDir::new(Instant::now() + Duration::from_secs(5)).unwrap();
+        let path = output_dir.0.clone();
+        run_shutdown_helper_in(success, Instant::now() + Duration::from_secs(3), output_dir)
+            .unwrap();
+        assert!(!path.exists());
+
+        let failure = script_command("exit 7");
+        let output_dir = HelperOutputDir::new(Instant::now() + Duration::from_secs(5)).unwrap();
+        let path = output_dir.0.clone();
+        assert!(run_shutdown_helper_in(
+            failure,
+            Instant::now() + Duration::from_secs(3),
+            output_dir
+        )
+        .is_err());
+        assert!(!path.exists());
+
+        let output_dir = HelperOutputDir::new(Instant::now() + Duration::from_secs(5)).unwrap();
+        let path = output_dir.0.clone();
+        let started = Instant::now();
+        let error = run_shutdown_helper_in(
+            sleeper_command(),
+            started + Duration::from_millis(100),
+            output_dir,
+        )
+        .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+        assert!(started.elapsed() < Duration::from_secs(2));
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn helper_unicode_spaces_quotes_and_malformed_output() {
+        let mut command = Command::new("powershell");
+        command.args(["-NoProfile", "-NonInteractive", "-Command",
+            "[Console]::OutputEncoding = New-Object System.Text.UTF8Encoding; [Console]::Out.Write('space Ω \\\"quoted\\\" C:\\path with spaces\\')"]);
+        let output = run_shutdown_helper(command, Instant::now() + Duration::from_secs(5)).unwrap();
+        assert_eq!(
+            String::from_utf8(output).unwrap(),
+            "space Ω \\\"quoted\\\" C:\\path with spaces\\"
+        );
+        let output = run_shutdown_helper(
+            script_command("[Console]::Out.Write('not a PID')"),
+            Instant::now() + Duration::from_secs(5),
+        )
+        .unwrap();
+        assert_eq!(
+            parse_shutdown_helper_pids(&output).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+    }
+
+    #[test]
+    fn helper_output_setup_and_prelaunch_honor_expired_deadline() {
+        let deadline = Instant::now();
+        assert_eq!(
+            HelperOutputDir::new(deadline).err().unwrap().kind(),
+            io::ErrorKind::TimedOut
+        );
+        let dir = HelperOutputDir::new(Instant::now() + Duration::from_secs(5)).unwrap();
+        let path = dir.0.clone();
+        let error = run_shutdown_helper_in(sleeper_command(), deadline, dir).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+        assert!(error.to_string().contains("before spawn"));
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn helper_prelaunch_failures_remove_partial_output() {
+        let mut commands = vec![Command::new(
+            std::env::temp_dir().join("et20-missing-executable.exe"),
+        )];
+        let mut nul = Command::new("powershell");
+        nul.arg("bad\0argument");
+        commands.push(nul);
+        let mut overrides = sleeper_command();
+        overrides.current_dir(std::env::temp_dir());
+        commands.push(overrides);
+        for command in commands {
+            let dir = HelperOutputDir::new(Instant::now() + Duration::from_secs(5)).unwrap();
+            let path = dir.0.clone();
+            assert!(
+                run_shutdown_helper_in(command, Instant::now() + Duration::from_secs(5), dir)
+                    .is_err()
+            );
+            assert!(!path.exists());
+        }
+        let dir = HelperOutputDir::new(Instant::now() + Duration::from_secs(5)).unwrap();
+        let path = dir.0.clone();
+        fs::write(path.join("stderr"), b"existing").unwrap();
+        assert!(run_shutdown_helper_in(
+            sleeper_command(),
+            Instant::now() + Duration::from_secs(5),
+            dir
+        )
+        .is_err());
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn helper_repeated_creation_does_not_leak_handles() {
+        // Exclude concurrent test activity and parent handles: stdlib spawning can
+        // inherit another native helper's temporary stream duplicates. Our existing
+        // bounded launcher explicitly allows only its three standard streams.
+        const NAME: &str =
+            "platform::windows::tests::helper_repeated_creation_does_not_leak_handles";
+        let args: Vec<_> = std::env::args_os().collect();
+        let isolated = args
+            .windows(2)
+            .any(|args| args[0] == "--exact" && args[1] == NAME);
+        if !isolated {
+            let mut command = Command::new(std::env::current_exe().unwrap());
+            command.args(["--exact", NAME, "--test-threads=1", "--nocapture"]);
+            let output =
+                run_shutdown_helper(command, Instant::now() + Duration::from_secs(15)).unwrap();
+            print!("{}", String::from_utf8_lossy(&output));
+            return;
+        }
+        fn count() -> u32 {
+            let mut value = 0;
+            assert_ne!(
+                unsafe { GetProcessHandleCount(GetCurrentProcess(), &mut value) },
+                0
+            );
+            value
+        }
+        // Windows CreateProcessW initializes four ETW registrations and one registry
+        // key on first use (see docs/ET-20-AUDIT.md). Initialize through an independent
+        // stdlib launch so even the first EmuTrim helper must return to the baseline.
+        let cold = count();
+        let status = Command::new(helper_executable(std::ffi::OsStr::new("cmd")).unwrap())
+            .args(["/d", "/c", "exit 0"])
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let before = count();
+        let mut counts = Vec::new();
+        for _ in 0..12 {
+            assert_eq!(
+                run_shutdown_helper(
+                    script_command("[Console]::Out.Write('123')"),
+                    Instant::now() + Duration::from_secs(5)
+                )
+                .unwrap(),
+                b"123"
+            );
+            counts.push(count());
+            assert_eq!(
+                count(),
+                before,
+                "cold={cold}, baseline={before}, helpers={counts:?}"
+            );
+        }
+        // Errors after stream duplication/attribute setup must release all owners too.
+        let missing = std::env::temp_dir().join(format!("et20-missing-{}.exe", std::process::id()));
+        assert!(!missing.exists());
+        // A first failed Windows CreateProcessW independently initializes further
+        // OS resources. Attribute them via stdlib failure before testing our owner.
+        assert!(Command::new(&missing).status().is_err());
+        let failure_baseline = count();
+        for _ in 0..12 {
+            assert!(run_shutdown_helper(
+                Command::new(&missing),
+                Instant::now() + Duration::from_secs(5)
+            )
+            .is_err());
+            assert_eq!(count(), failure_baseline, "failed creation leaked handles");
+            let error = (|| {
+                let mut attributes = HelperAttributes::new()?;
+                attributes.set(usize::MAX, &mut [ptr::null_mut::<c_void>()])
+            })()
+            .unwrap_err();
+            assert!(error.raw_os_error().is_some());
+            assert!(inherit_helper_handle(ptr::null_mut()).is_err());
+            assert_eq!(
+                count(),
+                failure_baseline,
+                "partial initialization leaked handles"
+            );
+        }
+        let dir = HelperOutputDir::new(Instant::now() + Duration::from_secs(5)).unwrap();
+        let error = run_shutdown_helper_in(sleeper_command(), Instant::now(), dir).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+        assert_eq!(
+            count(),
+            failure_baseline,
+            "expired prelaunch leaked handles"
+        );
+        let error = run_shutdown_helper(
+            sleeper_command(),
+            Instant::now() + Duration::from_millis(100),
+        )
+        .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+        assert_eq!(count(), failure_baseline, "timeout cleanup leaked handles");
+        println!("ET20 cold={cold}, independent-runtime={before}, first-helper={}, repeated={counts:?}, independent-failure={failure_baseline}, failures-and-timeout={}", counts[0], count());
+    }
+
+    #[test]
+    fn helper_ffi_layout_matches_windows_sdk() {
+        use std::mem::{align_of, offset_of};
+        if size_of::<usize>() == 8 {
+            assert_eq!(size_of::<JobBasicLimits>(), 64);
+            assert_eq!(size_of::<JobExtendedLimits>(), 144);
+            assert_eq!(size_of::<StartupInfo>(), 104);
+            assert_eq!(size_of::<StartupInfoEx>(), 112);
+            assert_eq!(size_of::<ProcessInformation>(), 24);
+            assert_eq!(offset_of!(StartupInfo, stdin), 80);
+            assert_eq!(offset_of!(StartupInfoEx, attributes), 104);
+            assert_eq!(align_of::<JobExtendedLimits>(), 8);
+        }
+        let attributes = HelperAttributes::new().unwrap();
+        assert_eq!(attributes.0.as_ptr() as usize % align_of::<usize>(), 0);
+    }
+
+    #[test]
+    fn helper_cleanup_preserves_timeout_when_exit_cannot_be_confirmed() {
+        let mut child = OwnedHelper {
+            job: None,
+            process: OwnedHandle(ptr::null_mut()),
+        };
+        for grace in [Duration::ZERO, Duration::from_secs(1)] {
+            let error = cleanup_shutdown_helper_until(
+                &mut child,
+                io::Error::new(io::ErrorKind::TimedOut, "original timeout"),
+                Instant::now() + grace,
+            );
+            assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+            let message = error.to_string();
+            assert!(message.contains("original timeout"));
+            assert!(message.contains("helper cleanup failed"));
+            if grace.is_zero() {
+                assert!(message.contains("exit unconfirmed"));
+            }
+        }
     }
 }
