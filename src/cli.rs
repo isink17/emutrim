@@ -31,7 +31,7 @@ pub fn command_help(command: &str, args: &[String]) -> Option<&'static str> {
         "restore" | "off" => "Usage: emutrim restore [SERIAL | --serial=SERIAL] [--adb-port=N]\n       emutrim off [SERIAL | --serial=SERIAL] [--adb-port=N]\n\nRestores saved original state. Without a serial, requires exactly one running emulator. off is an alias for restore.",
         "watch" => "Usage: emutrim watch [SERIAL | --serial=SERIAL] [--adb-port=N] [--dry-run] [--keep=PACKAGE] [--skip=GROUP]\n\n--skip groups: animations,bglimit,sync,location,setup,bluetooth. Watches ADB device events and handles eligible emulators.",
         "stats" => stats_help(),
-        "tune-avd" => "Usage: emutrim tune-avd [AVD] [--managed] [--ram=N]\n\nWithout --ram, selects 4096 MB for detected 16 KB images and 1536 MB for other configured images. Missing image.sysdir.1 is an error. Without AVD, exactly one AVD must be installed in the selected environment. Backs up config.ini before changing RAM and GPU settings.",
+        "tune-avd" => "Usage: emutrim tune-avd [AVD] [--managed] [--ram=N]\n\nWithout --ram, selects 4096 MB for API 37+ or detected 16 KB images and 1536 MB otherwise. Missing image.sysdir.1 is an error. Without AVD, exactly one AVD must be installed in the selected environment. Backs up config.ini before changing RAM and GPU settings.",
         "list-avds" => "Usage: emutrim list-avds [--managed] [--json]\n\nLists installed AVDs in the selected environment.",
         "managed" => managed_help(args),
         _ => return None,
