@@ -694,10 +694,10 @@ pub fn process_parent_pid(pid: u32) -> io::Result<Option<u32>> {
 pub fn shutdown_helper_pids(pid: u32, deadline: Instant) -> io::Result<Vec<u32>> {
     let target = pid.to_string();
     let script = format!(
-        "$target='{target}'; Get-CimInstance Win32_Process | Where-Object {{ $_.Name -ieq 'emulator.exe' -and $_.CommandLine -match ('(?:^|\\s)-kill\\s+' + [regex]::Escape($target) + '(?:\\s|$)') }} | ForEach-Object {{ $_.ProcessId }}"
+        "$ErrorActionPreference='Stop'; $target='{target}'; Get-CimInstance Win32_Process | Where-Object {{ $_.Name -ieq 'emulator.exe' -and $_.CommandLine -match ('(?:^|\\s)-kill\\s+' + [regex]::Escape($target) + '(?:\\s|$)') }} | ForEach-Object {{ $_.ProcessId }}"
     );
     let mut command = Command::new("powershell");
-    command.args(["-NoProfile", "-Command", &script]);
+    command.args(["-NoProfile", "-NonInteractive", "-Command", &script]);
     parse_shutdown_helper_pids(&run_shutdown_helper(command, deadline)?)
 }
 
@@ -864,7 +864,7 @@ fn cleanup_shutdown_helper_until(
         Ok(()) => primary,
         Err(error) => io::Error::new(
             primary.kind(),
-            format!("{primary}; helper cleanup failed: {error}"),
+            format!("{primary}; helper cleanup failed: {error}; exit unconfirmed"),
         ),
     }
 }
@@ -1209,6 +1209,13 @@ mod tests {
             run_shutdown_helper(failure, Instant::now() + Duration::from_secs(3)).unwrap_err();
         assert!(error.to_string().contains("synthetic-error"));
         assert!(error.to_string().contains("7"));
+
+        let failure = script_command(
+            "$ErrorActionPreference='Stop'; [Console]::Out.WriteLine('123'); Write-Error 'enumeration-error'",
+        );
+        let error =
+            run_shutdown_helper(failure, Instant::now() + Duration::from_secs(3)).unwrap_err();
+        assert!(error.to_string().contains("enumeration-error"));
     }
 
     fn script_command(script: &str) -> Command {
@@ -1382,6 +1389,21 @@ mod tests {
 
     #[test]
     fn helper_repeated_creation_does_not_leak_handles() {
+        // Handle counts cover the entire process, so exclude concurrent test activity.
+        const ISOLATED: &str = "EMUTRIM_ET20_HANDLE_TEST";
+        if std::env::var_os(ISOLATED).is_none() {
+            let status = Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "platform::windows::tests::helper_repeated_creation_does_not_leak_handles",
+                    "--test-threads=1",
+                ])
+                .env(ISOLATED, "1")
+                .status()
+                .unwrap();
+            assert!(status.success());
+            return;
+        }
         fn count() -> u32 {
             let mut value = 0;
             assert_ne!(
@@ -1402,5 +1424,44 @@ mod tests {
             );
         }
         assert!(count() <= before + 2);
+    }
+
+    #[test]
+    fn helper_ffi_layout_matches_windows_sdk() {
+        use std::mem::{align_of, offset_of};
+        if size_of::<usize>() == 8 {
+            assert_eq!(size_of::<JobBasicLimits>(), 64);
+            assert_eq!(size_of::<JobExtendedLimits>(), 144);
+            assert_eq!(size_of::<StartupInfo>(), 104);
+            assert_eq!(size_of::<StartupInfoEx>(), 112);
+            assert_eq!(size_of::<ProcessInformation>(), 24);
+            assert_eq!(offset_of!(StartupInfo, stdin), 80);
+            assert_eq!(offset_of!(StartupInfoEx, attributes), 104);
+            assert_eq!(align_of::<JobExtendedLimits>(), 8);
+        }
+        let attributes = HelperAttributes::new().unwrap();
+        assert_eq!(attributes.0.as_ptr() as usize % align_of::<usize>(), 0);
+    }
+
+    #[test]
+    fn helper_cleanup_preserves_timeout_when_exit_cannot_be_confirmed() {
+        let mut child = OwnedHelper {
+            job: None,
+            process: OwnedHandle(ptr::null_mut()),
+        };
+        for grace in [Duration::ZERO, Duration::from_secs(1)] {
+            let error = cleanup_shutdown_helper_until(
+                &mut child,
+                io::Error::new(io::ErrorKind::TimedOut, "original timeout"),
+                Instant::now() + grace,
+            );
+            assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+            let message = error.to_string();
+            assert!(message.contains("original timeout"));
+            assert!(message.contains("helper cleanup failed"));
+            if grace.is_zero() {
+                assert!(message.contains("exit unconfirmed"));
+            }
+        }
     }
 }
