@@ -56,11 +56,41 @@ registry key name were not queried; the evidence establishes the API boundary
 and object types, not an undocumented Windows cache implementation or a claim
 of universal leak freedom.
 
-The retained regression initializes process creation independently through the
-stdlib, then checks **exact equality** to that baseline after the first and each
-of twelve helper creations. It also checks twelve failed process creations,
-attribute-update failures, and failed stream duplication. It no longer warms up
-using the implementation under test or tolerates two additional handles.
+The retained regression initializes successful process creation independently
+through the stdlib, then checks **exact equality** to that baseline after the
+first and each of twelve helper creations. It no longer warms up using the
+implementation under test or tolerates two additional handles.
+
+### Additional cold failure-path attribution
+
+Expanding the exact regression to missing-executable creation found a separate
+one-time increase from 128 to 144 handles. The full Windows test failed at
+[f433392](https://github.com/isink17/emutrim/actions/runs/37203554381); assertions
+were not relaxed. Two further diagnostic runs isolated the cause:
+
+- [Independent failed launches, b3a7340](https://github.com/isink17/emutrim/actions/runs/37203725605).
+- [Metadata-only control, f7e1cc6](https://github.com/isink17/emutrim/actions/runs/37203859612).
+
+Both diagnostic steps passed; their full Windows suites deliberately continued
+to fail the unadjusted equality check against the successful-launch baseline.
+In fresh isolated processes, plain native CreateProcessW, stdlib creation, and
+EmuTrim creation of the same missing executable each independently increased
+128 to 144 on their first failure, then remained at 144 for all twelve failures.
+The plain native failure returned null process/thread handles. The metadata-only
+control (including checking that the executable did not exist) remained at 128.
+
+Each failing-launch mode retained the same types: six EtwRegistration objects,
+four Semaphores, three Events, two Files, and one Mutant (Windows mutex). This
+attributes the additional resources to first failed Windows process creation,
+without assuming an internal subsystem name or closing Windows-owned handles.
+The diagnostic queried no object names and was removed after collection.
+
+The regression now separately initializes the failure path through an independent
+stdlib launch, then requires **exact equality** to that failure baseline for the
+first and each of twelve failed EmuTrim creations, attribute-update failures,
+and failed stream duplication. It also checks prelaunch expiry and execution
+timeout cleanup against that baseline. No first EmuTrim operation is used to
+establish either baseline, and no numeric allowance masks subsequent growth.
 
 ## Production audit and changes
 

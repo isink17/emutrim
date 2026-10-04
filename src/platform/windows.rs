@@ -1136,173 +1136,6 @@ pub fn process_stats(pid: u32) -> io::Result<ProcessStats> {
 mod tests {
     use super::*;
 
-    fn handle_count() -> u32 {
-        let mut count = 0;
-        assert_ne!(
-            unsafe { GetProcessHandleCount(GetCurrentProcess(), &mut count) },
-            0
-        );
-        count
-    }
-
-    // Diagnostic only: documented NtQueryObject ObjectTypeInformation identifies
-    // types, never object names. The bounded handle scan must cover the full count.
-    // This ntdll interface is deliberately excluded from production and removed
-    // once first-use attribution is complete.
-    fn diagnostic_handle_types() -> HashMap<usize, String> {
-        #[repr(C)]
-        struct UnicodeString {
-            length: u16,
-            capacity: u16,
-            buffer: *const u16,
-        }
-        #[link(name = "kernel32")]
-        extern "system" {
-            fn GetHandleInformation(handle: Handle, flags: *mut u32) -> i32;
-        }
-        #[link(name = "kernel32")]
-        extern "system" {
-            fn GetModuleHandleW(name: *const u16) -> Handle;
-            fn GetProcAddress(module: Handle, name: *const u8) -> *const c_void;
-        }
-        let module =
-            unsafe { GetModuleHandleW(wide(std::ffi::OsStr::new("ntdll.dll")).unwrap().as_ptr()) };
-        assert!(!module.is_null());
-        let address = unsafe { GetProcAddress(module, c"NtQueryObject".as_ptr().cast()) };
-        assert!(!address.is_null());
-        let query: unsafe extern "system" fn(Handle, i32, *mut c_void, u32, *mut u32) -> i32 =
-            unsafe { std::mem::transmute(address) };
-        let count = handle_count();
-        let mut types = HashMap::new();
-        for handle in (4..65536usize).step_by(4) {
-            let mut flags = 0;
-            if unsafe { GetHandleInformation(handle as Handle, &mut flags) } == 0 {
-                continue;
-            }
-            let mut storage = vec![0usize; 512];
-            let mut returned = 0;
-            assert_eq!(
-                unsafe {
-                    query(
-                        handle as Handle,
-                        2,
-                        storage.as_mut_ptr().cast(),
-                        std::mem::size_of_val(storage.as_slice()) as u32,
-                        &mut returned,
-                    )
-                },
-                0
-            );
-            let name = unsafe { &*storage.as_ptr().cast::<UnicodeString>() };
-            let start = name.buffer as usize;
-            let low = storage.as_ptr() as usize;
-            assert!(
-                start >= low
-                    && start + usize::from(name.length)
-                        <= low + std::mem::size_of_val(storage.as_slice())
-            );
-            assert_eq!(name.length % 2, 0);
-            let value = String::from_utf16(unsafe {
-                std::slice::from_raw_parts(name.buffer, usize::from(name.length) / 2)
-            })
-            .unwrap();
-            types.insert(handle, value);
-        }
-        assert_eq!(
-            types.len() as u32,
-            count,
-            "diagnostic handle scan incomplete"
-        );
-        assert_eq!(handle_count(), count, "snapshot changed process handles");
-        types
-    }
-
-    #[test]
-    #[ignore = "isolated failed-create attribution"]
-    fn helper_failed_create_diagnostic() {
-        const MODE: &str = "EMUTRIM_ET20_FAILURE_DIAGNOSTIC";
-        let Some(mode) = std::env::var_os(MODE) else {
-            for mode in ["metadata", "native", "standard", "helper"] {
-                let status = Command::new(std::env::current_exe().unwrap())
-                    .args([
-                        "--exact",
-                        "platform::windows::tests::helper_failed_create_diagnostic",
-                        "--ignored",
-                        "--nocapture",
-                        "--test-threads=1",
-                    ])
-                    .env(MODE, mode)
-                    .status()
-                    .unwrap();
-                assert!(status.success());
-            }
-            return;
-        };
-        let cold = handle_count();
-        let status = Command::new(helper_executable(std::ffi::OsStr::new("cmd")).unwrap())
-            .args(["/d", "/c", "exit 0"])
-            .status()
-            .unwrap();
-        assert!(status.success());
-        let before = diagnostic_handle_types();
-        let baseline = handle_count();
-        let missing = std::env::temp_dir().join(format!("et20-missing-{}.exe", std::process::id()));
-        let before_exists = handle_count();
-        assert!(!missing.exists());
-        let after_exists = handle_count();
-        let mut counts = Vec::new();
-        for _ in 0..12 {
-            match mode.to_str().unwrap() {
-                "metadata" => {
-                    assert!(!missing.exists());
-                }
-                "native" => {
-                    let application = wide(missing.as_os_str()).unwrap();
-                    let mut command = application.clone();
-                    let mut startup: StartupInfo = unsafe { zeroed() };
-                    startup.size = size_of::<StartupInfo>() as u32;
-                    let mut info: ProcessInformation = unsafe { zeroed() };
-                    assert_eq!(
-                        unsafe {
-                            CreateProcessW(
-                                application.as_ptr(),
-                                command.as_mut_ptr(),
-                                ptr::null(),
-                                ptr::null(),
-                                0,
-                                0x0800_0000,
-                                ptr::null(),
-                                ptr::null(),
-                                &startup,
-                                &mut info,
-                            )
-                        },
-                        0
-                    );
-                    assert!(info.process.is_null() && info.thread.is_null());
-                }
-                "standard" => {
-                    assert!(Command::new(&missing).status().is_err());
-                }
-                "helper" => {
-                    assert!(run_shutdown_helper(
-                        Command::new(&missing),
-                        Instant::now() + Duration::from_secs(5)
-                    )
-                    .is_err());
-                }
-                _ => panic!("unknown mode"),
-            }
-            counts.push(handle_count());
-        }
-        let after = diagnostic_handle_types();
-        let retained: Vec<_> = after
-            .iter()
-            .filter(|(handle, _)| !before.contains_key(handle))
-            .collect();
-        println!("ET20 failed-mode={mode:?} cold={cold} baseline={baseline} before-exists={before_exists} after-exists={after_exists} counts={counts:?} retained-types={retained:?}");
-    }
-
     #[test]
     fn launched_process_must_own_console_or_be_ancestor() {
         let parents = HashMap::from([(50, (40, 2)), (40, (30, 1)), (70, (60, 1))]);
@@ -1694,13 +1527,17 @@ mod tests {
         // Errors after stream duplication/attribute setup must release all owners too.
         let missing = std::env::temp_dir().join(format!("et20-missing-{}.exe", std::process::id()));
         assert!(!missing.exists());
+        // A first failed Windows CreateProcessW independently initializes further
+        // OS resources. Attribute them via stdlib failure before testing our owner.
+        assert!(Command::new(&missing).status().is_err());
+        let failure_baseline = count();
         for _ in 0..12 {
             assert!(run_shutdown_helper(
                 Command::new(&missing),
                 Instant::now() + Duration::from_secs(5)
             )
             .is_err());
-            assert_eq!(count(), before, "failed creation leaked handles");
+            assert_eq!(count(), failure_baseline, "failed creation leaked handles");
             let error = (|| {
                 let mut attributes = HelperAttributes::new()?;
                 attributes.set(usize::MAX, &mut [ptr::null_mut::<c_void>()])
@@ -1708,9 +1545,28 @@ mod tests {
             .unwrap_err();
             assert!(error.raw_os_error().is_some());
             assert!(inherit_helper_handle(ptr::null_mut()).is_err());
-            assert_eq!(count(), before, "partial initialization leaked handles");
+            assert_eq!(
+                count(),
+                failure_baseline,
+                "partial initialization leaked handles"
+            );
         }
-        println!("ET20 cold={cold}, independent-runtime={before}, first-helper={}, repeated={counts:?}, failures={}", counts[0], count());
+        let dir = HelperOutputDir::new(Instant::now() + Duration::from_secs(5)).unwrap();
+        let error = run_shutdown_helper_in(sleeper_command(), Instant::now(), dir).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+        assert_eq!(
+            count(),
+            failure_baseline,
+            "expired prelaunch leaked handles"
+        );
+        let error = run_shutdown_helper(
+            sleeper_command(),
+            Instant::now() + Duration::from_millis(100),
+        )
+        .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+        assert_eq!(count(), failure_baseline, "timeout cleanup leaked handles");
+        println!("ET20 cold={cold}, independent-runtime={before}, first-helper={}, repeated={counts:?}, independent-failure={failure_baseline}, failures-and-timeout={}", counts[0], count());
     }
 
     #[test]
