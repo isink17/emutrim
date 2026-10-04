@@ -21,7 +21,10 @@ fn command_help_succeeds_and_describes_supported_syntax() {
         (&["restore", "--help"], "off is an alias"),
         (&["watch", "--help"], "--skip=GROUP"),
         (&["stats", "--help"], "--seconds=N"),
-        (&["tune-avd", "--help"], "4096 MB for detected 16 KB images"),
+        (
+            &["tune-avd", "--help"],
+            "4096 MB for API 37+ or detected 16 KB images",
+        ),
         (&["list-avds", "--help"], "Usage: emutrim list-avds"),
         (&["managed", "--help"], "root|status|setup|clean"),
         (&["managed", "root", "--help"], "managed root"),
