@@ -42,7 +42,7 @@ trait StopOps {
     fn shutdown(&self, port: u16, deadline: Instant) -> io::Result<()>;
     fn console_owner_pid(&self, port: u16) -> io::Result<Option<u32>>;
     fn process_parent_pid(&self, pid: u32) -> io::Result<Option<u32>>;
-    fn shutdown_helper_pids(&self, pid: u32) -> io::Result<Vec<u32>>;
+    fn shutdown_helper_pids(&self, pid: u32, deadline: Instant) -> io::Result<Vec<u32>>;
     fn watch_process(&self, pid: u32) -> io::Result<Box<dyn ProcessLiveness + '_>>;
     fn avd_exists(&self, name: &str) -> bool;
 }
@@ -68,8 +68,8 @@ impl StopOps for SystemStopOps {
     fn process_parent_pid(&self, pid: u32) -> io::Result<Option<u32>> {
         platform::process_parent_pid(pid)
     }
-    fn shutdown_helper_pids(&self, pid: u32) -> io::Result<Vec<u32>> {
-        platform::shutdown_helper_pids(pid)
+    fn shutdown_helper_pids(&self, pid: u32, deadline: Instant) -> io::Result<Vec<u32>> {
+        platform::shutdown_helper_pids(pid, deadline)
     }
     fn watch_process(&self, pid: u32) -> io::Result<Box<dyn ProcessLiveness + '_>> {
         Ok(Box::new(platform::ProcessWatch::open(pid)?))
@@ -289,7 +289,7 @@ fn wait_until_stopped<'a>(
     loop {
         let now = Instant::now();
         if now >= next_helper_check {
-            shutdown_helpers = ops.shutdown_helper_pids(owner_pid)?;
+            shutdown_helpers = ops.shutdown_helper_pids(owner_pid, deadline)?;
             for pid in &shutdown_helpers {
                 if !processes.0.iter().any(|process| process.pid == *pid) {
                     match ops.watch_process(*pid) {
@@ -413,6 +413,7 @@ mod tests {
         post_kill_devices: RefCell<VecDeque<Vec<adb::track::DeviceState>>>,
         process_states: RefCell<VecDeque<bool>>,
         shutdown_helpers: RefCell<VecDeque<Vec<u32>>>,
+        helper_timeout: bool,
         parent_pid: Option<u32>,
         parent_process_states: RefCell<VecDeque<bool>>,
         watched_pids: RefCell<Vec<u32>>,
@@ -492,8 +493,14 @@ mod tests {
             Ok(self.parent_pid)
         }
 
-        fn shutdown_helper_pids(&self, _pid: u32) -> io::Result<Vec<u32>> {
+        fn shutdown_helper_pids(&self, _pid: u32, _deadline: Instant) -> io::Result<Vec<u32>> {
             self.events.borrow_mut().push("helper");
+            if self.helper_timeout {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "helper enumeration timed out",
+                ));
+            }
             Ok(self
                 .shutdown_helpers
                 .borrow_mut()
@@ -740,6 +747,30 @@ mod tests {
         .unwrap();
         assert!(started.elapsed() >= Duration::from_secs(2));
         assert_eq!(&*ops.watched_pids.borrow(), &[88]);
+    }
+
+    #[test]
+    fn helper_enumeration_timeout_fails_closed() {
+        let ops = FakeOps {
+            helper_timeout: true,
+            ..Default::default()
+        };
+        ops.kills.borrow_mut().push(5554);
+        let mut processes = process_watches(&ops, 42);
+        let start = Instant::now();
+        let error = wait_until_stopped(
+            5554,
+            "emulator-5554",
+            42,
+            start + Duration::from_millis(200),
+            &ops,
+            &mut processes,
+        )
+        .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+        assert!(start.elapsed() < Duration::from_millis(200));
+        assert_eq!(&*ops.events.borrow(), &["helper"]);
+        assert!(ops.watched_pids.borrow().is_empty());
     }
 
     #[test]

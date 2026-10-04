@@ -2,7 +2,7 @@ use std::collections::HashSet;
 use std::io;
 use std::path::PathBuf;
 use std::process::Command;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const LSOF: &str = "/usr/sbin/lsof";
 const PS: &str = "/bin/ps";
@@ -159,7 +159,7 @@ pub fn process_parent_pid(pid: u32) -> io::Result<Option<u32>> {
     Ok((parent != 0 && parent != pid).then_some(parent))
 }
 
-pub fn shutdown_helper_pids(pid: u32) -> io::Result<Vec<u32>> {
+pub fn shutdown_helper_pids(pid: u32, _deadline: Instant) -> io::Result<Vec<u32>> {
     let output = Command::new(PS).args(["-axo", "pid=,command="]).output()?;
     if !output.status.success() {
         return Err(io::Error::other("failed to inspect Emulator processes"));
