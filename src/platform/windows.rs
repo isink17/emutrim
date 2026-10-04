@@ -1413,6 +1413,7 @@ mod tests {
             value
         }
         let before = count();
+        let mut counts = Vec::new();
         for _ in 0..12 {
             assert_eq!(
                 run_shutdown_helper(
@@ -1422,8 +1423,9 @@ mod tests {
                 .unwrap(),
                 b"123"
             );
+            counts.push(count());
         }
-        assert!(count() <= before + 2);
+        assert!(count() <= before + 2, "before={before}, after={counts:?}");
     }
 
     #[test]
