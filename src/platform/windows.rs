@@ -1370,12 +1370,8 @@ mod tests {
         let success = script_command("[Console]::Out.WriteLine('123')");
         let output_dir = HelperOutputDir::new(Instant::now() + Duration::from_secs(5)).unwrap();
         let path = output_dir.0.clone();
-        assert!(run_shutdown_helper_in(
-            success,
-            Instant::now() + Duration::from_secs(3),
-            output_dir
-        )
-        .is_ok());
+        run_shutdown_helper_in(success, Instant::now() + Duration::from_secs(3), output_dir)
+            .unwrap();
         assert!(!path.exists());
 
         let failure = script_command("exit 7");
