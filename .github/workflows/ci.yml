@@ -24,6 +24,9 @@ jobs:
         with:
           components: rustfmt, clippy
       - run: cargo fmt --check
+      - name: ET-20 failed creation attribution
+        if: runner.os == 'Windows'
+        run: cargo test --locked helper_failed_create_diagnostic -- --ignored --nocapture --test-threads=1
       - run: cargo test --locked
       - run: cargo clippy --locked --all-targets --all-features -- -D warnings
       - run: cargo build --release --locked
