@@ -129,7 +129,14 @@ establish either baseline, and no numeric allowance masks subsequent growth.
   observes both helper and descendant exit after RAII Job closure. The existing
   timeout test independently checks unrelated-process survival.
 - CI uses locked dependency resolution and a 15-minute job limit on all three
-  platforms. No production dependencies or runtime architecture changed.
+  platforms. An existing output-cleanup success test failed once without retaining
+  its underlying error at [2752204](https://github.com/isink17/emutrim/actions/runs/37204059804).
+  Its assertion now prints the returned error; the next full run at
+  [a6dd723](https://github.com/isink17/emutrim/actions/runs/37204276274) passed.
+  Windows CI also repeats the native lifecycle tests in three fresh processes to
+  check the intermittent failure under concurrent helper starts. No timing or
+  safety assertion was relaxed. No production dependencies or runtime architecture
+  changed.
 
 ## Microsoft references
 

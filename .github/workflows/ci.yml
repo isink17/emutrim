@@ -25,5 +25,13 @@ jobs:
           components: rustfmt, clippy
       - run: cargo fmt --check
       - run: cargo test --locked
+      - name: Repeat native Windows lifecycle tests
+        if: runner.os == 'Windows'
+        run: |
+          # Fresh test processes exercise cold initialization and concurrent helpers.
+          for ($attempt = 1; $attempt -le 3; $attempt++) {
+            cargo test --locked platform::windows::tests:: -- --nocapture
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
       - run: cargo clippy --locked --all-targets --all-features -- -D warnings
       - run: cargo build --release --locked
