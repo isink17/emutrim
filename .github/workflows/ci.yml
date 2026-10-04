@@ -13,6 +13,7 @@ jobs:
   verify:
     name: Verify (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
     strategy:
       fail-fast: false
       matrix:
@@ -23,9 +24,6 @@ jobs:
         with:
           components: rustfmt, clippy
       - run: cargo fmt --check
-      - name: ET-20 cold handle attribution
-        if: runner.os == 'Windows'
-        run: cargo test helper_cold_handle_diagnostic -- --ignored --nocapture --test-threads=1
-      - run: cargo test
-      - run: cargo clippy --all-targets --all-features -- -D warnings
-      - run: cargo build --release
+      - run: cargo test --locked
+      - run: cargo clippy --locked --all-targets --all-features -- -D warnings
+      - run: cargo build --release --locked

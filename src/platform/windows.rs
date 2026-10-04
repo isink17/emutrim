@@ -314,8 +314,6 @@ fn spawn_owned_helper(
             "helper command line too long",
         ));
     }
-    #[cfg(test)]
-    tests::record_handles("before-job");
     let job = unsafe { CreateJobObjectW(ptr::null(), ptr::null()) };
     if job.is_null() {
         return Err(io::Error::last_os_error());
@@ -334,8 +332,6 @@ fn spawn_owned_helper(
     {
         return Err(io::Error::last_os_error());
     }
-    #[cfg(test)]
-    tests::record_handles("job-configured");
     let stdin = OpenOptions::new().read(true).open("NUL")?;
     let inherited = [
         inherit_helper_handle(stdin.as_raw_handle())?,
@@ -345,15 +341,9 @@ fn spawn_owned_helper(
     let mut handles = inherited.each_ref().map(|handle| handle.0);
     let mut jobs = [job.0];
     // Values outlive attributes (including their destructor).
-    #[cfg(test)]
-    tests::record_handles("streams-duplicated");
     let mut attributes = HelperAttributes::new()?;
-    #[cfg(test)]
-    tests::record_handles("attributes-initialized");
     attributes.set(0x0002_000d, &mut jobs)?; // PROC_THREAD_ATTRIBUTE_JOB_LIST (Windows 10+).
     attributes.set(0x0002_0002, &mut handles)?; // PROC_THREAD_ATTRIBUTE_HANDLE_LIST.
-    #[cfg(test)]
-    tests::record_handles("attributes-updated");
     let mut startup: StartupInfoEx = unsafe { zeroed() };
     startup.basic.size = size_of::<StartupInfoEx>() as u32;
     startup.basic.flags = 0x100; // STARTF_USESTDHANDLES.
@@ -387,8 +377,6 @@ fn spawn_owned_helper(
     {
         return Err(io::Error::last_os_error());
     }
-    #[cfg(test)]
-    tests::record_handles("process-created");
     let _thread = OwnedHandle(info.thread);
     Ok(OwnedHelper {
         job: Some(job),
@@ -718,8 +706,14 @@ static HELPER_OUTPUT_ID: AtomicU64 = AtomicU64::new(0);
 struct HelperOutputDir(PathBuf);
 
 impl HelperOutputDir {
-    fn new() -> io::Result<Self> {
+    fn new(deadline: Instant) -> io::Result<Self> {
         loop {
+            if Instant::now() >= deadline {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "Emulator shutdown helper deadline expired during output setup",
+                ));
+            }
             let id = HELPER_OUTPUT_ID.fetch_add(1, Ordering::Relaxed);
             let path =
                 std::env::temp_dir().join(format!("emutrim-helper-{}-{id}", std::process::id()));
@@ -762,7 +756,7 @@ fn run_shutdown_helper(command: Command, deadline: Instant) -> io::Result<Vec<u8
             "Emulator shutdown helper deadline expired",
         ));
     }
-    let output_dir = HelperOutputDir::new()?;
+    let output_dir = HelperOutputDir::new(deadline)?;
     run_shutdown_helper_in(command, deadline, output_dir)
 }
 
@@ -781,19 +775,13 @@ fn run_shutdown_helper_in(
         .write(true)
         .create_new(true)
         .open(&stderr_path)?;
-    #[cfg(test)]
-    tests::record_handles("output-opened");
     let spawned = spawn_owned_helper(&command, &stdout, &stderr, deadline);
     drop(command);
     drop(stdout);
     drop(stderr);
-    #[cfg(test)]
-    tests::record_handles("spawn-returned-streams-closed");
     let result = (|| {
         let mut child = spawned?;
         let status = wait_for_shutdown_helper(&mut child, deadline)?;
-        #[cfg(test)]
-        tests::record_handles("wait-complete");
         if status != 0 {
             let stderr = fs::read(&stderr_path)?;
             return Err(io::Error::other(format!(
@@ -803,8 +791,6 @@ fn run_shutdown_helper_in(
         }
         fs::read(stdout_path)
     })();
-    #[cfg(test)]
-    tests::record_handles("child-dropped");
     match (result, output_dir.cleanup()) {
         (Ok(output), Ok(())) => Ok(output),
         (Err(primary), Ok(())) => Err(primary),
@@ -1150,216 +1136,6 @@ pub fn process_stats(pid: u32) -> io::Result<ProcessStats> {
 mod tests {
     use super::*;
 
-    thread_local! {
-        static HANDLE_STAGES: std::cell::RefCell<Option<Vec<(&'static str, u32)>>> = const { std::cell::RefCell::new(None) };
-    }
-
-    fn handle_count() -> u32 {
-        let mut count = 0;
-        assert_ne!(
-            unsafe { GetProcessHandleCount(GetCurrentProcess(), &mut count) },
-            0
-        );
-        count
-    }
-
-    pub(super) fn record_handles(stage: &'static str) {
-        HANDLE_STAGES.with(|stages| {
-            if let Some(stages) = stages.borrow_mut().as_mut() {
-                stages.push((stage, handle_count()));
-            }
-        });
-    }
-
-    // Diagnostic only: documented NtQueryObject ObjectTypeInformation identifies
-    // types, never object names. The bounded handle scan must cover the full count.
-    // This ntdll interface is deliberately excluded from production and removed
-    // once first-use attribution is complete.
-    fn diagnostic_handle_types() -> HashMap<usize, String> {
-        #[repr(C)]
-        struct UnicodeString {
-            length: u16,
-            capacity: u16,
-            buffer: *const u16,
-        }
-        #[link(name = "kernel32")]
-        extern "system" {
-            fn GetHandleInformation(handle: Handle, flags: *mut u32) -> i32;
-        }
-        #[link(name = "ntdll")]
-        extern "system" {
-            fn NtQueryObject(
-                handle: Handle,
-                class: i32,
-                info: *mut c_void,
-                size: u32,
-                returned: *mut u32,
-            ) -> i32;
-        }
-        let count = handle_count();
-        let mut types = HashMap::new();
-        for handle in (4..65536usize).step_by(4) {
-            let mut flags = 0;
-            if unsafe { GetHandleInformation(handle as Handle, &mut flags) } == 0 {
-                continue;
-            }
-            let mut storage = vec![0usize; 512];
-            let mut returned = 0;
-            assert_eq!(
-                unsafe {
-                    NtQueryObject(
-                        handle as Handle,
-                        2,
-                        storage.as_mut_ptr().cast(),
-                        std::mem::size_of_val(storage.as_slice()) as u32,
-                        &mut returned,
-                    )
-                },
-                0
-            );
-            let name = unsafe { &*storage.as_ptr().cast::<UnicodeString>() };
-            let start = name.buffer as usize;
-            let low = storage.as_ptr() as usize;
-            assert!(
-                start >= low
-                    && start + usize::from(name.length)
-                        <= low + std::mem::size_of_val(storage.as_slice())
-            );
-            assert_eq!(name.length % 2, 0);
-            let value = String::from_utf16(unsafe {
-                std::slice::from_raw_parts(name.buffer, usize::from(name.length) / 2)
-            })
-            .unwrap();
-            types.insert(handle, value);
-        }
-        assert_eq!(
-            types.len() as u32,
-            count,
-            "diagnostic handle scan incomplete"
-        );
-        assert_eq!(handle_count(), count, "snapshot changed process handles");
-        types
-    }
-
-    #[test]
-    #[ignore = "isolated first-use attribution diagnostic"]
-    fn helper_cold_handle_diagnostic() {
-        const MODE: &str = "EMUTRIM_ET20_DIAGNOSTIC";
-        let Some(mode) = std::env::var_os(MODE) else {
-            for mode in [
-                "control",
-                "sleep",
-                "attributes",
-                "native",
-                "standard",
-                "helper",
-            ] {
-                let status = Command::new(std::env::current_exe().unwrap())
-                    .args([
-                        "--exact",
-                        "platform::windows::tests::helper_cold_handle_diagnostic",
-                        "--ignored",
-                        "--nocapture",
-                        "--test-threads=1",
-                    ])
-                    .env(MODE, mode)
-                    .status()
-                    .unwrap();
-                assert!(status.success());
-            }
-            return;
-        };
-        HANDLE_STAGES.with(|stages| *stages.borrow_mut() = Some(Vec::new()));
-        record_handles("cold");
-        let before = diagnostic_handle_types();
-        record_handles("snapshot-complete");
-        match mode.to_str().unwrap() {
-            "control" => {
-                let _ = Instant::now();
-                let _ = script_command("exit 0");
-            }
-            "sleep" => thread::sleep(Duration::from_millis(20)),
-            "attributes" => {
-                let attributes = HelperAttributes::new().unwrap();
-                record_handles("attributes-live");
-                drop(attributes);
-            }
-            "native" => {
-                let executable = helper_executable(std::ffi::OsStr::new("cmd")).unwrap();
-                let application = wide(executable.as_os_str()).unwrap();
-                let mut command = Vec::new();
-                quote_helper_arg(executable.as_os_str(), &mut command).unwrap();
-                command.extend(" /d /c exit 0".encode_utf16());
-                command.push(0);
-                for _ in 0..2 {
-                    let mut startup: StartupInfo = unsafe { zeroed() };
-                    startup.size = size_of::<StartupInfo>() as u32;
-                    let mut info: ProcessInformation = unsafe { zeroed() };
-                    assert_ne!(
-                        unsafe {
-                            CreateProcessW(
-                                application.as_ptr(),
-                                command.as_mut_ptr(),
-                                ptr::null(),
-                                ptr::null(),
-                                0,
-                                0x0800_0000,
-                                ptr::null(),
-                                ptr::null(),
-                                &startup,
-                                &mut info,
-                            )
-                        },
-                        0
-                    );
-                    let process = OwnedHandle(info.process);
-                    let thread = OwnedHandle(info.thread);
-                    record_handles("plain-native-created");
-                    assert_eq!(
-                        unsafe { WaitForSingleObject(process.0, 5000) },
-                        WAIT_OBJECT_0
-                    );
-                    drop(thread);
-                    drop(process);
-                    record_handles("plain-native-closed");
-                }
-            }
-            "standard" => {
-                for _ in 0..2 {
-                    let status =
-                        Command::new(helper_executable(std::ffi::OsStr::new("cmd")).unwrap())
-                            .args(["/d", "/c", "exit 0"])
-                            .status()
-                            .unwrap();
-                    assert!(status.success());
-                    record_handles("standard-closed");
-                }
-            }
-            "helper" => {
-                for _ in 0..2 {
-                    assert_eq!(
-                        run_shutdown_helper(
-                            script_command("[Console]::Out.Write('123')"),
-                            Instant::now() + Duration::from_secs(5)
-                        )
-                        .unwrap(),
-                        b"123"
-                    );
-                    record_handles("operation-complete");
-                }
-            }
-            _ => panic!("unknown diagnostic mode"),
-        }
-        record_handles("end");
-        let after = diagnostic_handle_types();
-        let retained: Vec<_> = after
-            .iter()
-            .filter(|(handle, _)| !before.contains_key(handle))
-            .collect();
-        let stages = HANDLE_STAGES.with(|stages| stages.borrow_mut().take().unwrap());
-        println!("ET20 mode={mode:?} stages={stages:?} retained-types={retained:?}");
-    }
-
     #[test]
     fn launched_process_must_own_console_or_be_ancestor() {
         let parents = HashMap::from([(50, (40, 2)), (40, (30, 1)), (70, (60, 1))]);
@@ -1480,7 +1256,7 @@ mod tests {
 
     #[test]
     fn helper_timeout_reaps_only_its_owned_process() {
-        let output = HelperOutputDir::new().unwrap();
+        let output = HelperOutputDir::new(Instant::now() + Duration::from_secs(5)).unwrap();
         let stdout = OpenOptions::new()
             .write(true)
             .create_new(true)
@@ -1527,9 +1303,72 @@ mod tests {
     }
 
     #[test]
+    fn helper_job_drop_terminates_owned_descendant() {
+        let output = HelperOutputDir::new(Instant::now() + Duration::from_secs(5)).unwrap();
+        let stdout_path = output.0.join("stdout");
+        let stdout = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&stdout_path)
+            .unwrap();
+        let stderr = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(output.0.join("stderr"))
+            .unwrap();
+        let command = script_command("$child = Start-Process -FilePath (Join-Path $PSHOME 'powershell.exe') -ArgumentList '-NoProfile','-NonInteractive','-Command','Start-Sleep -Seconds 30' -PassThru; [Console]::Out.WriteLine($child.Id); Start-Sleep -Seconds 30");
+        let helper = spawn_owned_helper(
+            &command,
+            &stdout,
+            &stderr,
+            Instant::now() + Duration::from_secs(5),
+        )
+        .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let descendant = loop {
+            let bytes = fs::read(&stdout_path).unwrap();
+            if bytes.ends_with(b"\n") {
+                let pids = parse_shutdown_helper_pids(&bytes).unwrap();
+                assert_eq!(pids.len(), 1);
+                break open_process(pids[0], SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION)
+                    .unwrap()
+                    .unwrap();
+            }
+            assert!(
+                Instant::now() < deadline,
+                "helper did not report descendant PID"
+            );
+            thread::sleep(Duration::from_millis(20));
+        };
+        let mut in_job = 0;
+        assert_ne!(
+            unsafe { IsProcessInJob(descendant.0, helper.job.as_ref().unwrap().0, &mut in_job) },
+            0
+        );
+        assert_ne!(in_job, 0);
+        // Keep a second, non-inheritable process handle to observe exit after Drop.
+        let mut process = ptr::null_mut();
+        let current = unsafe { GetCurrentProcess() };
+        assert_ne!(
+            unsafe { DuplicateHandle(current, helper.process.0, current, &mut process, 0, 0, 2) },
+            0
+        );
+        let process = OwnedHandle(process);
+        drop(helper);
+        assert_eq!(
+            unsafe { WaitForSingleObject(process.0, 1000) },
+            WAIT_OBJECT_0
+        );
+        assert_eq!(
+            unsafe { WaitForSingleObject(descendant.0, 1000) },
+            WAIT_OBJECT_0
+        );
+    }
+
+    #[test]
     fn helper_output_is_removed_after_success_failure_and_timeout() {
         let success = script_command("[Console]::Out.WriteLine('123')");
-        let output_dir = HelperOutputDir::new().unwrap();
+        let output_dir = HelperOutputDir::new(Instant::now() + Duration::from_secs(5)).unwrap();
         let path = output_dir.0.clone();
         assert!(run_shutdown_helper_in(
             success,
@@ -1540,7 +1379,7 @@ mod tests {
         assert!(!path.exists());
 
         let failure = script_command("exit 7");
-        let output_dir = HelperOutputDir::new().unwrap();
+        let output_dir = HelperOutputDir::new(Instant::now() + Duration::from_secs(5)).unwrap();
         let path = output_dir.0.clone();
         assert!(run_shutdown_helper_in(
             failure,
@@ -1550,7 +1389,7 @@ mod tests {
         .is_err());
         assert!(!path.exists());
 
-        let output_dir = HelperOutputDir::new().unwrap();
+        let output_dir = HelperOutputDir::new(Instant::now() + Duration::from_secs(5)).unwrap();
         let path = output_dir.0.clone();
         let started = Instant::now();
         let error = run_shutdown_helper_in(
@@ -1586,6 +1425,21 @@ mod tests {
     }
 
     #[test]
+    fn helper_output_setup_and_prelaunch_honor_expired_deadline() {
+        let deadline = Instant::now();
+        assert_eq!(
+            HelperOutputDir::new(deadline).err().unwrap().kind(),
+            io::ErrorKind::TimedOut
+        );
+        let dir = HelperOutputDir::new(Instant::now() + Duration::from_secs(5)).unwrap();
+        let path = dir.0.clone();
+        let error = run_shutdown_helper_in(sleeper_command(), deadline, dir).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+        assert!(error.to_string().contains("before spawn"));
+        assert!(!path.exists());
+    }
+
+    #[test]
     fn helper_prelaunch_failures_remove_partial_output() {
         let mut commands = vec![Command::new(
             std::env::temp_dir().join("et20-missing-executable.exe"),
@@ -1597,7 +1451,7 @@ mod tests {
         overrides.current_dir(std::env::temp_dir());
         commands.push(overrides);
         for command in commands {
-            let dir = HelperOutputDir::new().unwrap();
+            let dir = HelperOutputDir::new(Instant::now() + Duration::from_secs(5)).unwrap();
             let path = dir.0.clone();
             assert!(
                 run_shutdown_helper_in(command, Instant::now() + Duration::from_secs(5), dir)
@@ -1605,7 +1459,7 @@ mod tests {
             );
             assert!(!path.exists());
         }
-        let dir = HelperOutputDir::new().unwrap();
+        let dir = HelperOutputDir::new(Instant::now() + Duration::from_secs(5)).unwrap();
         let path = dir.0.clone();
         fs::write(path.join("stderr"), b"existing").unwrap();
         assert!(run_shutdown_helper_in(
@@ -1627,6 +1481,7 @@ mod tests {
                     "--exact",
                     "platform::windows::tests::helper_repeated_creation_does_not_leak_handles",
                     "--test-threads=1",
+                    "--nocapture",
                 ])
                 .env(ISOLATED, "1")
                 .status()
@@ -1642,16 +1497,15 @@ mod tests {
             );
             value
         }
-        // First use adds five persistent handles on windows-latest; measure repeated
-        // creation after initialization, without relaxing the per-run leak threshold.
-        assert_eq!(
-            run_shutdown_helper(
-                script_command("[Console]::Out.Write('123')"),
-                Instant::now() + Duration::from_secs(5)
-            )
-            .unwrap(),
-            b"123"
-        );
+        // Windows CreateProcessW initializes four ETW registrations and one registry
+        // key on first use (see docs/ET-20-AUDIT.md). Initialize through an independent
+        // stdlib launch so even the first EmuTrim helper must return to the baseline.
+        let cold = count();
+        let status = Command::new(helper_executable(std::ffi::OsStr::new("cmd")).unwrap())
+            .args(["/d", "/c", "exit 0"])
+            .status()
+            .unwrap();
+        assert!(status.success());
         let before = count();
         let mut counts = Vec::new();
         for _ in 0..12 {
@@ -1664,8 +1518,32 @@ mod tests {
                 b"123"
             );
             counts.push(count());
+            assert_eq!(
+                count(),
+                before,
+                "cold={cold}, baseline={before}, helpers={counts:?}"
+            );
         }
-        assert!(count() <= before + 2, "before={before}, after={counts:?}");
+        // Errors after stream duplication/attribute setup must release all owners too.
+        let missing = std::env::temp_dir().join(format!("et20-missing-{}.exe", std::process::id()));
+        assert!(!missing.exists());
+        for _ in 0..12 {
+            assert!(run_shutdown_helper(
+                Command::new(&missing),
+                Instant::now() + Duration::from_secs(5)
+            )
+            .is_err());
+            assert_eq!(count(), before, "failed creation leaked handles");
+            let error = (|| {
+                let mut attributes = HelperAttributes::new()?;
+                attributes.set(usize::MAX, &mut [ptr::null_mut::<c_void>()])
+            })()
+            .unwrap_err();
+            assert!(error.raw_os_error().is_some());
+            assert!(inherit_helper_handle(ptr::null_mut()).is_err());
+            assert_eq!(count(), before, "partial initialization leaked handles");
+        }
+        println!("ET20 cold={cold}, independent-runtime={before}, first-helper={}, repeated={counts:?}, failures={}", counts[0], count());
     }
 
     #[test]
