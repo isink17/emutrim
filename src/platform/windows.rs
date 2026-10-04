@@ -314,6 +314,8 @@ fn spawn_owned_helper(
             "helper command line too long",
         ));
     }
+    #[cfg(test)]
+    tests::record_handles("before-job");
     let job = unsafe { CreateJobObjectW(ptr::null(), ptr::null()) };
     if job.is_null() {
         return Err(io::Error::last_os_error());
@@ -332,6 +334,8 @@ fn spawn_owned_helper(
     {
         return Err(io::Error::last_os_error());
     }
+    #[cfg(test)]
+    tests::record_handles("job-configured");
     let stdin = OpenOptions::new().read(true).open("NUL")?;
     let inherited = [
         inherit_helper_handle(stdin.as_raw_handle())?,
@@ -341,9 +345,15 @@ fn spawn_owned_helper(
     let mut handles = inherited.each_ref().map(|handle| handle.0);
     let mut jobs = [job.0];
     // Values outlive attributes (including their destructor).
+    #[cfg(test)]
+    tests::record_handles("streams-duplicated");
     let mut attributes = HelperAttributes::new()?;
+    #[cfg(test)]
+    tests::record_handles("attributes-initialized");
     attributes.set(0x0002_000d, &mut jobs)?; // PROC_THREAD_ATTRIBUTE_JOB_LIST (Windows 10+).
     attributes.set(0x0002_0002, &mut handles)?; // PROC_THREAD_ATTRIBUTE_HANDLE_LIST.
+    #[cfg(test)]
+    tests::record_handles("attributes-updated");
     let mut startup: StartupInfoEx = unsafe { zeroed() };
     startup.basic.size = size_of::<StartupInfoEx>() as u32;
     startup.basic.flags = 0x100; // STARTF_USESTDHANDLES.
@@ -377,6 +387,8 @@ fn spawn_owned_helper(
     {
         return Err(io::Error::last_os_error());
     }
+    #[cfg(test)]
+    tests::record_handles("process-created");
     let _thread = OwnedHandle(info.thread);
     Ok(OwnedHelper {
         job: Some(job),
@@ -769,13 +781,19 @@ fn run_shutdown_helper_in(
         .write(true)
         .create_new(true)
         .open(&stderr_path)?;
+    #[cfg(test)]
+    tests::record_handles("output-opened");
     let spawned = spawn_owned_helper(&command, &stdout, &stderr, deadline);
     drop(command);
     drop(stdout);
     drop(stderr);
+    #[cfg(test)]
+    tests::record_handles("spawn-returned-streams-closed");
     let result = (|| {
         let mut child = spawned?;
         let status = wait_for_shutdown_helper(&mut child, deadline)?;
+        #[cfg(test)]
+        tests::record_handles("wait-complete");
         if status != 0 {
             let stderr = fs::read(&stderr_path)?;
             return Err(io::Error::other(format!(
@@ -785,6 +803,8 @@ fn run_shutdown_helper_in(
         }
         fs::read(stdout_path)
     })();
+    #[cfg(test)]
+    tests::record_handles("child-dropped");
     match (result, output_dir.cleanup()) {
         (Ok(output), Ok(())) => Ok(output),
         (Err(primary), Ok(())) => Err(primary),
@@ -1129,6 +1149,81 @@ pub fn process_stats(pid: u32) -> io::Result<ProcessStats> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    thread_local! {
+        static HANDLE_STAGES: std::cell::RefCell<Option<Vec<(&'static str, u32)>>> = const { std::cell::RefCell::new(None) };
+    }
+
+    fn handle_count() -> u32 {
+        let mut count = 0;
+        assert_ne!(
+            unsafe { GetProcessHandleCount(GetCurrentProcess(), &mut count) },
+            0
+        );
+        count
+    }
+
+    pub(super) fn record_handles(stage: &'static str) {
+        HANDLE_STAGES.with(|stages| {
+            if let Some(stages) = stages.borrow_mut().as_mut() {
+                stages.push((stage, handle_count()));
+            }
+        });
+    }
+
+    #[test]
+    #[ignore = "isolated first-use attribution diagnostic"]
+    fn helper_cold_handle_diagnostic() {
+        const MODE: &str = "EMUTRIM_ET20_DIAGNOSTIC";
+        let Some(mode) = std::env::var_os(MODE) else {
+            for mode in ["control", "sleep", "attributes", "helper"] {
+                let status = Command::new(std::env::current_exe().unwrap())
+                    .args([
+                        "--exact",
+                        "platform::windows::tests::helper_cold_handle_diagnostic",
+                        "--ignored",
+                        "--nocapture",
+                        "--test-threads=1",
+                    ])
+                    .env(MODE, mode)
+                    .status()
+                    .unwrap();
+                assert!(status.success());
+            }
+            return;
+        };
+        HANDLE_STAGES.with(|stages| *stages.borrow_mut() = Some(Vec::new()));
+        record_handles("cold");
+        match mode.to_str().unwrap() {
+            "control" => {
+                let _ = Instant::now();
+                let _ = script_command("exit 0");
+            }
+            "sleep" => thread::sleep(Duration::from_millis(20)),
+            "attributes" => {
+                let attributes = HelperAttributes::new().unwrap();
+                record_handles("attributes-live");
+                drop(attributes);
+            }
+            "helper" => {
+                for _ in 0..2 {
+                    assert_eq!(
+                        run_shutdown_helper(
+                            script_command("[Console]::Out.Write('123')"),
+                            Instant::now() + Duration::from_secs(5)
+                        )
+                        .unwrap(),
+                        b"123"
+                    );
+                    record_handles("operation-complete");
+                }
+            }
+            _ => panic!("unknown diagnostic mode"),
+        }
+        record_handles("end");
+        let stages = HANDLE_STAGES.with(|stages| stages.borrow_mut().take().unwrap());
+        println!("ET20 mode={mode:?} stages={stages:?}");
+    }
 
     #[test]
     fn launched_process_must_own_console_or_be_ancestor() {
