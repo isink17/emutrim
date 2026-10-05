@@ -1,0 +1,85 @@
+use serde::{Deserialize, Serialize};
+#[cfg(any(test, all(target_os = "macos", target_arch = "aarch64")))]
+use std::io;
+use std::path::PathBuf;
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub(crate) enum State {
+    Reserved,
+    SocketsConfirmed,
+    LaunchIntent,
+    SpawnedUnverified,
+    VerifiedActive,
+    SafeAbort,
+    Quarantined,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct AvdIdentity {
+    pub name: String,
+    pub path: PathBuf,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Record {
+    pub schema_version: u32,
+    pub port: u16,
+    pub serial: String,
+    pub avd: Option<AvdIdentity>,
+    pub state: State,
+}
+
+#[cfg(any(test, all(target_os = "macos", target_arch = "aarch64")))]
+fn invalid(message: &str) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, message)
+}
+
+#[cfg(any(test, all(target_os = "macos", target_arch = "aarch64")))]
+fn valid_port(port: u16) -> bool {
+    (5554..=5682).contains(&port) && port.is_multiple_of(2)
+}
+
+#[cfg(any(test, all(target_os = "macos", target_arch = "aarch64")))]
+impl Record {
+    pub(crate) fn parse(bytes: &[u8], port: u16) -> io::Result<Self> {
+        if bytes.len() > 16 * 1024 {
+            return Err(invalid("reservation record exceeds size limit"));
+        }
+        let record: Self =
+            serde_json::from_slice(bytes).map_err(|_| invalid("invalid reservation record"))?;
+        if !valid_port(port)
+            || record.schema_version != 1
+            || record.port != port
+            || record.serial != format!("emulator-{port}")
+            || (record.avd.is_none() && record.state != State::SafeAbort)
+        {
+            return Err(invalid("reservation identity or schema mismatch"));
+        }
+        if let Some(avd) = &record.avd {
+            if avd.name.is_empty()
+                || avd.name.len() > 128
+                || !avd
+                    .name
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+                || avd.name == "."
+                || avd.name == ".."
+                || !avd.path.is_absolute()
+                || avd
+                    .path
+                    .components()
+                    .any(|c| c == std::path::Component::ParentDir)
+            {
+                return Err(invalid("invalid requested AVD identity"));
+            }
+        }
+        Ok(record)
+    }
+}
+
+#[cfg(test)]
+#[path = "reservation/schema_tests.rs"]
+mod tests;

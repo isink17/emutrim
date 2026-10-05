@@ -167,30 +167,150 @@ fn disk_usage(path: &Path) -> io::Result<u64> {
 }
 
 fn clean(layout: &Layout, yes: bool) -> io::Result<()> {
-    let size = disk_usage(&layout.managed)?;
-    println!("would remove {} ({size} bytes)", layout.managed.display());
+    let plan = plan_managed_clean(layout);
+    println!(
+        "would remove {} ({})",
+        plan.path.display(),
+        plan.size
+            .map_or_else(|| "size unknown".into(), |size| format!("{size} bytes"))
+    );
+    if let Some(reason) = &plan.blocker {
+        println!("cleanup blocked: {reason}");
+    } else {
+        println!("cleanup: eligible via managed clean");
+    }
     if !yes {
         return Ok(());
     }
-    let active = running_managed_emulators(layout)?;
-    if !active.is_empty() {
-        return Err(io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            format!("managed Emulator running; PID(s): {}", active.join(", ")),
-        ));
+    if let Some(reason) = plan.blocker {
+        return Err(io::Error::new(io::ErrorKind::PermissionDenied, reason));
     }
-    if layout.managed.exists() {
-        let canonical_root = layout.root.canonicalize()?;
-        if layout.managed.exists() && !layout.managed.canonicalize()?.starts_with(&canonical_root) {
-            return Err(io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                "managed path escapes EmuTrim root",
-            ));
-        }
-        fs::remove_dir_all(&layout.managed)?;
+    // Replan immediately before the mutation to catch changed paths or process state.
+    let current = plan_managed_clean(layout);
+    if let Some(reason) = current.blocker {
+        return Err(io::Error::new(io::ErrorKind::PermissionDenied, reason));
+    }
+    if current.exists {
+        fs::remove_dir_all(&current.path)?;
     }
     println!("managed payloads removed");
     Ok(())
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct ManagedCleanPlan {
+    pub(crate) path: PathBuf,
+    pub(crate) exists: bool,
+    pub(crate) size: Option<u64>,
+    pub(crate) blocker: Option<String>,
+}
+
+pub(crate) fn plan_managed_clean(layout: &Layout) -> ManagedCleanPlan {
+    plan_managed_clean_with(layout, running_managed_emulators)
+}
+
+fn plan_managed_clean_with(
+    layout: &Layout,
+    running: impl FnOnce(&Layout) -> io::Result<Vec<String>>,
+) -> ManagedCleanPlan {
+    let make = |exists, size, blocker| ManagedCleanPlan {
+        path: layout.managed.clone(),
+        exists,
+        size,
+        blocker,
+    };
+    let metadata = match fs::symlink_metadata(&layout.managed) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return make(false, Some(0), None),
+        Err(error) => {
+            return make(
+                false,
+                None,
+                Some(format!("managed path inaccessible: {error}")),
+            )
+        }
+    };
+    if is_link_or_reparse(&metadata) {
+        return make(
+            true,
+            None,
+            Some("managed path is a symlink or reparse point".into()),
+        );
+    }
+    if !metadata.is_dir() {
+        return make(true, None, Some("managed path is not a directory".into()));
+    }
+    let root = match fs::symlink_metadata(&layout.root) {
+        Ok(meta) if meta.is_dir() && !is_link_or_reparse(&meta) => layout.root.canonicalize(),
+        Ok(_) => {
+            return make(
+                true,
+                None,
+                Some("EmuTrim root is not a real directory".into()),
+            )
+        }
+        Err(error) => {
+            return make(
+                true,
+                None,
+                Some(format!("EmuTrim root unavailable: {error}")),
+            )
+        }
+    };
+    let managed = match layout.managed.canonicalize() {
+        Ok(path) => path,
+        Err(error) => {
+            return make(
+                true,
+                None,
+                Some(format!("managed path unavailable: {error}")),
+            )
+        }
+    };
+    let root = match root {
+        Ok(path) => path,
+        Err(error) => {
+            return make(
+                true,
+                None,
+                Some(format!("EmuTrim root unavailable: {error}")),
+            )
+        }
+    };
+    if managed != root.join("managed") || !managed.starts_with(&root) {
+        return make(true, None, Some("managed path escapes EmuTrim root".into()));
+    }
+    let size = match disk_usage(&layout.managed) {
+        Ok(size) => size,
+        Err(error) => {
+            return make(
+                true,
+                None,
+                Some(format!("unsafe or inaccessible managed tree: {error}")),
+            )
+        }
+    };
+    let active = match running(layout) {
+        Ok(active) => active,
+        Err(error) => {
+            return make(
+                true,
+                Some(size),
+                Some(format!("running Emulator state unknown: {error}")),
+            )
+        }
+    };
+    if !active.is_empty() {
+        return make(
+            true,
+            Some(size),
+            Some(format!(
+                "managed Emulator running; PID(s): {}",
+                active.join(", ")
+            )),
+        );
+    }
+    make(true, Some(size), None)
 }
 
 #[derive(Clone, Debug)]
@@ -634,6 +754,28 @@ pub(crate) fn check_target_not_running(
     check_targets_not_running(std::slice::from_ref(target), layout, ops)
 }
 
+pub(crate) fn assess_testlab_avd_cleanup(
+    layout: &Layout,
+    name: &str,
+) -> (bool, Result<(), String>) {
+    assess_testlab_avd_cleanup_with(layout, name, &SystemClearOps)
+}
+
+fn assess_testlab_avd_cleanup_with(
+    layout: &Layout,
+    name: &str,
+    ops: &impl ClearOps,
+) -> (bool, Result<(), String>) {
+    let plan = match plan_clear(layout, Some(name)) {
+        Ok(plan) => plan,
+        Err(error) => return (false, Err(error.to_string())),
+    };
+    (
+        true,
+        plan.check_running(ops).map_err(|error| error.to_string()),
+    )
+}
+
 fn check_targets_not_running(
     targets: &[ClearTarget],
     layout: &Layout,
@@ -984,6 +1126,73 @@ mod tests {
     }
 
     #[test]
+    fn managed_clean_plan_reports_eligible_running_and_ambiguous_states() {
+        let layout = clear_fixture(&[]);
+        let eligible = plan_managed_clean_with(&layout, |_| Ok(Vec::new()));
+        assert!(eligible.blocker.is_none());
+        assert!(eligible.exists);
+        assert!(eligible.size.unwrap() > 0);
+        assert_eq!(eligible.path, layout.managed);
+
+        let running = plan_managed_clean_with(&layout, |_| Ok(vec!["1234".into()]));
+        assert!(running.blocker.unwrap().contains("PID(s): 1234"));
+        let unknown =
+            plan_managed_clean_with(&layout, |_| Err(io::Error::other("process query failed")));
+        assert!(unknown.blocker.unwrap().contains("state unknown"));
+        fs::remove_dir_all(layout.root).unwrap();
+
+        let layout = clear_fixture(&[]);
+        fs::write(layout.managed.join("bad-link-target"), b"outside").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            symlink(
+                layout.managed.join("bad-link-target"),
+                layout.managed.join("link"),
+            )
+            .unwrap();
+            assert!(plan_managed_clean_with(&layout, |_| Ok(Vec::new()))
+                .blocker
+                .unwrap()
+                .contains("symlink"));
+        }
+        fs::remove_dir_all(layout.root).unwrap();
+    }
+
+    #[test]
+    fn managed_clean_plan_accepts_manifest_only_and_sdk_cache_partial_setup() {
+        let layout = clear_fixture(&[]);
+        fs::remove_dir_all(&layout.sdk).unwrap();
+        fs::write(&layout.manifest, br#"{"schema":1,"avds":[]}"#).unwrap();
+        let plan = plan_managed_clean_with(&layout, |_| Ok(Vec::new()));
+        assert!(plan.blocker.is_none());
+        assert!(plan.size.unwrap() > 0);
+
+        fs::create_dir_all(layout.sdk.join(".cache")).unwrap();
+        fs::write(layout.sdk.join(".cache/metadata"), b"partial SDK metadata").unwrap();
+        let plan = plan_managed_clean_with(&layout, |_| Ok(Vec::new()));
+        assert!(plan.blocker.is_none());
+        assert!(plan.size.unwrap() > 20);
+        fs::remove_dir_all(layout.root).unwrap();
+    }
+
+    #[test]
+    fn managed_avd_cleanup_plan_covers_eligible_and_running_blocker() {
+        let layout = clear_fixture(&["Alpha"]);
+        assert_eq!(
+            assess_testlab_avd_cleanup_with(&layout, "Alpha", &NoConsoles),
+            (true, Ok(()))
+        );
+        let (owned, running) =
+            assess_testlab_avd_cleanup_with(&layout, "Alpha", &RunningManagedProcess);
+        assert!(owned);
+        assert!(running.unwrap_err().contains("process running"));
+        let (owned, external) = assess_testlab_avd_cleanup_with(&layout, "External", &NoConsoles);
+        assert!(!owned && external.is_err());
+        fs::remove_dir_all(layout.root).unwrap();
+    }
+
+    #[test]
     fn process_scan_finds_qemu_under_managed_emulator_package() {
         let processes = "14454 1 /Users/test/.emutrim/managed/sdk/emulator/qemu/darwin-aarch64/qemu-system-aarch64 -avd Test\n14500 1 /Applications/Android Studio.app/emulator/qemu-system-aarch64\n";
         assert_eq!(
@@ -1020,6 +1229,50 @@ mod tests {
             serde_json::from_slice(&fs::read(&layout.manifest).unwrap()).unwrap();
         assert_eq!(manifest["avds"], serde_json::json!(["Beta"]));
         assert_eq!(manifest["other_metadata"]["keep"], true);
+        fs::remove_dir_all(layout.root).unwrap();
+    }
+
+    #[test]
+    fn testlab_cleanup_assessment_reuses_manifest_pending_and_running_guards() {
+        let layout = clear_fixture(&["Alpha"]);
+        assert_eq!(
+            assess_testlab_avd_cleanup_with(&layout, "Alpha", &NoConsoles),
+            (true, Ok(()))
+        );
+        assert!(!assess_testlab_avd_cleanup_with(&layout, "Outside", &NoConsoles).0);
+        let mut manifest: serde_json::Value =
+            serde_json::from_slice(&fs::read(&layout.manifest).unwrap()).unwrap();
+        manifest["avds"] = serde_json::json!(["../outside"]);
+        fs::write(&layout.manifest, serde_json::to_vec(&manifest).unwrap()).unwrap();
+        assert!(assess_testlab_avd_cleanup(&layout, "Alpha")
+            .1
+            .unwrap_err()
+            .contains("invalid"));
+        fs::remove_dir_all(layout.root).unwrap();
+
+        let layout = clear_fixture(&["Alpha"]);
+        let plan = plan_clear(&layout, Some("Alpha")).unwrap();
+        assert!(plan
+            .check_running(&RunningManagedProcess)
+            .unwrap_err()
+            .to_string()
+            .contains("process running"));
+        assert!(plan
+            .check_running(&OneConsole {
+                name: Some("Alpha"),
+                auth_fails: false
+            })
+            .unwrap_err()
+            .to_string()
+            .contains("running as emulator"));
+        assert!(plan
+            .check_running(&OneConsole {
+                name: None,
+                auth_fails: true
+            })
+            .unwrap_err()
+            .to_string()
+            .contains("cannot authenticate"));
         fs::remove_dir_all(layout.root).unwrap();
     }
 

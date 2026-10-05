@@ -21,6 +21,12 @@ pub struct AvdInfo {
     pub backup_exists: bool,
 }
 
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct InventoryMetadata {
+    pub api: Option<String>,
+    pub ram_mb: Option<u32>,
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum SnapshotMode {
     Normal,
@@ -85,6 +91,19 @@ fn avd_base_mode(managed: bool) -> io::Result<PathBuf> {
     }
 }
 
+pub fn installed_bases() -> Vec<(PathBuf, bool)> {
+    let mut bases = Vec::new();
+    if let Ok(base) = avd_base() {
+        bases.push((base, false));
+    }
+    if let Ok(layout) = crate::managed::Layout::resolve() {
+        if !bases.iter().any(|(base, _)| base == &layout.avd) {
+            bases.push((layout.avd, true));
+        }
+    }
+    bases
+}
+
 fn avd_base_from(
     mut get_env: impl FnMut(&str) -> Option<std::ffi::OsString>,
 ) -> io::Result<PathBuf> {
@@ -110,6 +129,9 @@ pub fn emulator_path(sdk: &std::path::Path) -> PathBuf {
     sdk.join("emulator").join(name)
 }
 pub(crate) fn config_path_mode(name: &str, managed: bool) -> io::Result<PathBuf> {
+    config_path_at(&avd_base_mode(managed)?, name, managed)
+}
+pub(crate) fn config_path_at(base: &Path, name: &str, managed: bool) -> io::Result<PathBuf> {
     if managed
         && !name
             .bytes()
@@ -120,7 +142,6 @@ pub(crate) fn config_path_mode(name: &str, managed: bool) -> io::Result<PathBuf>
             "invalid managed AVD name",
         ));
     }
-    let base = avd_base_mode(managed)?;
     let avd_dir = base.join(format!("{name}.avd"));
     if managed {
         let ini = base.join(format!("{name}.ini"));
@@ -176,8 +197,11 @@ pub(crate) fn minimum_ram_mb(api: &str, is_16k: bool) -> Option<u32> {
     })
 }
 pub fn list_mode(managed: bool) -> io::Result<Vec<String>> {
+    list_mode_at(&avd_base_mode(managed)?, managed)
+}
+pub fn list_mode_at(base: &Path, managed: bool) -> io::Result<Vec<String>> {
     let mut names = Vec::new();
-    for entry in fs::read_dir(avd_base_mode(managed)?)? {
+    for entry in fs::read_dir(base)? {
         let entry = entry?;
         if entry.file_type()?.is_dir() {
             if let Some(name) = entry
@@ -186,7 +210,7 @@ pub fn list_mode(managed: bool) -> io::Result<Vec<String>> {
                 .and_then(|s| s.strip_suffix(".avd"))
             {
                 if if managed {
-                    config_path_mode(name, true).is_ok()
+                    config_path_at(base, name, true).is_ok()
                 } else {
                     entry.path().join("config.ini").is_file()
                 } {
@@ -216,7 +240,10 @@ pub fn is_16k(config: &BTreeMap<String, String>) -> bool {
         })
 }
 pub fn inspect_mode(name: &str, managed: bool) -> io::Result<AvdInfo> {
-    let path = config_path_mode(name, managed)?;
+    inspect_at(&avd_base_mode(managed)?, name, managed)
+}
+pub fn inspect_at(base: &Path, name: &str, managed: bool) -> io::Result<AvdInfo> {
+    let path = config_path_at(base, name, managed)?;
     let config = parse(&fs::read_to_string(&path)?);
     let image_relative = config.get("image.sysdir.1").ok_or_else(|| {
         io::Error::new(
@@ -268,6 +295,21 @@ pub fn inspect_mode(name: &str, managed: bool) -> io::Result<AvdInfo> {
             .unwrap_or_else(|| "unset".into()),
         backup_exists: path.with_extension("ini.emutrim.bak").is_file(),
     })
+}
+
+pub fn inventory_metadata_at(
+    base: &Path,
+    name: &str,
+    managed: bool,
+) -> io::Result<InventoryMetadata> {
+    let config = parse(&fs::read_to_string(config_path_at(base, name, managed)?)?);
+    let api = config
+        .get("target")
+        .and_then(|value| value.strip_prefix("android-"))
+        .filter(|api| parse_numeric_version(api).is_some())
+        .map(str::to_owned);
+    let ram_mb = config.get("hw.ramSize").and_then(|ram| parse_ram_mb(ram));
+    Ok(InventoryMetadata { api, ram_mb })
 }
 
 fn parse_ram_mb(value: &str) -> Option<u32> {
