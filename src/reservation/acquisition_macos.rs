@@ -1,0 +1,492 @@
+use crate::reservation_schema::{valid_port, AvdIdentity, Record, State};
+
+fn invalid(message: &str) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, message)
+}
+use serde::{Deserialize, Serialize};
+use std::ffi::{c_char, c_int, c_void, CStr, OsStr};
+use std::fs::{self, DirBuilder, File, Metadata, OpenOptions, TryLockError};
+use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::net::{Ipv4Addr, SocketAddrV4, TcpListener};
+use std::os::fd::AsRawFd;
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
+use std::path::{Path, PathBuf};
+
+const O_NOFOLLOW: c_int = 0x100;
+
+#[repr(C)]
+struct Passwd {
+    name: *mut c_char,
+    password: *mut c_char,
+    uid: u32,
+    gid: u32,
+    change: i64,
+    class: *mut c_char,
+    gecos: *mut c_char,
+    dir: *mut c_char,
+    shell: *mut c_char,
+    expire: i64,
+}
+
+// Darwin's public 64-bit statfs layout, from sys/mount.h.
+#[repr(C)]
+struct Statfs {
+    block_size: u32,
+    io_size: i32,
+    blocks: u64,
+    free_blocks: u64,
+    available_blocks: u64,
+    files: u64,
+    free_files: u64,
+    fsid: [i32; 2],
+    owner: u32,
+    kind: u32,
+    flags: u32,
+    subtype: u32,
+    type_name: [u8; 16],
+    mount_name: [u8; 1024],
+    source_name: [u8; 1024],
+    extended_flags: u32,
+    reserved: [u32; 7],
+}
+
+unsafe extern "C" {
+    fn geteuid() -> u32;
+    fn getuid() -> u32;
+    fn getpwuid_r(
+        uid: u32,
+        pwd: *mut Passwd,
+        buf: *mut c_char,
+        len: usize,
+        result: *mut *mut Passwd,
+    ) -> c_int;
+    fn acl_get_fd_np(fd: c_int, kind: c_int) -> *mut c_void;
+    fn acl_get_entry(acl: *mut c_void, entry: c_int, out: *mut *mut c_void) -> c_int;
+    fn acl_get_tag_type(entry: *mut c_void, tag: *mut c_int) -> c_int;
+    fn acl_free(acl: *mut c_void) -> c_int;
+    fn fstatfs(fd: c_int, out: *mut Statfs) -> c_int;
+}
+
+fn uid() -> io::Result<u32> {
+    // No setuid identity switch or environment-derived user identity is accepted.
+    let effective = unsafe { geteuid() };
+    if effective != unsafe { getuid() } {
+        return Err(invalid("reservation identity changes are unsupported"));
+    }
+    Ok(effective)
+}
+
+pub(crate) fn native_namespace_path() -> io::Result<PathBuf> {
+    let uid = uid()?;
+    for size in [16384, 65536, 262144, 1048576] {
+        let mut buffer = vec![0u8; size];
+        // All pointer fields are initialized by getpwuid_r on success.
+        let mut account: Passwd = unsafe { std::mem::zeroed() };
+        let mut result = std::ptr::null_mut();
+        let status = unsafe {
+            getpwuid_r(
+                uid,
+                &mut account,
+                buffer.as_mut_ptr().cast(),
+                buffer.len(),
+                &mut result,
+            )
+        };
+        if status == 34 {
+            // Darwin ERANGE; retry with a bounded larger buffer.
+            continue;
+        }
+        if status != 0 {
+            return Err(io::Error::from_raw_os_error(status));
+        }
+        if result.is_null() || account.uid != uid || account.dir.is_null() {
+            return Err(invalid("native account home unavailable"));
+        }
+        let home = PathBuf::from(OsStr::from_bytes(
+            unsafe { CStr::from_ptr(account.dir) }.to_bytes(),
+        ));
+        if !home.is_absolute() {
+            return Err(invalid("native account home is not absolute"));
+        }
+        validate_ancestors(&home)?;
+        return Ok(home.join(".emutrim-reservations-v1"));
+    }
+    Err(invalid("native account record exceeds size limit"))
+}
+
+fn no_acl(file: &File) -> io::Result<()> {
+    let mut filesystem: Statfs = unsafe { std::mem::zeroed() };
+    if unsafe { fstatfs(file.as_raw_fd(), &mut filesystem) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if filesystem.flags & 0x1000 == 0 || filesystem.type_name[..5] != *b"apfs\0" {
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "reservation foundation requires tested local APFS storage",
+        ));
+    }
+    let acl = unsafe { acl_get_fd_np(file.as_raw_fd(), 0x100) };
+    if acl.is_null() {
+        let error = io::Error::last_os_error();
+        // ENOENT on an already-open fd means it has no extended ACL.
+        return if error.raw_os_error() == Some(2) {
+            Ok(())
+        } else {
+            Err(error)
+        };
+    }
+    let result = (|| {
+        let mut selector = 0; // ACL_FIRST_ENTRY, then ACL_NEXT_ENTRY.
+        loop {
+            let mut entry = std::ptr::null_mut();
+            if unsafe { acl_get_entry(acl, selector, &mut entry) } != 0 {
+                let error = io::Error::last_os_error();
+                // Darwin returns EINVAL when there are no further entries.
+                return if error.raw_os_error() == Some(22) {
+                    Ok(())
+                } else {
+                    Err(error)
+                };
+            }
+            let mut tag = 0;
+            if unsafe { acl_get_tag_type(entry, &mut tag) } != 0 {
+                return Err(io::Error::last_os_error());
+            }
+            if tag != 2 {
+                return Err(invalid("reservation ACL grants are unsupported"));
+            }
+            // Deny-only ACLs cannot grant another account access.
+            selector = -1;
+        }
+    })();
+    unsafe { acl_free(acl) };
+    result
+}
+
+fn open_no_follow(path: &Path, write: bool) -> io::Result<File> {
+    OpenOptions::new()
+        .read(true)
+        .write(write)
+        .custom_flags(O_NOFOLLOW)
+        .open(path)
+}
+
+fn validate_ancestors(path: &Path) -> io::Result<()> {
+    let current_uid = uid()?;
+    if !path.is_absolute()
+        || path
+            .components()
+            .any(|c| c == std::path::Component::ParentDir)
+    {
+        return Err(invalid("reservation path must be absolute and normalized"));
+    }
+    for ancestor in path.ancestors() {
+        let metadata = fs::symlink_metadata(ancestor)?;
+        if !metadata.is_dir()
+            || (metadata.uid() != 0 && metadata.uid() != current_uid)
+            || metadata.mode() & 0o022 != 0
+        {
+            return Err(invalid("unsafe reservation ancestor"));
+        }
+        let file = open_no_follow(ancestor, false)?;
+        if identity(&file.metadata()?) != identity(&metadata) {
+            return Err(invalid("reservation ancestor changed during open"));
+        }
+        no_acl(&file)?;
+    }
+    Ok(())
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+struct Inode {
+    device: u64,
+    inode: u64,
+}
+
+fn identity(metadata: &Metadata) -> Inode {
+    Inode {
+        device: metadata.dev(),
+        inode: metadata.ino(),
+    }
+}
+
+fn private_file(path: &Path, write: bool) -> io::Result<File> {
+    let before = fs::symlink_metadata(path)?;
+    if !before.is_file()
+        || before.uid() != uid()?
+        || before.mode() & 0o7777 != 0o600
+        || before.nlink() != 1
+    {
+        return Err(invalid(
+            "unsafe reservation file ownership, type or permissions",
+        ));
+    }
+    let file = open_no_follow(path, write)?;
+    if identity(&file.metadata()?) != identity(&before) {
+        return Err(invalid("reservation file replaced during open"));
+    }
+    no_acl(&file)?;
+    Ok(file)
+}
+
+#[allow(dead_code)] // ET-12 namespace creation is dormant until production lifecycle integration is authorized.
+fn create_file(path: &Path) -> io::Result<File> {
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .custom_flags(O_NOFOLLOW)
+        .open(path)?;
+    no_acl(&file)?;
+    Ok(file)
+}
+
+fn bounded_read(file: &mut File, limit: u64) -> io::Result<Vec<u8>> {
+    file.seek(SeekFrom::Start(0))?;
+    let mut bytes = Vec::new();
+    file.take(limit + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > limit {
+        return Err(invalid("reservation metadata exceeds size limit"));
+    }
+    Ok(bytes)
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+struct Manifest {
+    schema_version: u32,
+    root: Inode,
+    pairs: Vec<Inode>,
+}
+
+pub(crate) struct Namespace {
+    root: PathBuf,
+    manifest: Manifest,
+    manifest_inode: Inode,
+}
+
+impl Namespace {
+    /// Explicit roots are for isolated infrastructure fixtures. Future launch wiring
+    /// must resolve native_namespace_path; no CLI/environment override is supported.
+    #[allow(dead_code)] // ET-12 acquisition foundation remains isolated pending lifecycle/quiescence proof.
+    pub(crate) fn open(root: &Path) -> io::Result<Self> {
+        validate_ancestors(
+            root.parent()
+                .ok_or_else(|| invalid("namespace has no parent"))?,
+        )?;
+        let created = match DirBuilder::new().mode(0o700).create(root) {
+            Ok(()) => true,
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => false,
+            Err(e) => return Err(e),
+        };
+        let metadata = fs::symlink_metadata(root)?;
+        if !metadata.is_dir() || metadata.uid() != uid()? || metadata.mode() & 0o7777 != 0o700 {
+            return Err(invalid("unsafe reservation namespace"));
+        }
+        no_acl(&open_no_follow(root, false)?)?;
+        let manifest_path = root.join("manifest.json");
+        if created {
+            let mut pairs = Vec::new();
+            for port in (5554..=5682).step_by(2) {
+                let mut file = create_file(&root.join(format!("{port}.lock")))?;
+                let record = Record {
+                    schema_version: 1,
+                    port,
+                    serial: format!("emulator-{port}"),
+                    avd: None,
+                    state: State::SafeAbort,
+                };
+                file.write_all(&serde_json::to_vec(&record)?)?;
+                file.sync_all()?;
+                pairs.push(identity(&file.metadata()?));
+            }
+            let manifest = Manifest {
+                schema_version: 1,
+                root: identity(&metadata),
+                pairs,
+            };
+            let mut file = create_file(&manifest_path)?;
+            file.write_all(&serde_json::to_vec(&manifest)?)?;
+            file.sync_all()?;
+            open_no_follow(root, false)?.sync_all()?;
+            open_no_follow(root.parent().unwrap(), false)?.sync_all()?;
+        }
+        // Missing/partial initialization is never reconstructed automatically.
+        let mut file = private_file(&manifest_path, false)?;
+        let manifest: Manifest = serde_json::from_slice(&bounded_read(&mut file, 16 * 1024)?)
+            .map_err(|_| invalid("incomplete or malformed namespace manifest"))?;
+        if manifest.schema_version != 1
+            || manifest.root != identity(&metadata)
+            || manifest.pairs.len() != 65
+        {
+            return Err(invalid("namespace manifest identity mismatch"));
+        }
+        let namespace = Self {
+            root: root.into(),
+            manifest,
+            manifest_inode: identity(&file.metadata()?),
+        };
+        namespace.check_namespace()?;
+        Ok(namespace)
+    }
+
+    fn check_namespace(&self) -> io::Result<()> {
+        validate_ancestors(self.root.parent().unwrap())?;
+        let metadata = fs::symlink_metadata(&self.root)?;
+        if !metadata.is_dir()
+            || metadata.uid() != uid()?
+            || metadata.mode() & 0o7777 != 0o700
+            || identity(&metadata) != self.manifest.root
+        {
+            return Err(invalid("reservation namespace changed"));
+        }
+        no_acl(&open_no_follow(&self.root, false)?)?;
+        let mut file = private_file(&self.root.join("manifest.json"), false)?;
+        if identity(&file.metadata()?) != self.manifest_inode
+            || serde_json::from_slice::<Manifest>(&bounded_read(&mut file, 16 * 1024)?)
+                .ok()
+                .as_ref()
+                != Some(&self.manifest)
+        {
+            return Err(invalid("reservation manifest changed"));
+        }
+        Ok(())
+    }
+
+    #[allow(dead_code)] // Must not be wired into production launch until lifecycle/quiescence proof exists.
+    pub(crate) fn acquire(&self, port: u16, avd: AvdIdentity) -> io::Result<Reservation<'_>> {
+        if !valid_port(port) {
+            return Err(invalid("invalid reservation port pair"));
+        }
+        self.check_namespace()?;
+        let path = self.root.join(format!("{port}.lock"));
+        let mut file = private_file(&path, true)?;
+        let inode = self.manifest.pairs[usize::from((port - 5554) / 2)];
+        if identity(&file.metadata()?) != inode {
+            return Err(invalid("registered lock inode changed"));
+        }
+        file.try_lock().map_err(|e| match e {
+            TryLockError::WouldBlock => io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "port pair reserved by cooperating process",
+            ),
+            TryLockError::Error(error) => error,
+        })?;
+        let previous = Record::parse(&bounded_read(&mut file, 16 * 1024)?, port)?;
+        let mut reservation = Reservation {
+            namespace: self,
+            file,
+            path,
+            inode,
+            record: previous,
+        };
+        match reservation.record.state {
+            State::SafeAbort | State::Reserved | State::SocketsConfirmed => {}
+            _ => {
+                reservation.persist(State::Quarantined)?;
+                return Err(io::Error::new(
+                    io::ErrorKind::WouldBlock,
+                    "outstanding launch intent quarantines port pair",
+                ));
+            }
+        }
+        reservation.record.avd = Some(avd);
+        reservation.persist(State::Reserved)?;
+        Ok(reservation)
+    }
+}
+
+#[allow(dead_code)] // ET-12 ownership/state transitions are intentionally dormant in production.
+pub(crate) struct Reservation<'a> {
+    namespace: &'a Namespace,
+    file: File,
+    path: PathBuf,
+    inode: Inode,
+    record: Record,
+}
+
+impl Reservation<'_> {
+    #[allow(dead_code)] // ET-12 ownership/state transitions are intentionally dormant in production.
+    fn check_binding(&self) -> io::Result<()> {
+        self.namespace.check_namespace()?;
+        let path_file = private_file(&self.path, false)?;
+        if identity(&path_file.metadata()?) != self.inode
+            || identity(&self.file.metadata()?) != self.inode
+        {
+            return Err(invalid("reservation lock inode was replaced"));
+        }
+        Ok(())
+    }
+
+    #[allow(dead_code)] // ET-12 ownership/state transitions are intentionally dormant in production.
+    fn persist(&mut self, state: State) -> io::Result<()> {
+        self.check_binding()?;
+        let mut next = self.record.clone();
+        next.state = state;
+        let bytes = serde_json::to_vec(&next)?;
+        Record::parse(&bytes, next.port)?;
+        // Never rename/unlink this locked inode. Interrupted writes fail closed.
+        self.file.set_len(0)?;
+        self.file.seek(SeekFrom::Start(0))?;
+        self.file.write_all(&bytes)?;
+        self.file.sync_all()?;
+        if Record::parse(&bounded_read(&mut self.file, 16 * 1024)?, next.port)? != next {
+            return Err(invalid("reservation record read-back mismatch"));
+        }
+        self.check_binding()?;
+        self.record = next;
+        Ok(())
+    }
+
+    #[allow(dead_code)] // ET-12 socket reservation transition remains isolated pending lifecycle proof.
+    pub(crate) fn confirm_sockets(&mut self) -> io::Result<()> {
+        if self.record.state != State::Reserved {
+            return Err(invalid("socket probe requires RESERVED"));
+        }
+        self.check_binding()?;
+        let port = self.record.port;
+        let _console = TcpListener::bind(SocketAddrV4::new(Ipv4Addr::LOCALHOST, port))?;
+        let _adb = TcpListener::bind(SocketAddrV4::new(Ipv4Addr::LOCALHOST, port + 1))?;
+        self.persist(State::SocketsConfirmed)
+    }
+
+    #[allow(dead_code)] // ET-12 launch transition remains isolated pending lifecycle proof.
+    pub(crate) fn launch_intent(&mut self) -> io::Result<()> {
+        if self.record.state != State::SocketsConfirmed {
+            return Err(invalid("launch intent requires SOCKETS_CONFIRMED"));
+        }
+        self.persist(State::LaunchIntent)
+    }
+
+    #[allow(dead_code)] // ET-12 launch transition remains isolated pending lifecycle proof.
+    pub(crate) fn spawned_unverified(&mut self) -> io::Result<()> {
+        if self.record.state != State::LaunchIntent {
+            return Err(invalid("spawn record requires LAUNCH_INTENT"));
+        }
+        self.persist(State::SpawnedUnverified)
+    }
+
+    #[allow(dead_code)] // ET-12 retirement transition remains isolated pending quiescence proof.
+    pub(crate) fn abort_before_intent(&mut self) -> io::Result<()> {
+        if !matches!(self.record.state, State::Reserved | State::SocketsConfirmed) {
+            return Err(invalid(
+                "post-intent retirement requires unavailable quiescence proof",
+            ));
+        }
+        self.persist(State::SafeAbort)
+    }
+
+    #[allow(dead_code)] // ET-12 quarantine transition remains isolated from production launch.
+    pub(crate) fn quarantine(&mut self) -> io::Result<()> {
+        self.persist(State::Quarantined)
+    }
+    // No verified-active or post-intent SAFE_ABORT writer until identity proof exists.
+    // Drop closes the non-inherited std File; it never deletes files or clears state.
+}
+
+#[cfg(test)]
+#[path = "acquisition_macos_tests.rs"]
+mod tests;
