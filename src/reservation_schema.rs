@@ -1,4 +1,5 @@
 use serde::{Deserialize, Serialize};
+#[cfg(any(test, all(target_os = "macos", target_arch = "aarch64")))]
 use std::io;
 use std::path::PathBuf;
 
@@ -31,14 +32,17 @@ pub(crate) struct Record {
     pub state: State,
 }
 
+#[cfg(any(test, all(target_os = "macos", target_arch = "aarch64")))]
 fn invalid(message: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message)
 }
 
+#[cfg(any(test, all(target_os = "macos", target_arch = "aarch64")))]
 fn valid_port(port: u16) -> bool {
     (5554..=5682).contains(&port) && port.is_multiple_of(2)
 }
 
+#[cfg(any(test, all(target_os = "macos", target_arch = "aarch64")))]
 impl Record {
     pub(crate) fn parse(bytes: &[u8], port: u16) -> io::Result<Self> {
         if bytes.len() > 16 * 1024 {

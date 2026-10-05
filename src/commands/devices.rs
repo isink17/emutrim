@@ -1414,17 +1414,7 @@ mod tests {
         let assets = test_assets(Some(&root), true, &evidence, error.as_deref(), &[]);
         for id in ["managed-sdk", "manifest"] {
             let asset = assets.iter().find(|asset| asset.id == id).unwrap();
-            assert_eq!(
-                asset.cleanup,
-                if cfg!(target_os = "linux") {
-                    "Blocked"
-                } else {
-                    "Eligible"
-                }
-            );
-            if cfg!(target_os = "linux") {
-                assert!(asset.blocker.as_deref().unwrap().contains("unsupported"));
-            }
+            assert_eq!(asset.cleanup, "Eligible");
             assert_eq!(
                 asset.cleanup_method.as_deref(),
                 Some("managed clean (whole managed tree)")
