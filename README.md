@@ -74,6 +74,8 @@ Customize `slim` with repeatable options:
 
 | Command | Behavior and important options |
 | --- | --- |
+| `devices` | Read-only connected-target and installed-AVD inventory; add `--json` for structured output. Does not start ADB. |
+| `dashboard` | Read-only local Device Manager at `http://127.0.0.1:8765`. |
 | `doctor [AVD] [--serial=SERIAL]` | Diagnose SDK, emulator, ADB, installed AVDs, image/config/RAM, optional target, and saved state. `--managed` selects managed assets; `--json` emits structured checks. |
 | `status <SERIAL>` | Read-only exact transport, identity, boot, saved state, AVD, and ownership report; `--json` emits structured output. |
 | `stop <SERIAL|AVD>` | Stop one authenticated emulator. Physical devices and ambiguous AVD names are refused. |
@@ -103,6 +105,8 @@ Managed setup requires a healthy Android SDK management tool to install packages
 `stop SERIAL` targets exact emulator serial. `stop AVD_NAME` requires one authenticated console reporting exact AVD name. Physical devices and ambiguous targets are refused. Shutdown does not require boot completion. Existing AVD without a running instance reports already stopped.
 
 Read-only JSON supports `doctor --json`, `status SERIAL --json`, and `list-avds --json`; add `--managed` where supported. Success envelope is `{"schema_version":1,"ok":true,"data":{}}`; failure envelope includes `ok:false` and an error code/message. Schema version 1 describes current fields; fields may evolve before 1.0. Mutating `start` and `stop` have no JSON mode.
+
+Development-created disposable emulator assets use [`docs/TEST-LAB.md`](docs/TEST-LAB.md) and `EMUTRIM_HOME="$HOME/.emutrim-testlab"`.
 
 ## Managed Android environment
 

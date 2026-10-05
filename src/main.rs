@@ -6,6 +6,8 @@ mod lifecycle;
 mod managed;
 mod output;
 mod platform;
+mod reservation;
+mod reservation_schema;
 mod slim;
 
 use adb::protocol::remaining_until;
@@ -77,6 +79,12 @@ fn run() -> io::Result<()> {
             Ok(())
         }
         "tune-avd" => tune(args),
+        "devices" => commands::devices::run(args),
+        "dashboard" if args.is_empty() => commands::devices::dashboard(),
+        "dashboard" => Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "usage: dashboard",
+        )),
         "managed" => managed::run(args),
         "start" => start(args),
         "reset" => commands::reset::run(args),
