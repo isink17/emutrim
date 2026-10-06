@@ -38,7 +38,7 @@ fn invalid(message: &str) -> io::Error {
 }
 
 #[cfg(any(test, all(target_os = "macos", target_arch = "aarch64")))]
-fn valid_port(port: u16) -> bool {
+pub(crate) fn valid_port(port: u16) -> bool {
     (5554..=5682).contains(&port) && port.is_multiple_of(2)
 }
 

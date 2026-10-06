@@ -7,6 +7,8 @@ mod managed;
 mod output;
 mod platform;
 mod reservation;
+#[path = "reservation/acquisition.rs"]
+mod reservation_acquisition;
 mod reservation_schema;
 mod slim;
 
