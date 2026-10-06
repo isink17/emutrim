@@ -83,14 +83,7 @@ pub(crate) fn launch_and_wait(
     }
 }
 
-#[cfg(any(
-    windows,
-    all(target_os = "macos", target_arch = "aarch64"),
-    all(
-        test,
-        not(any(windows, all(target_os = "macos", target_arch = "aarch64")))
-    )
-))]
+#[cfg(any(windows, all(target_os = "macos", target_arch = "aarch64")))]
 fn run_reserved_launch(
     prepared: avd::PreparedLaunch,
     name: &str,
@@ -318,7 +311,10 @@ fn append_error(primary: io::Error, secondary: Option<io::Error>) -> io::Error {
 #[cfg(any(
     windows,
     all(target_os = "macos", target_arch = "aarch64"),
-    all(test, not(windows))
+    all(
+        test,
+        not(any(windows, all(target_os = "macos", target_arch = "aarch64")))
+    )
 ))]
 fn quarantine_error(
     reservation: &mut crate::reservation_acquisition::Reservation<'_>,
@@ -372,13 +368,19 @@ impl OwnedLaunch for Child {
     }
 }
 
-#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+#[cfg(any(
+    all(target_os = "macos", target_arch = "aarch64"),
+    all(test, not(windows))
+))]
 trait LaunchProcess {
     fn id(&self) -> u32;
     fn is_running(&mut self) -> io::Result<bool>;
 }
 
-#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+#[cfg(any(
+    all(target_os = "macos", target_arch = "aarch64"),
+    all(test, not(windows))
+))]
 impl LaunchProcess for Child {
     fn id(&self) -> u32 {
         Child::id(self)
@@ -468,7 +470,10 @@ fn cleanup_owned_launch(launch: &mut impl OwnedLaunch) -> io::Result<()> {
     }
 }
 
-#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+#[cfg(any(
+    all(target_os = "macos", target_arch = "aarch64"),
+    all(test, not(windows))
+))]
 fn wait_for_launch<P: LaunchProcess>(
     child: &mut P,
     name: &str,

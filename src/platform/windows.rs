@@ -38,6 +38,7 @@ const JOB_ACCESS: u32 =
     JOB_OBJECT_QUERY | JOB_OBJECT_ASSIGN_PROCESS | JOB_OBJECT_SET_ATTRIBUTES | JOB_OBJECT_TERMINATE;
 const JOB_OBSERVE_AND_TERMINATE: u32 = JOB_OBJECT_QUERY | JOB_OBJECT_TERMINATE;
 const ERROR_ALREADY_EXISTS: u32 = 183;
+const ERROR_ACCESS_DENIED: i32 = 5;
 #[cfg(test)]
 const ERROR_FILE_NOT_FOUND: u32 = 2;
 const TOKEN_QUERY: u32 = 0x0008;
@@ -441,6 +442,12 @@ impl PersistentJob {
             ));
         }
         let open_error = io::Error::last_os_error();
+        if open_error.raw_os_error() == Some(ERROR_ACCESS_DENIED) {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                "persistent Job name exists but cannot be safely opened",
+            ));
+        }
         if !matches!(open_error.raw_os_error(), Some(2 | 3)) {
             return Err(open_error);
         }
@@ -1950,14 +1957,15 @@ mod tests {
     fn persistent_named_job_collision_is_refused() {
         let generation = "0123456789abcdef0123456789abcdef";
         let first = PersistentJob::create_for_generation(generation).unwrap();
-        let name = wide(std::ffi::OsStr::new(first.name())).unwrap();
-        let mut security = JobSecurity::current_user().unwrap();
-        let second = unsafe { CreateJobObjectW(security.attributes(), name.as_ptr()) };
-        assert!(!second.is_null());
-        assert_eq!(unsafe { GetLastError() }, ERROR_ALREADY_EXISTS);
-        unsafe { CloseHandle(second) };
         let duplicate = PersistentJob::create_for_generation(generation);
-        assert!(duplicate.is_err(), "preexisting Job generation was adopted");
+        let error = match duplicate {
+            Ok(_) => panic!("preexisting Job generation was adopted"),
+            Err(error) => error,
+        };
+        assert_eq!(error.kind(), io::ErrorKind::AlreadyExists);
+        if error.raw_os_error().is_some() {
+            assert_eq!(error.raw_os_error(), Some(ERROR_ACCESS_DENIED));
+        }
         drop(first);
     }
 
