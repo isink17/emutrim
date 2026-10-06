@@ -549,7 +549,7 @@ fn security_invariant(file: &File, current: &NativeUser) -> io::Result<()> {
         if unsafe { GetSecurityDescriptorControl(descriptor, &mut control, &mut revision) } == 0 {
             return Err(io::Error::last_os_error());
         }
-        if control & 0x1000 != 0 {
+        if control & 0x1000 == 0 {
             return Err(invalid(&format!(
                 "reservation DACL is not protected from inheritance (control={control:#06x})"
             )));
@@ -697,10 +697,24 @@ fn set_private_dacl(file: &File, user: &NativeUser) -> io::Result<()> {
         SetSecurityInfo(
             file.as_raw_handle().cast(),
             SE_FILE_OBJECT,
-            DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+            DACL_SECURITY_INFORMATION,
             ptr::null_mut(),
             ptr::null_mut(),
             acl,
+            ptr::null_mut(),
+        )
+    };
+    if error != 0 {
+        return Err(os_error(error));
+    }
+    let error = unsafe {
+        SetSecurityInfo(
+            file.as_raw_handle().cast(),
+            SE_FILE_OBJECT,
+            PROTECTED_DACL_SECURITY_INFORMATION,
+            ptr::null_mut(),
+            ptr::null_mut(),
+            ptr::null_mut(),
             ptr::null_mut(),
         )
     };
