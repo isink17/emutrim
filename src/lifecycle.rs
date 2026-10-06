@@ -1,8 +1,29 @@
-#[cfg(any(windows, all(target_os = "macos", target_arch = "aarch64")))]
+#[cfg(any(
+    windows,
+    all(target_os = "macos", target_arch = "aarch64"),
+    all(
+        test,
+        not(any(windows, all(target_os = "macos", target_arch = "aarch64")))
+    )
+))]
 use crate::adb::protocol::remaining_until;
-#[cfg(any(windows, all(target_os = "macos", target_arch = "aarch64")))]
+#[cfg(any(
+    windows,
+    all(target_os = "macos", target_arch = "aarch64"),
+    all(
+        test,
+        not(any(windows, all(target_os = "macos", target_arch = "aarch64")))
+    )
+))]
 use crate::adb::shell::shell_v2_with_timeout;
-#[cfg(any(windows, all(target_os = "macos", target_arch = "aarch64")))]
+#[cfg(any(
+    windows,
+    all(target_os = "macos", target_arch = "aarch64"),
+    all(
+        test,
+        not(any(windows, all(target_os = "macos", target_arch = "aarch64")))
+    )
+))]
 use crate::{adb, slim};
 use crate::{avd, platform};
 use std::io;
@@ -299,7 +320,10 @@ pub(crate) fn run_reserved_transaction<L: OwnedLaunch, T>(
 #[cfg(any(
     windows,
     all(target_os = "macos", target_arch = "aarch64"),
-    all(test, not(windows))
+    all(
+        test,
+        not(any(windows, all(target_os = "macos", target_arch = "aarch64")))
+    )
 ))]
 fn append_error(primary: io::Error, secondary: Option<io::Error>) -> io::Error {
     match secondary {
@@ -311,6 +335,7 @@ fn append_error(primary: io::Error, secondary: Option<io::Error>) -> io::Error {
 #[cfg(any(
     windows,
     all(target_os = "macos", target_arch = "aarch64"),
+    all(test, windows),
     all(
         test,
         not(any(windows, all(target_os = "macos", target_arch = "aarch64")))
