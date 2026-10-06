@@ -34,7 +34,7 @@ jobs:
           Copy-Item target/release/emutrim.exe, README.md, LICENSE, THIRD_PARTY_NOTICES.md -Destination dist
           Compress-Archive -Path dist/emutrim.exe, dist/README.md, dist/LICENSE, dist/THIRD_PARTY_NOTICES.md -DestinationPath "$name.zip"
           $hash = (Get-FileHash "$name.zip" -Algorithm SHA256).Hash.ToLowerInvariant()
-          "$hash  $name.zip" | Set-Content "$name.zip.sha256"
+          [System.IO.File]::WriteAllText("$name.zip.sha256", "$hash  $name.zip`n", [System.Text.Encoding]::ASCII)
       - uses: actions/upload-artifact@v4
         with:
           name: windows-release
@@ -109,7 +109,9 @@ jobs:
 
           if release_json="$(gh release view "$tag" --json tagName,isDraft,isPrerelease,assets 2>/dev/null)"; then
             verify_release "$release_json"
-            echo "Release $tag already exists with expected assets; verified."
+            gh release upload "$tag" dist/* --clobber
+            verify_release "$(gh release view "$tag" --json tagName,isDraft,isPrerelease,assets)"
+            echo "Release $tag assets verified and refreshed from this run."
             exit 0
           fi
 
@@ -129,9 +131,58 @@ jobs:
           if gh release create "$tag" dist/* \
             --title "EmuTrim $version" \
             --notes-file "$notes_file"; then
+            verify_release "$(gh release view "$tag" --json tagName,isDraft,isPrerelease,assets)"
             exit 0
           fi
 
           echo "Release creation failed; checking whether a concurrent publisher completed it." >&2
           release_json="$(gh release view "$tag" --json tagName,isDraft,isPrerelease,assets)"
           verify_release "$release_json"
+          gh release upload "$tag" dist/* --clobber
+          verify_release "$(gh release view "$tag" --json tagName,isDraft,isPrerelease,assets)"
+
+  npm-package:
+    name: Assemble and optionally publish npm package
+    needs: [build-windows, build-macos-arm64, release]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          registry-url: https://registry.npmjs.org
+          package-manager-cache: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: windows-release
+          path: ${{ runner.temp }}/release-artifacts
+      - uses: actions/download-artifact@v4
+        with:
+          name: macos-arm64-release
+          path: ${{ runner.temp }}/release-artifacts
+      - name: Verify and stage same-run release binaries
+        env:
+          TAG: ${{ github.ref_name }}
+          ARTIFACTS: ${{ runner.temp }}/release-artifacts
+        run: |
+          set -euo pipefail
+          version="${TAG#v}"
+          test "$TAG" = "v$version"
+          cargo_version="$(cargo metadata --no-deps --format-version 1 | ruby -rjson -e 'puts JSON.parse(STDIN.read)["packages"][0]["version"]')"
+          npm_version="$(node -p "require('./npm/package.json').version")"
+          test "$version" = "$cargo_version" && test "$version" = "$npm_version"
+
+          bash .github/scripts/stage-npm-release-artifacts.sh "$ARTIFACTS" "$version" npm/vendor "$RUNNER_TEMP/npm-stage"
+      - name: Test and pack verified package
+        run: |
+          npm --prefix npm test
+          npm pack ./npm --pack-destination "$RUNNER_TEMP"
+      - name: Publish with npm trusted publishing
+        if: ${{ vars.NPM_PUBLISH_ENABLED == 'true' }}
+        run: npm publish --provenance --access public "$RUNNER_TEMP"/*.tgz
+      - name: Keep publication disabled
+        if: ${{ vars.NPM_PUBLISH_ENABLED != 'true' }}
+        run: echo "Package checks passed; npm publication is disabled."

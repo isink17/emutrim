@@ -1,0 +1,29 @@
+{
+  "name": "@isink17/emutrim",
+  "version": "0.7.0",
+  "description": "EmuTrim Android Emulator workflow CLI",
+  "license": "SEE LICENSE IN LICENSE",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/isink17/emutrim.git",
+    "directory": "npm"
+  },
+  "bin": {
+    "emutrim": "bin/emutrim.js"
+  },
+  "files": [
+    "bin/emutrim.js",
+    "vendor/emutrim",
+    "vendor/emutrim.exe",
+    "README.md",
+    "LICENSE",
+    "THIRD_PARTY_NOTICES.md"
+  ],
+  "engines": {
+    "node": ">=18"
+  },
+  "scripts": {
+    "test": "node test/smoke.js",
+    "prepack": "node test/check-version.js"
+  }
+}
