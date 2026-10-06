@@ -271,8 +271,21 @@ impl HoldingHelper {
         let mut reader = BufReader::new(output);
         let (sender, receiver) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
-            let mut ready = String::new();
-            let result = reader.read_line(&mut ready).map(|_| ready);
+            let mut output = String::new();
+            let result = (|| {
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line)? == 0 {
+                        break;
+                    }
+                    let locked = line.trim() == "LOCKED";
+                    output.push_str(&line);
+                    if locked {
+                        break;
+                    }
+                }
+                Ok::<_, std::io::Error>(output)
+            })();
             let _ = sender.send(result);
         });
         let ready = match receiver.recv_timeout(std::time::Duration::from_secs(15)) {
@@ -292,7 +305,7 @@ impl HoldingHelper {
                 );
             }
         };
-        if ready.trim() != "LOCKED" {
+        if !ready.lines().any(|line| line.trim() == "LOCKED") {
             let mut stderr = String::new();
             if let Some(mut pipe) = child.stderr.take() {
                 use std::io::Read;
