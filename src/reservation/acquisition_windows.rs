@@ -25,6 +25,7 @@ const FILE_SHARE_READ: u32 = 1;
 const FILE_SHARE_WRITE: u32 = 2;
 const FILE_SHARE_DELETE: u32 = 4;
 const OPEN_EXISTING: u32 = 3;
+const FILE_FLAG_OVERLAPPED: u32 = 0x4000_0000;
 const GENERIC_READ: u32 = 0x8000_0000;
 const GENERIC_WRITE: u32 = 0x4000_0000;
 const WRITE_DAC: u32 = 0x0004_0000;
@@ -439,6 +440,48 @@ fn private_file(path: &Path, write: bool) -> io::Result<File> {
     Ok(file)
 }
 
+fn reservation_file(path: &Path) -> io::Result<File> {
+    let wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+    let handle = unsafe {
+        CreateFileW(
+            wide.as_ptr(),
+            GENERIC_READ | GENERIC_WRITE,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            ptr::null_mut(),
+            OPEN_EXISTING,
+            FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_OVERLAPPED,
+            ptr::null_mut(),
+        )
+    };
+    if handle == -1isize as Handle {
+        return Err(io::Error::last_os_error());
+    }
+    let file = unsafe { File::from_raw_handle(handle.cast()) };
+    let metadata = file.metadata()?;
+    if !metadata.is_file() {
+        return Err(invalid("reservation object is not a file"));
+    }
+    let mut attributes = FileAttributeTagInfo {
+        attributes: 0,
+        tag: 0,
+    };
+    if unsafe {
+        GetFileInformationByHandleEx(
+            file.as_raw_handle().cast(),
+            9,
+            (&mut attributes as *mut FileAttributeTagInfo).cast(),
+            size_of::<FileAttributeTagInfo>() as u32,
+        )
+    } == 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    if attributes.attributes & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+        return Err(invalid("reservation file is reparse-backed"));
+    }
+    Ok(file)
+}
+
 fn security_invariant(file: &File, current: &NativeUser) -> io::Result<()> {
     // Protected DACL allows only the current token SID. Owner may also be the
     // Administrators group when the process token creates objects elevated.
@@ -810,7 +853,7 @@ impl Namespace {
         }
         self.check_namespace()?;
         let path = self.root.join(format!("{port}.lock"));
-        let mut file = private_file(&path, true)?;
+        let mut file = reservation_file(&path)?;
         security_invariant(&file, &self.user)?;
         let identity = self.manifest.pairs[usize::from((port - FIRST_CONSOLE_PORT) / 2)];
         if file_id(&file)? != identity {
