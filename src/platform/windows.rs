@@ -1214,7 +1214,8 @@ mod tests {
         };
         assert!(
             !job.is_null(),
-            "named Job could not be reopened after creator exit"
+            "named Job could not be reopened after creator exit: {}",
+            io::Error::last_os_error()
         );
         let job = TerminateTestJob(OwnedHandle(job));
         let member = open_process(member_pid, PROCESS_QUERY_LIMITED_INFORMATION)
