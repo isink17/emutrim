@@ -512,7 +512,7 @@ fn tune_file(path: &PathBuf, requested_ram: Option<u32>) -> io::Result<()> {
     }
     fs::write(path, out)
 }
-#[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+#[cfg(not(any(windows, all(target_os = "macos", target_arch = "aarch64"))))]
 pub fn start_mode(
     name: &str,
     ram: u32,
@@ -612,7 +612,7 @@ impl PreparedLaunch {
         PreparedCommand(command)
     }
 
-    #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+    #[cfg(not(any(windows, all(target_os = "macos", target_arch = "aarch64"))))]
     pub(crate) fn spawn(self, port: u16) -> io::Result<Child> {
         self.command(port).spawn()
     }

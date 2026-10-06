@@ -1,0 +1,243 @@
+use super::{native_namespace_path, Namespace, NativeUser};
+use crate::reservation_schema::{
+    AvdIdentity, Record, State, CONSOLE_PORT_COUNT, FIRST_CONSOLE_PORT,
+};
+use std::fs;
+use std::io::{BufRead, BufReader, Write};
+use std::path::PathBuf;
+use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Mutex;
+
+static TEST_LOCK: Mutex<()> = Mutex::new(());
+
+struct Fixture(PathBuf);
+
+impl Fixture {
+    fn new() -> Self {
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        Self(std::env::temp_dir().join(format!(
+            "emutrim-et22-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        )))
+    }
+    fn open(&self) -> Namespace {
+        Namespace::open(&self.0).unwrap()
+    }
+    fn avd(&self) -> AvdIdentity {
+        AvdIdentity {
+            name: "TestAvd".into(),
+            path: self.0.join("TestAvd.avd"),
+        }
+    }
+}
+
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+#[test]
+fn token_sid_and_known_folder_ignore_environment_and_cwd() {
+    let _guard = TEST_LOCK.lock().unwrap();
+    let sid = NativeUser::current().unwrap();
+    assert!(!sid.sid.is_empty());
+    let expected = native_namespace_path().unwrap();
+    let temp = std::env::temp_dir();
+    let result = Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "reservation_acquisition::windows::tests::native_path_helper",
+            "--nocapture",
+        ])
+        .current_dir(&temp)
+        .env("ET22_PATH_HELPER", "1")
+        .env("EMUTRIM_HOME", temp.join("bad-home"))
+        .env("USERPROFILE", temp.join("bad-profile"))
+        .env("LOCALAPPDATA", temp.join("bad-local"))
+        .output()
+        .unwrap();
+    assert!(result.status.success());
+    let output = String::from_utf8_lossy(&result.stdout);
+    let actual = PathBuf::from(
+        output
+            .lines()
+            .find_map(|line| line.strip_prefix("NAMESPACE="))
+            .unwrap(),
+    );
+    assert_eq!(actual, expected);
+    assert!(actual.ends_with("EmuTrim\\reservations-v1"));
+}
+
+#[test]
+fn native_path_helper() {
+    if std::env::var_os("ET22_PATH_HELPER").is_some() {
+        println!("NAMESPACE={}", native_namespace_path().unwrap().display());
+    }
+}
+
+#[test]
+fn namespace_initializes_exact_pair_set_and_reopens() {
+    let _guard = TEST_LOCK.lock().unwrap();
+    let fixture = Fixture::new();
+    let namespace = fixture.open();
+    drop(namespace);
+    assert_eq!(
+        fs::read_dir(&fixture.0).unwrap().count(),
+        CONSOLE_PORT_COUNT + 1
+    );
+    let reopened = fixture.open();
+    let reservation = reopened.acquire(FIRST_CONSOLE_PORT, fixture.avd()).unwrap();
+    assert_eq!(reservation.record.state, State::Reserved);
+}
+
+#[test]
+fn malformed_manifest_and_replaced_registered_file_fail_closed() {
+    let _guard = TEST_LOCK.lock().unwrap();
+    let fixture = Fixture::new();
+    drop(fixture.open());
+    fs::write(fixture.0.join("manifest.json"), b"{}").unwrap();
+    assert!(Namespace::open(&fixture.0).is_err());
+
+    let other = Fixture::new();
+    drop(other.open());
+    let path = other.0.join("5554.lock");
+    fs::remove_file(&path).unwrap();
+    fs::write(
+        &path,
+        serde_json::to_vec(&Record {
+            schema_version: 1,
+            port: 5554,
+            serial: "emulator-5554".into(),
+            avd: None,
+            state: State::SafeAbort,
+        })
+        .unwrap(),
+    )
+    .unwrap();
+    assert!(other.open().acquire(5554, other.avd()).is_err());
+}
+
+#[test]
+fn post_intent_record_is_never_reclaimed_after_lock_release() {
+    let _guard = TEST_LOCK.lock().unwrap();
+    let fixture = Fixture::new();
+    let namespace = fixture.open();
+    let mut reservation = namespace.acquire(5554, fixture.avd()).unwrap();
+    reservation.confirm_sockets().unwrap();
+    reservation.launch_intent().unwrap();
+    drop(reservation);
+    assert!(namespace.acquire(5554, fixture.avd()).is_err());
+}
+
+#[test]
+fn reparse_root_is_rejected_when_symlink_creation_is_available() {
+    let _guard = TEST_LOCK.lock().unwrap();
+    let fixture = Fixture::new();
+    let target = Fixture::new();
+    fs::create_dir(&target.0).unwrap();
+    if std::os::windows::fs::symlink_dir(&target.0, &fixture.0).is_ok() {
+        assert!(Namespace::open(&fixture.0).is_err());
+    }
+}
+
+fn helper_args(root: &std::path::Path, port: u16, mode: &str) -> Command {
+    let mut command = Command::new(std::env::current_exe().unwrap());
+    command
+        .args([
+            "--exact",
+            "reservation_acquisition::windows::tests::lock_helper",
+            "--nocapture",
+        ])
+        .env("ET22_HELPER_ROOT", root)
+        .env("ET22_HELPER_PORT", port.to_string())
+        .env("ET22_HELPER_MODE", mode);
+    command
+}
+
+struct HoldingHelper {
+    child: Child,
+    input: ChildStdin,
+}
+
+impl HoldingHelper {
+    fn start(fixture: &Fixture) -> Self {
+        let mut child = helper_args(&fixture.0, 5554, "hold")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let output = child.stdout.take().unwrap();
+        let mut reader = BufReader::new(output);
+        let mut ready = String::new();
+        reader.read_line(&mut ready).unwrap();
+        assert_eq!(ready.trim(), "LOCKED");
+        Self {
+            input: child.stdin.take().unwrap(),
+            child,
+        }
+    }
+}
+
+#[test]
+fn cooperating_process_lock_is_pair_scoped_and_released_on_exit() {
+    let _guard = TEST_LOCK.lock().unwrap();
+    let fixture = Fixture::new();
+    drop(fixture.open());
+    let mut first = HoldingHelper::start(&fixture);
+    let second = helper_args(&fixture.0, 5554, "probe")
+        .current_dir(std::env::temp_dir())
+        .env("EMUTRIM_HOME", "C:\\different")
+        .stdout(Stdio::piped())
+        .output()
+        .unwrap();
+    assert!(
+        second.status.success(),
+        "{}",
+        String::from_utf8_lossy(&second.stderr)
+    );
+    assert!(String::from_utf8_lossy(&second.stdout).contains("same=blocked distinct=ok"));
+    first.input.write_all(b"exit\n").unwrap();
+    first.child.wait().unwrap();
+    let after_exit = helper_args(&fixture.0, 5554, "probe")
+        .stdout(Stdio::piped())
+        .output()
+        .unwrap();
+    assert!(after_exit.status.success());
+    assert!(String::from_utf8_lossy(&after_exit.stdout).contains("same=ok distinct=ok"));
+}
+
+#[test]
+fn lock_helper() {
+    let Ok(root) = std::env::var("ET22_HELPER_ROOT") else {
+        return;
+    };
+    let port: u16 = std::env::var("ET22_HELPER_PORT").unwrap().parse().unwrap();
+    let mode = std::env::var("ET22_HELPER_MODE").unwrap();
+    let namespace = Namespace::open(PathBuf::from(root).as_path()).unwrap();
+    let avd = AvdIdentity {
+        name: "TestAvd".into(),
+        path: PathBuf::from("C:\\TestAvd.avd"),
+    };
+    if mode == "hold" {
+        let _reservation = namespace.acquire(port, avd).unwrap();
+        println!("LOCKED");
+        std::io::stdout().flush().unwrap();
+        let mut command = String::new();
+        std::io::stdin().read_line(&mut command).unwrap();
+        return;
+    }
+    let same = match namespace.acquire(port, avd.clone()) {
+        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => "blocked",
+        Ok(_) => "ok",
+        Err(error) => panic!("same pair acquire failed unexpectedly: {error}"),
+    };
+    let distinct = match namespace.acquire(port + 2, avd) {
+        Ok(_) => "ok",
+        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => "blocked",
+        Err(error) => panic!("distinct pair acquire failed unexpectedly: {error}"),
+    };
+    println!("same={same} distinct={distinct}");
+}

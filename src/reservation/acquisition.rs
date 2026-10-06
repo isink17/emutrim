@@ -3,7 +3,12 @@
 mod macos;
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 pub(crate) use macos::{native_namespace_path, Namespace, Reservation};
-#[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+#[cfg(windows)]
+#[path = "acquisition_windows.rs"]
+mod windows;
+#[cfg(windows)]
+pub(crate) use windows::{native_namespace_path, Namespace, Reservation};
+#[cfg(not(any(windows, all(target_os = "macos", target_arch = "aarch64"))))]
 #[allow(dead_code)]
 pub(crate) fn native_namespace_path() -> std::io::Result<std::path::PathBuf> {
     Err(std::io::Error::new(

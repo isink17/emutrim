@@ -1,0 +1,926 @@
+use crate::reservation_schema::{
+    valid_port, AvdIdentity, Record, State, CONSOLE_PORT_COUNT, FIRST_CONSOLE_PORT,
+    LAST_CONSOLE_PORT,
+};
+use serde::{Deserialize, Serialize};
+use std::ffi::c_void;
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::net::{Ipv4Addr, SocketAddrV4, TcpListener};
+use std::os::windows::ffi::{OsStrExt, OsStringExt};
+use std::os::windows::fs::OpenOptionsExt;
+use std::os::windows::io::{AsRawHandle, FromRawHandle};
+use std::path::{Path, PathBuf};
+use std::ptr;
+
+type Handle = *mut c_void;
+type Sid = *mut c_void;
+
+const TOKEN_QUERY: u32 = 0x0008;
+const TOKEN_USER: u32 = 1;
+const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+const FILE_SHARE_READ: u32 = 1;
+const FILE_SHARE_WRITE: u32 = 2;
+const FILE_SHARE_DELETE: u32 = 4;
+const OPEN_EXISTING: u32 = 3;
+const GENERIC_READ: u32 = 0x8000_0000;
+const GENERIC_WRITE: u32 = 0x4000_0000;
+const LOCKFILE_FAIL_IMMEDIATELY: u32 = 1;
+const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+const INVALID_FILE_ATTRIBUTES: u32 = u32::MAX;
+const FOLDERID_LOCAL_APP_DATA: Guid = Guid {
+    data1: 0xF1B32785,
+    data2: 0x6FBA,
+    data3: 0x4FCF,
+    data4: [0x9D, 0x55, 0x7B, 0x8E, 0x7F, 0x15, 0x70, 0x91],
+};
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct Guid {
+    data1: u32,
+    data2: u16,
+    data3: u16,
+    data4: [u8; 8],
+}
+
+#[repr(C)]
+struct SidAndAttributes {
+    sid: Sid,
+    attributes: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+struct FileId {
+    volume: u64,
+    id: [u8; 16],
+}
+
+#[repr(C)]
+struct FileIdInfo {
+    volume: u64,
+    id: [u8; 16],
+}
+
+#[repr(C)]
+union OverlappedOffset {
+    position: u64,
+    pointer: *mut c_void,
+}
+
+#[repr(C)]
+struct Overlapped {
+    internal: usize,
+    internal_high: usize,
+    offset: OverlappedOffset,
+    event: Handle,
+}
+
+impl Default for Overlapped {
+    fn default() -> Self {
+        Self {
+            internal: 0,
+            internal_high: 0,
+            offset: OverlappedOffset { position: 0 },
+            event: ptr::null_mut(),
+        }
+    }
+}
+
+#[link(name = "advapi32")]
+unsafe extern "system" {
+    fn OpenProcessToken(process: Handle, access: u32, token: *mut Handle) -> i32;
+    fn GetTokenInformation(
+        token: Handle,
+        class: u32,
+        info: *mut c_void,
+        length: u32,
+        needed: *mut u32,
+    ) -> i32;
+    fn IsValidSid(sid: Sid) -> i32;
+    fn GetLengthSid(sid: Sid) -> u32;
+    fn LockFileEx(
+        file: Handle,
+        flags: u32,
+        reserved: u32,
+        low: u32,
+        high: u32,
+        overlapped: *mut Overlapped,
+    ) -> i32;
+    fn UnlockFileEx(
+        file: Handle,
+        reserved: u32,
+        low: u32,
+        high: u32,
+        overlapped: *mut Overlapped,
+    ) -> i32;
+    fn GetSecurityInfo(
+        object: Handle,
+        object_type: u32,
+        security_info: u32,
+        owner: *mut Sid,
+        group: *mut Sid,
+        dacl: *mut *mut c_void,
+        sacl: *mut *mut c_void,
+        descriptor: *mut *mut c_void,
+    ) -> u32;
+    fn SetSecurityInfo(
+        object: Handle,
+        object_type: u32,
+        security_info: u32,
+        owner: Sid,
+        group: Sid,
+        dacl: *mut c_void,
+        sacl: *mut c_void,
+    ) -> u32;
+    fn EqualSid(first: Sid, second: Sid) -> i32;
+    fn GetAclInformation(acl: *mut c_void, info: *mut c_void, size: u32, class: u32) -> i32;
+    fn GetSecurityDescriptorControl(
+        descriptor: *mut c_void,
+        control: *mut u16,
+        revision: *mut u32,
+    ) -> i32;
+    fn GetAce(acl: *mut c_void, index: u32, ace: *mut *mut c_void) -> i32;
+    fn LocalFree(memory: Handle) -> Handle;
+}
+
+#[repr(C)]
+struct AclSizeInformation {
+    ace_count: u32,
+    bytes_in_use: u32,
+    bytes_free: u32,
+}
+
+#[repr(C)]
+struct FileAttributeTagInfo {
+    attributes: u32,
+    tag: u32,
+}
+
+#[link(name = "shell32")]
+unsafe extern "system" {
+    fn SHGetKnownFolderPath(
+        folder: *const Guid,
+        flags: u32,
+        token: Handle,
+        path: *mut *mut u16,
+    ) -> i32;
+}
+
+#[link(name = "ole32")]
+unsafe extern "system" {
+    fn CoTaskMemFree(memory: *mut c_void);
+}
+
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    fn GetCurrentProcess() -> Handle;
+    fn CloseHandle(handle: Handle) -> i32;
+    fn GetLastError() -> u32;
+    fn GetFileInformationByHandleEx(file: Handle, class: u32, info: *mut c_void, size: u32) -> i32;
+    fn GetFileType(file: Handle) -> u32;
+    fn GetFileAttributesW(path: *const u16) -> u32;
+    fn CreateFileW(
+        path: *const u16,
+        access: u32,
+        share: u32,
+        security: *mut c_void,
+        creation: u32,
+        flags: u32,
+        template: Handle,
+    ) -> Handle;
+}
+
+fn os_error(code: u32) -> io::Error {
+    io::Error::from_raw_os_error(code as i32)
+}
+
+struct OwnedHandle(Handle);
+
+impl Drop for OwnedHandle {
+    fn drop(&mut self) {
+        unsafe { CloseHandle(self.0) };
+    }
+}
+
+/// Current token's binary user SID; it is never derived from process environment.
+pub(crate) struct NativeUser {
+    sid: Vec<u8>,
+}
+
+impl NativeUser {
+    pub(crate) fn current() -> io::Result<Self> {
+        let mut token = ptr::null_mut();
+        if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let token = OwnedHandle(token);
+        let mut needed = 0;
+        let status =
+            unsafe { GetTokenInformation(token.0, TOKEN_USER, ptr::null_mut(), 0, &mut needed) };
+        if status != 0
+            || unsafe { GetLastError() } != 122
+            || needed < size_of::<SidAndAttributes>() as u32
+        {
+            return Err(io::Error::last_os_error());
+        }
+        let capacity = needed as usize;
+        let mut buffer = vec![0u64; capacity.div_ceil(size_of::<u64>())];
+        if unsafe {
+            GetTokenInformation(
+                token.0,
+                TOKEN_USER,
+                buffer.as_mut_ptr().cast(),
+                capacity as u32,
+                &mut needed,
+            )
+        } == 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        if needed as usize > capacity {
+            return Err(invalid(
+                "TOKEN_USER returned length exceeds supplied buffer",
+            ));
+        }
+        let bytes =
+            unsafe { std::slice::from_raw_parts(buffer.as_ptr().cast::<u8>(), needed as usize) };
+        let token_user = unsafe { &*(bytes.as_ptr().cast::<SidAndAttributes>()) };
+        let sid = token_user.sid as usize;
+        let start = bytes.as_ptr() as usize;
+        let end = start
+            .checked_add(bytes.len())
+            .ok_or_else(|| invalid("token buffer overflow"))?;
+        if token_user.sid.is_null()
+            || sid < start
+            || sid >= end
+            || unsafe { IsValidSid(token_user.sid) } == 0
+        {
+            return Err(invalid("process token has invalid user SID"));
+        }
+        let length = unsafe { GetLengthSid(token_user.sid) } as usize;
+        if length == 0 || sid.checked_add(length).is_none_or(|sid_end| sid_end > end) {
+            return Err(invalid(
+                "process token user SID is outside TOKEN_USER buffer",
+            ));
+        }
+        let offset = sid - start;
+        Ok(Self {
+            sid: bytes[offset..offset + length].to_vec(),
+        })
+    }
+}
+
+fn invalid(message: &str) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, message)
+}
+
+pub(crate) fn native_namespace_path() -> io::Result<PathBuf> {
+    let _user = NativeUser::current()?;
+    let mut path = ptr::null_mut();
+    let status =
+        unsafe { SHGetKnownFolderPath(&FOLDERID_LOCAL_APP_DATA, 0, ptr::null_mut(), &mut path) };
+    if status < 0 || path.is_null() {
+        return Err(os_error(status as u32));
+    }
+    let local = unsafe {
+        let mut length = 0;
+        while *path.add(length) != 0 {
+            length += 1;
+        }
+        let value = PathBuf::from(std::ffi::OsString::from_wide(std::slice::from_raw_parts(
+            path, length,
+        )));
+        CoTaskMemFree(path.cast());
+        value
+    };
+    if !local.is_absolute() {
+        return Err(invalid("Local AppData known folder is not absolute"));
+    }
+    Ok(local.join("EmuTrim").join("reservations-v1"))
+}
+
+fn file_id(file: &File) -> io::Result<FileId> {
+    let mut info = FileIdInfo {
+        volume: 0,
+        id: [0; 16],
+    };
+    // FILE_ID_INFO = 18; Windows 8+ supports this handle-based identity.
+    if unsafe {
+        GetFileInformationByHandleEx(
+            file.as_raw_handle().cast(),
+            18,
+            (&mut info as *mut FileIdInfo).cast(),
+            size_of::<FileIdInfo>() as u32,
+        )
+    } == 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(FileId {
+        volume: info.volume,
+        id: info.id,
+    })
+}
+
+fn no_reparse(path: &Path) -> io::Result<()> {
+    let wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+    let attrs = unsafe { GetFileAttributesW(wide.as_ptr()) };
+    if attrs == INVALID_FILE_ATTRIBUTES {
+        return Err(io::Error::last_os_error());
+    }
+    if attrs & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+        return Err(invalid("reservation authority cannot be a reparse point"));
+    }
+    Ok(())
+}
+
+fn open_directory(path: &Path, write: bool) -> io::Result<File> {
+    no_reparse(path)?;
+    let wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+    let handle = unsafe {
+        CreateFileW(
+            wide.as_ptr(),
+            GENERIC_READ | if write { GENERIC_WRITE } else { 0 },
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            ptr::null_mut(),
+            OPEN_EXISTING,
+            FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+            ptr::null_mut(),
+        )
+    };
+    if handle == -1isize as Handle {
+        return Err(io::Error::last_os_error());
+    }
+    let file = unsafe { File::from_raw_handle(handle.cast()) };
+    if unsafe { GetFileType(file.as_raw_handle().cast()) } != 1 {
+        return Err(invalid("reservation directory is not a disk file"));
+    }
+    let mut attributes = FileAttributeTagInfo {
+        attributes: 0,
+        tag: 0,
+    };
+    if unsafe {
+        GetFileInformationByHandleEx(
+            file.as_raw_handle().cast(),
+            9,
+            (&mut attributes as *mut FileAttributeTagInfo).cast(),
+            size_of::<FileAttributeTagInfo>() as u32,
+        )
+    } == 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    if attributes.attributes & FILE_ATTRIBUTE_REPARSE_POINT != 0
+        || attributes.attributes & 0x10 == 0
+    {
+        return Err(invalid(
+            "reservation directory is reparse-backed or is not a directory",
+        ));
+    }
+    Ok(file)
+}
+
+fn private_file(path: &Path, write: bool) -> io::Result<File> {
+    let mut options = OpenOptions::new();
+    options
+        .read(true)
+        .write(write)
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    let file = options.open(path)?;
+    let metadata = file.metadata()?;
+    if !metadata.is_file() {
+        return Err(invalid("reservation object is not a file"));
+    }
+    let mut attributes = FileAttributeTagInfo {
+        attributes: 0,
+        tag: 0,
+    };
+    if unsafe {
+        GetFileInformationByHandleEx(
+            file.as_raw_handle().cast(),
+            9,
+            (&mut attributes as *mut FileAttributeTagInfo).cast(),
+            size_of::<FileAttributeTagInfo>() as u32,
+        )
+    } == 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    if attributes.attributes & FILE_ATTRIBUTE_REPARSE_POINT != 0
+        || attributes.attributes & 0x10 != 0
+    {
+        return Err(invalid(
+            "reservation file is reparse-backed or is a directory",
+        ));
+    }
+    Ok(file)
+}
+
+fn security_invariant(file: &File, current: &NativeUser) -> io::Result<()> {
+    // Conservative ACL contract: explicit owner must be current token SID and every
+    // allow ACE must name that owner. Deny ACEs are harmless; unsupported ACE types fail closed.
+    const SE_FILE_OBJECT: u32 = 1;
+    const OWNER_SECURITY_INFORMATION: u32 = 1;
+    const DACL_SECURITY_INFORMATION: u32 = 4;
+    const ACL_SIZE_INFORMATION: u32 = 2;
+    const ACCESS_ALLOWED_ACE_TYPE: u8 = 0;
+    const ACCESS_DENIED_ACE_TYPE: u8 = 1;
+    let mut owner = ptr::null_mut();
+    let mut dacl = ptr::null_mut();
+    let mut descriptor = ptr::null_mut();
+    let error = unsafe {
+        GetSecurityInfo(
+            file.as_raw_handle().cast(),
+            SE_FILE_OBJECT,
+            OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
+            &mut owner,
+            ptr::null_mut(),
+            &mut dacl,
+            ptr::null_mut(),
+            &mut descriptor,
+        )
+    };
+    if error != 0 {
+        return Err(os_error(error));
+    }
+    let result = (|| {
+        if owner.is_null() || unsafe { IsValidSid(owner) } == 0 {
+            return Err(invalid("reservation object has invalid owner SID"));
+        }
+        let owner_len = unsafe { GetLengthSid(owner) } as usize;
+        if owner_len != current.sid.len()
+            || unsafe { EqualSid(owner, current.sid.as_ptr().cast_mut().cast()) } == 0
+        {
+            return Err(invalid(
+                "reservation object owner is not current token user",
+            ));
+        }
+        if dacl.is_null() {
+            return Err(invalid("null reservation DACL"));
+        }
+        let mut control = 0u16;
+        let mut revision = 0u32;
+        if unsafe { GetSecurityDescriptorControl(descriptor, &mut control, &mut revision) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        if control & 0x1000 == 0 {
+            return Err(invalid(
+                "reservation DACL is not protected from inheritance",
+            ));
+        }
+        let mut info = AclSizeInformation {
+            ace_count: 0,
+            bytes_in_use: 0,
+            bytes_free: 0,
+        };
+        if unsafe {
+            GetAclInformation(
+                dacl,
+                (&mut info as *mut AclSizeInformation).cast(),
+                size_of::<AclSizeInformation>() as u32,
+                ACL_SIZE_INFORMATION,
+            )
+        } == 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        for index in 0..info.ace_count {
+            let mut ace = ptr::null_mut();
+            if unsafe { GetAce(dacl, index, &mut ace) } == 0 {
+                return Err(io::Error::last_os_error());
+            }
+            let kind = unsafe { *(ace.cast::<u8>()) };
+            if !matches!(kind, ACCESS_ALLOWED_ACE_TYPE | ACCESS_DENIED_ACE_TYPE) {
+                return Err(invalid("unsupported reservation ACE type"));
+            }
+            if kind == ACCESS_ALLOWED_ACE_TYPE {
+                // ACE_HEADER(4), ACCESS_MASK(4), SID follows. Generic or inherited
+                // grants are not accepted; only an explicit owner grant is supported.
+                let flags = unsafe { *ace.cast::<u8>().add(1) };
+                let mask = unsafe { *ace.cast::<u8>().add(4).cast::<u32>() };
+                if flags & 0x10 != 0 || mask & 0xF000_0000 != 0 {
+                    return Err(invalid(
+                        "inherited or generic reservation allow ACE is unsupported",
+                    ));
+                }
+                let sid_ptr = unsafe { ace.cast::<u8>().add(8).cast::<c_void>() };
+                if unsafe { IsValidSid(sid_ptr) } == 0 || unsafe { EqualSid(owner, sid_ptr) } == 0 {
+                    return Err(invalid("reservation DACL grants another local principal"));
+                }
+                if mask & 0x001F_01FF != 0x001F_01FF {
+                    return Err(invalid("reservation owner ACE lacks required access"));
+                }
+            }
+        }
+        Ok(())
+    })();
+    unsafe {
+        if !descriptor.is_null() {
+            LocalFree(descriptor);
+        }
+    }
+    result
+}
+
+fn set_private_dacl(file: &File, user: &NativeUser) -> io::Result<()> {
+    const SE_FILE_OBJECT: u32 = 1;
+    const DACL_SECURITY_INFORMATION: u32 = 4;
+    const PROTECTED_DACL_SECURITY_INFORMATION: u32 = 0x8000_0000;
+    const ACL_REVISION: u8 = 2;
+    const FILE_ALL_ACCESS: u32 = 0x001F_01FF;
+    #[repr(C)]
+    struct AceHeader {
+        kind: u8,
+        flags: u8,
+        size: u16,
+    }
+    #[repr(C)]
+    struct AllowedAce {
+        header: AceHeader,
+        mask: u32,
+        sid_start: u32,
+    }
+    #[repr(C)]
+    struct AclHeader {
+        revision: u8,
+        sbz1: u8,
+        size: u16,
+        ace_count: u16,
+        sbz2: u16,
+    }
+    #[link(name = "advapi32")]
+    unsafe extern "system" {
+        fn InitializeAcl(acl: *mut c_void, length: u32, revision: u32) -> i32;
+        fn AddAccessAllowedAce(acl: *mut c_void, revision: u32, access: u32, sid: Sid) -> i32;
+    }
+    let ace_size = size_of::<AllowedAce>() - size_of::<u32>() + user.sid.len();
+    let acl_size = size_of::<AclHeader>() + ace_size;
+    if acl_size > u16::MAX as usize {
+        return Err(invalid("user SID ACL is too large"));
+    }
+    let mut acl_storage = vec![0u64; acl_size.div_ceil(size_of::<u64>())];
+    let acl = acl_storage.as_mut_ptr().cast::<c_void>();
+    if unsafe { InitializeAcl(acl, acl_size as u32, ACL_REVISION as u32) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if unsafe {
+        AddAccessAllowedAce(
+            acl,
+            ACL_REVISION as u32,
+            FILE_ALL_ACCESS,
+            user.sid.as_ptr().cast_mut().cast(),
+        )
+    } == 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    let error = unsafe {
+        SetSecurityInfo(
+            file.as_raw_handle().cast(),
+            SE_FILE_OBJECT,
+            DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+            ptr::null_mut(),
+            ptr::null_mut(),
+            acl,
+            ptr::null_mut(),
+        )
+    };
+    if error != 0 {
+        return Err(os_error(error));
+    }
+    security_invariant(file, user)
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+struct Manifest {
+    schema_version: u32,
+    root: FileId,
+    pairs: Vec<FileId>,
+}
+
+pub(crate) struct Namespace {
+    root: PathBuf,
+    manifest: Manifest,
+    manifest_id: FileId,
+    user: NativeUser,
+}
+
+impl Namespace {
+    pub(crate) fn open(root: &Path) -> io::Result<Self> {
+        let user = NativeUser::current()?;
+        if !root.is_absolute()
+            || root
+                .components()
+                .any(|part| part == std::path::Component::ParentDir)
+        {
+            return Err(invalid(
+                "reservation namespace root must be absolute and normalized",
+            ));
+        }
+        let parent = root
+            .parent()
+            .ok_or_else(|| invalid("reservation namespace has no parent"))?;
+        let production_root = native_namespace_path()? == root;
+        if production_root {
+            let created_parent = match fs::create_dir(parent) {
+                Ok(()) => true,
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => false,
+                Err(error) => return Err(error),
+            };
+            let parent_handle = open_directory(parent, true)?;
+            if created_parent {
+                set_private_dacl(&parent_handle, &user)?;
+            }
+            security_invariant(&parent_handle, &user)?;
+        }
+        no_reparse(parent)?;
+        let parent_handle = open_directory(parent, false)?;
+        let parent_id = file_id(&parent_handle)?;
+        let created = match fs::create_dir(root) {
+            Ok(()) => true,
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => false,
+            Err(e) => return Err(e),
+        };
+        no_reparse(root)?;
+        if file_id(&open_directory(parent, false)?)? != parent_id {
+            return Err(invalid(
+                "reservation namespace parent changed during initialization",
+            ));
+        }
+        let root_handle = open_directory(root, true)?;
+        if created {
+            set_private_dacl(&root_handle, &user)?;
+        }
+        security_invariant(&root_handle, &user)?;
+        let root_id = file_id(&root_handle)?;
+        let manifest_path = root.join("manifest.json");
+        if created {
+            let mut pairs = Vec::with_capacity(CONSOLE_PORT_COUNT);
+            for port in (FIRST_CONSOLE_PORT..=LAST_CONSOLE_PORT).step_by(2) {
+                let path = root.join(format!("{port}.lock"));
+                let mut file = OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .create_new(true)
+                    .open(&path)?;
+                set_private_dacl(&file, &user)?;
+                let record = Record {
+                    schema_version: 1,
+                    port,
+                    serial: format!("emulator-{port}"),
+                    avd: None,
+                    state: State::SafeAbort,
+                };
+                let bytes = serde_json::to_vec(&record)?;
+                Record::parse(&bytes, port)?;
+                file.write_all(&bytes)?;
+                file.sync_all()?;
+                security_invariant(&file, &user)?;
+                pairs.push(file_id(&file)?);
+            }
+            let manifest = Manifest {
+                schema_version: 1,
+                root: root_id,
+                pairs,
+            };
+            let bytes = serde_json::to_vec(&manifest)?;
+            let mut file = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&manifest_path)?;
+            set_private_dacl(&file, &user)?;
+            file.write_all(&bytes)?;
+            file.sync_all()?;
+            security_invariant(&file, &user)?;
+        }
+        let mut file = private_file(&manifest_path, false)?;
+        security_invariant(&file, &user)?;
+        let manifest_id = file_id(&file)?;
+        let manifest: Manifest = serde_json::from_slice(&bounded_read(&mut file, 64 * 1024)?)
+            .map_err(|_| invalid("malformed or incomplete reservation manifest"))?;
+        if manifest.schema_version != 1
+            || manifest.root != root_id
+            || manifest.pairs.len() != CONSOLE_PORT_COUNT
+        {
+            return Err(invalid("reservation manifest identity mismatch"));
+        }
+        let namespace = Self {
+            root: root.into(),
+            manifest,
+            manifest_id,
+            user,
+        };
+        namespace.check_namespace()?;
+        Ok(namespace)
+    }
+
+    fn check_namespace(&self) -> io::Result<()> {
+        no_reparse(&self.root)?;
+        let root = open_directory(&self.root, false)?;
+        security_invariant(&root, &self.user)?;
+        if file_id(&root)? != self.manifest.root {
+            return Err(invalid("reservation root was replaced"));
+        }
+        let mut manifest = private_file(&self.root.join("manifest.json"), false)?;
+        security_invariant(&manifest, &self.user)?;
+        if file_id(&manifest)? != self.manifest_id {
+            return Err(invalid("reservation manifest was replaced"));
+        }
+        let parsed: Manifest = serde_json::from_slice(&bounded_read(&mut manifest, 64 * 1024)?)
+            .map_err(|_| invalid("malformed reservation manifest"))?;
+        if parsed != self.manifest {
+            return Err(invalid("reservation manifest changed"));
+        }
+        let mut expected = Vec::with_capacity(CONSOLE_PORT_COUNT + 1);
+        expected.push("manifest.json".to_owned());
+        for (index, port) in (FIRST_CONSOLE_PORT..=LAST_CONSOLE_PORT)
+            .step_by(2)
+            .enumerate()
+        {
+            let name = format!("{port}.lock");
+            expected.push(name.clone());
+            let mut pair = private_file(&self.root.join(name), false)?;
+            security_invariant(&pair, &self.user)?;
+            if file_id(&pair)? != self.manifest.pairs[index] {
+                return Err(invalid("registered reservation file was replaced"));
+            }
+            Record::parse(&bounded_read(&mut pair, 16 * 1024)?, port)?;
+        }
+        let mut actual = fs::read_dir(&self.root)?
+            .map(|entry| entry.map(|entry| entry.file_name().to_string_lossy().into_owned()))
+            .collect::<io::Result<Vec<_>>>()?;
+        expected.sort_unstable();
+        actual.sort_unstable();
+        if actual != expected {
+            return Err(invalid(
+                "reservation namespace has an incomplete or unexpected file set",
+            ));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn acquire(&self, port: u16, avd: AvdIdentity) -> io::Result<Reservation<'_>> {
+        if !valid_port(port) {
+            return Err(invalid("invalid reservation port pair"));
+        }
+        self.check_namespace()?;
+        let path = self.root.join(format!("{port}.lock"));
+        let mut file = private_file(&path, true)?;
+        security_invariant(&file, &self.user)?;
+        let identity = self.manifest.pairs[usize::from((port - FIRST_CONSOLE_PORT) / 2)];
+        if file_id(&file)? != identity {
+            return Err(invalid("registered reservation file was replaced"));
+        }
+        let mut overlapped = Overlapped::default();
+        if unsafe {
+            LockFileEx(
+                file.as_raw_handle().cast(),
+                LOCKFILE_FAIL_IMMEDIATELY,
+                0,
+                1,
+                0,
+                &mut overlapped,
+            )
+        } == 0
+        {
+            let error = io::Error::last_os_error();
+            return if error.raw_os_error() == Some(33) {
+                Err(io::Error::new(
+                    io::ErrorKind::WouldBlock,
+                    "port pair reserved by cooperating process",
+                ))
+            } else {
+                Err(error)
+            };
+        }
+        let previous = Record::parse(&bounded_read(&mut file, 16 * 1024)?, port)?;
+        let mut reservation = Reservation {
+            namespace: self,
+            file,
+            path,
+            identity,
+            overlapped,
+            record: previous,
+        };
+        match reservation.record.state {
+            State::SafeAbort | State::Reserved | State::SocketsConfirmed => {}
+            _ => {
+                return Err(io::Error::new(
+                    io::ErrorKind::WouldBlock,
+                    "post-intent port pair remains unavailable",
+                ))
+            }
+        }
+        reservation.record.avd = Some(avd);
+        reservation.persist(State::Reserved)?;
+        Ok(reservation)
+    }
+}
+
+pub(crate) struct Reservation<'a> {
+    namespace: &'a Namespace,
+    file: File,
+    path: PathBuf,
+    identity: FileId,
+    overlapped: Overlapped,
+    record: Record,
+}
+
+impl Reservation<'_> {
+    fn check_binding(&self) -> io::Result<()> {
+        self.namespace.check_namespace()?;
+        let path = private_file(&self.path, false)?;
+        if file_id(&path)? != self.identity || file_id(&self.file)? != self.identity {
+            return Err(invalid("reservation file binding changed"));
+        }
+        Ok(())
+    }
+    fn persist(&mut self, state: State) -> io::Result<()> {
+        self.check_binding()?;
+        let mut next = self.record.clone();
+        next.state = state;
+        let bytes = serde_json::to_vec(&next)?;
+        Record::parse(&bytes, next.port)?;
+        self.file.set_len(0)?;
+        self.file.seek(SeekFrom::Start(0))?;
+        self.file.write_all(&bytes)?;
+        self.file.sync_all()?;
+        if Record::parse(&bounded_read(&mut self.file, 16 * 1024)?, next.port)? != next {
+            return Err(invalid("reservation record read-back mismatch"));
+        }
+        self.check_binding()?;
+        self.record = next;
+        Ok(())
+    }
+    pub(crate) fn confirm_sockets(&mut self) -> io::Result<()> {
+        if self.record.state != State::Reserved {
+            return Err(invalid("socket probe requires RESERVED"));
+        }
+        self.check_binding()?;
+        let port = self.record.port;
+        let _console = TcpListener::bind(SocketAddrV4::new(Ipv4Addr::LOCALHOST, port))?;
+        let _adb = TcpListener::bind(SocketAddrV4::new(Ipv4Addr::LOCALHOST, port + 1))?;
+        self.persist(State::SocketsConfirmed)
+    }
+    pub(crate) fn launch_intent(&mut self) -> io::Result<()> {
+        if self.record.state != State::SocketsConfirmed {
+            return Err(invalid("launch intent requires SOCKETS_CONFIRMED"));
+        }
+        self.persist(State::LaunchIntent)
+    }
+    pub(crate) fn spawned_unverified(&mut self) -> io::Result<()> {
+        if self.record.state != State::LaunchIntent {
+            return Err(invalid("spawn record requires LAUNCH_INTENT"));
+        }
+        self.persist(State::SpawnedUnverified)
+    }
+    pub(crate) fn verified_active(&mut self) -> io::Result<()> {
+        if self.record.state != State::SpawnedUnverified {
+            return Err(invalid("verified-active requires SPAWNED_UNVERIFIED"));
+        }
+        self.persist(State::VerifiedActive)
+    }
+    pub(crate) fn abort_before_intent(&mut self) -> io::Result<()> {
+        if !matches!(self.record.state, State::Reserved | State::SocketsConfirmed) {
+            return Err(invalid("post-intent retirement lacks ownership proof"));
+        }
+        self.persist(State::SafeAbort)
+    }
+    pub(crate) fn quarantine(&mut self) -> io::Result<()> {
+        self.persist(State::Quarantined)
+    }
+}
+
+impl Drop for Reservation<'_> {
+    fn drop(&mut self) {
+        unsafe {
+            UnlockFileEx(
+                self.file.as_raw_handle().cast(),
+                0,
+                1,
+                0,
+                &mut self.overlapped,
+            )
+        };
+    }
+}
+
+fn bounded_read(file: &mut File, limit: u64) -> io::Result<Vec<u8>> {
+    file.seek(SeekFrom::Start(0))?;
+    let mut bytes = Vec::new();
+    file.take(limit + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > limit {
+        return Err(invalid("reservation metadata exceeds size limit"));
+    }
+    Ok(bytes)
+}
+
+#[cfg(test)]
+#[path = "acquisition_windows_tests.rs"]
+mod tests;

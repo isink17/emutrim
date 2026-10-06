@@ -33,7 +33,7 @@ pub(crate) fn launch_and_wait(
             "integrated launch requires verified process-to-console identity support",
         ));
     }
-    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    #[cfg(any(windows, all(target_os = "macos", target_arch = "aarch64")))]
     {
         let prepared =
             avd::prepare_start_mode(name, ram, snapshot, headless, managed).map_err(|error| {
@@ -52,7 +52,7 @@ pub(crate) fn launch_and_wait(
             })?;
         run_reserved_launch(prepared, name, &config_path, timings)
     }
-    #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+    #[cfg(not(any(windows, all(target_os = "macos", target_arch = "aarch64"))))]
     {
         let port = avd::available_console_port()?;
         let serial = format!("emulator-{port}");
@@ -63,7 +63,7 @@ pub(crate) fn launch_and_wait(
     }
 }
 
-#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+#[cfg(any(windows, all(target_os = "macos", target_arch = "aarch64")))]
 fn run_reserved_launch(
     prepared: avd::PreparedLaunch,
     name: &str,
@@ -142,13 +142,13 @@ fn run_reserved_launch(
     ))
 }
 
-#[cfg(any(test, all(target_os = "macos", target_arch = "aarch64")))]
+#[cfg(any(test, windows, all(target_os = "macos", target_arch = "aarch64")))]
 enum IntentSpawnError {
     Intent(io::Error),
     Spawn(io::Error),
 }
 
-#[cfg(any(test, all(target_os = "macos", target_arch = "aarch64")))]
+#[cfg(any(test, windows, all(target_os = "macos", target_arch = "aarch64")))]
 fn persist_intent_then_spawn<T>(
     persist_intent: impl FnOnce() -> io::Result<()>,
     spawn: impl FnOnce() -> io::Result<T>,
@@ -157,7 +157,7 @@ fn persist_intent_then_spawn<T>(
     spawn().map_err(IntentSpawnError::Spawn)
 }
 
-#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+#[cfg(any(windows, all(target_os = "macos", target_arch = "aarch64")))]
 pub(crate) fn run_reserved_transaction<L: OwnedLaunch, T>(
     reservation: &mut crate::reservation_acquisition::Reservation<'_>,
     spawn: impl FnOnce() -> io::Result<L>,
@@ -206,7 +206,7 @@ pub(crate) fn run_reserved_transaction<L: OwnedLaunch, T>(
     }
 }
 
-#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+#[cfg(any(windows, all(target_os = "macos", target_arch = "aarch64")))]
 fn append_error(primary: io::Error, secondary: Option<io::Error>) -> io::Error {
     match secondary {
         Some(secondary) => io::Error::new(primary.kind(), format!("{primary}; {secondary}")),
@@ -214,7 +214,7 @@ fn append_error(primary: io::Error, secondary: Option<io::Error>) -> io::Error {
     }
 }
 
-#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+#[cfg(any(windows, all(target_os = "macos", target_arch = "aarch64")))]
 fn quarantine_error(
     reservation: &mut crate::reservation_acquisition::Reservation<'_>,
     primary: io::Error,
@@ -269,7 +269,10 @@ impl OwnedLaunch for Child {
 
 /// Spawn failures own nothing; failures after spawn clean up the owned launch and keep the
 /// launch error primary.
-#[cfg(any(test, not(all(target_os = "macos", target_arch = "aarch64"))))]
+#[cfg(any(
+    test,
+    not(any(windows, all(target_os = "macos", target_arch = "aarch64")))
+))]
 fn run_owned_launch<L: OwnedLaunch, T>(
     spawn: impl FnOnce() -> io::Result<L>,
     wait: impl FnOnce(&mut L) -> io::Result<T>,
