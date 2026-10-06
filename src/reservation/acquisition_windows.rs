@@ -511,7 +511,7 @@ fn security_invariant(file: &File, current: &NativeUser) -> io::Result<()> {
         GetSecurityInfo(
             file.as_raw_handle().cast(),
             SE_FILE_OBJECT,
-            OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
+            OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION | 0x8000_0000, // Include protected-DACL control state in returned descriptor.
             &mut owner,
             ptr::null_mut(),
             &mut dacl,
