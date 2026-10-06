@@ -1,4 +1,7 @@
-use crate::reservation_schema::{valid_port, AvdIdentity, Record, State};
+use crate::reservation_schema::{
+    valid_port, AvdIdentity, Record, State, CONSOLE_PORT_COUNT, FIRST_CONSOLE_PORT,
+    LAST_CONSOLE_PORT,
+};
 
 fn invalid(message: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message)
@@ -231,7 +234,6 @@ fn private_file(path: &Path, write: bool) -> io::Result<File> {
     Ok(file)
 }
 
-#[allow(dead_code)] // ET-12 namespace creation is dormant until production lifecycle integration is authorized.
 fn create_file(path: &Path) -> io::Result<File> {
     let file = OpenOptions::new()
         .read(true)
@@ -269,9 +271,8 @@ pub(crate) struct Namespace {
 }
 
 impl Namespace {
-    /// Explicit roots are for isolated infrastructure fixtures. Future launch wiring
-    /// must resolve native_namespace_path; no CLI/environment override is supported.
-    #[allow(dead_code)] // ET-12 acquisition foundation remains isolated pending lifecycle/quiescence proof.
+    /// Explicit roots are for isolated infrastructure fixtures. Production always uses
+    /// native_namespace_path; no CLI/environment override is supported.
     pub(crate) fn open(root: &Path) -> io::Result<Self> {
         validate_ancestors(
             root.parent()
@@ -290,7 +291,7 @@ impl Namespace {
         let manifest_path = root.join("manifest.json");
         if created {
             let mut pairs = Vec::new();
-            for port in (5554..=5682).step_by(2) {
+            for port in (FIRST_CONSOLE_PORT..=LAST_CONSOLE_PORT).step_by(2) {
                 let mut file = create_file(&root.join(format!("{port}.lock")))?;
                 let record = Record {
                     schema_version: 1,
@@ -320,7 +321,7 @@ impl Namespace {
             .map_err(|_| invalid("incomplete or malformed namespace manifest"))?;
         if manifest.schema_version != 1
             || manifest.root != identity(&metadata)
-            || manifest.pairs.len() != 65
+            || manifest.pairs.len() != CONSOLE_PORT_COUNT
         {
             return Err(invalid("namespace manifest identity mismatch"));
         }
@@ -356,7 +357,6 @@ impl Namespace {
         Ok(())
     }
 
-    #[allow(dead_code)] // Must not be wired into production launch until lifecycle/quiescence proof exists.
     pub(crate) fn acquire(&self, port: u16, avd: AvdIdentity) -> io::Result<Reservation<'_>> {
         if !valid_port(port) {
             return Err(invalid("invalid reservation port pair"));
@@ -364,7 +364,7 @@ impl Namespace {
         self.check_namespace()?;
         let path = self.root.join(format!("{port}.lock"));
         let mut file = private_file(&path, true)?;
-        let inode = self.manifest.pairs[usize::from((port - 5554) / 2)];
+        let inode = self.manifest.pairs[usize::from((port - FIRST_CONSOLE_PORT) / 2)];
         if identity(&file.metadata()?) != inode {
             return Err(invalid("registered lock inode changed"));
         }
@@ -399,7 +399,6 @@ impl Namespace {
     }
 }
 
-#[allow(dead_code)] // ET-12 ownership/state transitions are intentionally dormant in production.
 pub(crate) struct Reservation<'a> {
     namespace: &'a Namespace,
     file: File,
@@ -409,7 +408,6 @@ pub(crate) struct Reservation<'a> {
 }
 
 impl Reservation<'_> {
-    #[allow(dead_code)] // ET-12 ownership/state transitions are intentionally dormant in production.
     fn check_binding(&self) -> io::Result<()> {
         self.namespace.check_namespace()?;
         let path_file = private_file(&self.path, false)?;
@@ -421,7 +419,6 @@ impl Reservation<'_> {
         Ok(())
     }
 
-    #[allow(dead_code)] // ET-12 ownership/state transitions are intentionally dormant in production.
     fn persist(&mut self, state: State) -> io::Result<()> {
         self.check_binding()?;
         let mut next = self.record.clone();
@@ -441,7 +438,6 @@ impl Reservation<'_> {
         Ok(())
     }
 
-    #[allow(dead_code)] // ET-12 socket reservation transition remains isolated pending lifecycle proof.
     pub(crate) fn confirm_sockets(&mut self) -> io::Result<()> {
         if self.record.state != State::Reserved {
             return Err(invalid("socket probe requires RESERVED"));
@@ -453,7 +449,6 @@ impl Reservation<'_> {
         self.persist(State::SocketsConfirmed)
     }
 
-    #[allow(dead_code)] // ET-12 launch transition remains isolated pending lifecycle proof.
     pub(crate) fn launch_intent(&mut self) -> io::Result<()> {
         if self.record.state != State::SocketsConfirmed {
             return Err(invalid("launch intent requires SOCKETS_CONFIRMED"));
@@ -461,7 +456,6 @@ impl Reservation<'_> {
         self.persist(State::LaunchIntent)
     }
 
-    #[allow(dead_code)] // ET-12 launch transition remains isolated pending lifecycle proof.
     pub(crate) fn spawned_unverified(&mut self) -> io::Result<()> {
         if self.record.state != State::LaunchIntent {
             return Err(invalid("spawn record requires LAUNCH_INTENT"));
@@ -469,7 +463,6 @@ impl Reservation<'_> {
         self.persist(State::SpawnedUnverified)
     }
 
-    #[allow(dead_code)] // ET-12 retirement transition remains isolated pending quiescence proof.
     pub(crate) fn abort_before_intent(&mut self) -> io::Result<()> {
         if !matches!(self.record.state, State::Reserved | State::SocketsConfirmed) {
             return Err(invalid(
@@ -479,11 +472,17 @@ impl Reservation<'_> {
         self.persist(State::SafeAbort)
     }
 
-    #[allow(dead_code)] // ET-12 quarantine transition remains isolated from production launch.
     pub(crate) fn quarantine(&mut self) -> io::Result<()> {
         self.persist(State::Quarantined)
     }
-    // No verified-active or post-intent SAFE_ABORT writer until identity proof exists.
+    pub(crate) fn verified_active(&mut self) -> io::Result<()> {
+        if self.record.state != State::SpawnedUnverified {
+            return Err(invalid("verified-active requires SPAWNED_UNVERIFIED"));
+        }
+        self.persist(State::VerifiedActive)
+    }
+    // No post-intent SAFE_ABORT writer. VERIFIED_ACTIVE is durable identity proof,
+    // not a live-process assertion; this wave deliberately does not retire records.
     // Drop closes the non-inherited std File; it never deletes files or clears state.
 }
 

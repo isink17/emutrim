@@ -1,5 +1,7 @@
 use super::ReservationInfo;
-use crate::reservation_schema::Record;
+use crate::reservation_schema::{
+    Record, CONSOLE_PORT_COUNT, FIRST_CONSOLE_PORT, LAST_CONSOLE_PORT,
+};
 use serde::Deserialize;
 use std::ffi::{c_char, c_int, c_void, CStr, OsStr};
 use std::fs::{self, File, Metadata, OpenOptions};
@@ -274,17 +276,17 @@ pub(crate) fn inspect() -> io::Result<Vec<ReservationInfo>> {
         .map_err(|_| invalid("incomplete or malformed namespace manifest"))?;
     if manifest.schema_version != 1
         || manifest.root != identity(&metadata)
-        || manifest.pairs.len() != 65
+        || manifest.pairs.len() != CONSOLE_PORT_COUNT
     {
         return Err(invalid("namespace manifest identity mismatch"));
     }
     let manifest_inode = identity(&manifest_file.metadata()?);
-    let mut inventory = Vec::with_capacity(65);
-    for port in (5554..=5682).step_by(2) {
+    let mut inventory = Vec::with_capacity(CONSOLE_PORT_COUNT);
+    for port in (FIRST_CONSOLE_PORT..=LAST_CONSOLE_PORT).step_by(2) {
         let path = root.join(format!("{port}.lock"));
         let result = (|| {
             let mut file = private_file(&path)?;
-            let expected = manifest.pairs[usize::from((port - 5554) / 2)];
+            let expected = manifest.pairs[usize::from((port - FIRST_CONSOLE_PORT) / 2)];
             if identity(&file.metadata()?) != expected {
                 return Err(io::Error::new(
                     io::ErrorKind::PermissionDenied,

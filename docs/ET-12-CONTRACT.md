@@ -6,8 +6,9 @@ fail-closed semantics after uncertain lifecycle; Windows retains the stronger
 safe-retirement/reuse requirement pending ET-22 native qualification. This
 decision resolves the prior acceptance ambiguity; it does not change the
 historical research findings. The v2 branch adds an isolated macOS/APFS
-same-user reservation acquisition foundation. It is not wired into production
-launch or runtime-accepted.
+same-user reservation acquisition foundation. The stacked quarantine-launch
+integration wires it into Apple Silicon macOS production launch; runtime
+acceptance is still pending.
 
 ## Authoritative platform-specific acceptance
 
@@ -46,6 +47,36 @@ proof, reservation persistence, safe descendant cleanup, quiescence,
 PID-reuse-resistant lifecycle behavior, and disposable-instance runtime proof.
 Preserve quarantine whenever ownership or quiescence is uncertain. Generic CI
 or cross-compilation is insufficient evidence for native Windows behavior.
+
+## Quarantine-only launch integration status
+
+Branch `feature/et-12-quarantine-launch-integration` stacks on the v2
+acquisition foundation. On Apple Silicon macOS, every EmuTrim launch uses the
+same reservation namespace, including launches of external AVD definitions;
+this prevents EmuTrim's external-AVD path from racing its managed path. External
+AVD files are inspected but never changed by reservation metadata.
+
+Launch preparation completes before acquisition: AVD/config and image checks,
+RAM validation, SDK and Emulator resolution, managed-home setup, layout and
+datadir decisions, and command construction all precede durable launch intent.
+The selected pair is reservation-owned and socket-confirmed before intent is
+synced and read back. Only then can Emulator spawn. Existing process-owner,
+authenticated console AVD, exact ADB serial, QEMU identity, and boot-complete
+checks remain required. `VERIFIED_ACTIVE` is written only after all these checks
+pass. Any error after intent triggers best-effort owned-launch cleanup and
+quarantine; cleanup never enables reuse. Successful stop does not retire a
+record. A persisted `VERIFIED_ACTIVE` record may therefore lag process exit,
+and will be quarantined rather than reused on later acquisition.
+
+The supported pool has 65 pairs. Held or post-intent pairs are skipped;
+socket-occupied pairs can return to pre-intent `SAFE_ABORT` and be skipped.
+Malformed or unsafe namespace state stops launch. Exhaustion returns an
+explicit fail-closed error. Windows remains on its existing allocation path;
+ET-22 still owns Windows qualification.
+
+Implementation status: integration is implemented and synthetic checks pass;
+runtime proof remains pending. ET-12 remains open and ET-13 remains blocked
+pending that proof. No automatic retirement or reuse is implemented.
 
 ## Next implementation boundary: macOS quarantine-only integration
 

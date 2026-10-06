@@ -25,28 +25,201 @@ pub(crate) fn launch_and_wait(
 ) -> io::Result<VerifiedEmulator> {
     let info = avd::inspect_mode(name, managed)?;
     let ram = requested_ram.unwrap_or(info.ram_mb);
-    avd::validate_ram(&info, ram)?;
-    if !info.image.is_dir() {
-        return Err(io::Error::new(
-            io::ErrorKind::NotFound,
-            format!(
-                "AVD system image directory not found: {}",
-                info.image.display()
-            ),
-        ));
-    }
-    if verify_process && !platform::supports_verified_integrated_start() {
+    if (verify_process || cfg!(all(target_os = "macos", target_arch = "aarch64")))
+        && !platform::supports_verified_integrated_start()
+    {
         return Err(io::Error::new(
             io::ErrorKind::Unsupported,
             "integrated launch requires verified process-to-console identity support",
         ));
     }
-    let port = avd::available_console_port()?;
-    let serial = format!("emulator-{port}");
-    run_owned_launch(
-        || avd::start_mode(name, ram, port, snapshot, headless, managed),
-        |child| wait_for_launch(child, name, serial, port, verify_process, timings),
-    )
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    {
+        let prepared =
+            avd::prepare_start_mode(name, ram, snapshot, headless, managed).map_err(|error| {
+                io::Error::new(
+                    error.kind(),
+                    format!("launch preparation failed before reservation intent: {error}"),
+                )
+            })?;
+        let config_path = avd::config_path_mode(name, managed)
+            .and_then(|path| path.canonicalize())
+            .map_err(|error| {
+                io::Error::new(
+                    error.kind(),
+                    format!("AVD reservation identity failed before intent: {error}"),
+                )
+            })?;
+        run_reserved_launch(prepared, name, &config_path, timings)
+    }
+    #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+    {
+        let port = avd::available_console_port()?;
+        let serial = format!("emulator-{port}");
+        run_owned_launch(
+            || avd::start_mode(name, ram, port, snapshot, headless, managed),
+            |child| wait_for_launch(child, name, serial, port, verify_process, timings),
+        )
+    }
+}
+
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+fn run_reserved_launch(
+    prepared: avd::PreparedLaunch,
+    name: &str,
+    config_path: &std::path::Path,
+    timings: bool,
+) -> io::Result<VerifiedEmulator> {
+    use crate::reservation_acquisition::{native_namespace_path, Namespace};
+    use crate::reservation_schema::AvdIdentity;
+
+    let namespace_path = native_namespace_path().map_err(|error| {
+        io::Error::new(
+            error.kind(),
+            format!("reservation namespace unavailable or unsafe: {error}"),
+        )
+    })?;
+    let namespace = Namespace::open(&namespace_path).map_err(|error| {
+        io::Error::new(
+            error.kind(),
+            format!("reservation namespace unsafe: {error}"),
+        )
+    })?;
+    let identity = AvdIdentity {
+        name: name.into(),
+        path: config_path
+            .parent()
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "AVD config has no parent"))?
+            .to_path_buf(),
+    };
+    let mut unavailable = 0usize;
+    let mut occupied = 0usize;
+    for port in (crate::reservation_schema::FIRST_CONSOLE_PORT
+        ..=crate::reservation_schema::LAST_CONSOLE_PORT)
+        .step_by(2)
+    {
+        let mut reservation = match namespace.acquire(port, identity.clone()) {
+            Ok(reservation) => reservation,
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                unavailable += 1;
+                continue;
+            }
+            Err(error) => {
+                return Err(io::Error::new(
+                    error.kind(),
+                    format!("reservation namespace unsafe: {error}"),
+                ))
+            }
+        };
+        match reservation.confirm_sockets() {
+            Ok(()) => {
+                let serial = format!("emulator-{port}");
+                let command = prepared.command(port);
+                let mut child = match persist_intent_then_spawn(
+                    || reservation.launch_intent(),
+                    || command.spawn(),
+                ) {
+                    Ok(child) => child,
+                    Err(IntentSpawnError::Intent(primary)) => {
+                        return Err(quarantine_error(
+                            &mut reservation,
+                            io::Error::new(
+                                primary.kind(),
+                                format!("failed to persist launch intent; Emulator was not spawned: {primary}"),
+                            ),
+                        ));
+                    }
+                    Err(IntentSpawnError::Spawn(primary)) => {
+                        return Err(quarantine_error(&mut reservation, primary));
+                    }
+                };
+                if let Err(primary) = reservation.spawned_unverified() {
+                    let cleanup = cleanup_owned_launch(&mut child);
+                    return Err(quarantine_error(
+                        &mut reservation,
+                        append_error(primary, cleanup.err()),
+                    ));
+                }
+                let result = wait_for_launch(&mut child, name, serial, port, true, timings);
+                return match result {
+                    Ok(verified) => match reservation.verified_active() {
+                        Ok(()) => Ok(verified),
+                        Err(error) => {
+                            let cleanup = cleanup_owned_launch(&mut child);
+                            Err(quarantine_error(
+                                &mut reservation,
+                                append_error(error, cleanup.err()),
+                            ))
+                        }
+                    },
+                    Err(primary) => {
+                        let cleanup = cleanup_owned_launch(&mut child);
+                        Err(quarantine_error(
+                            &mut reservation,
+                            append_error(primary, cleanup.err()),
+                        ))
+                    }
+                };
+            }
+            Err(error) if error.kind() == io::ErrorKind::AddrInUse => {
+                occupied += 1;
+                reservation.abort_before_intent()?;
+            }
+            Err(error) => {
+                return Err(quarantine_error(
+                    &mut reservation,
+                    io::Error::new(
+                        error.kind(),
+                        format!("socket confirmation failed; pair quarantined: {error}"),
+                    ),
+                ))
+            }
+        }
+    }
+    Err(io::Error::new(
+        io::ErrorKind::AddrNotAvailable,
+        format!("no safe Emulator console/ADB reservation available in supported pool ({} pairs; {unavailable} reserved or quarantined, {occupied} socket-occupied)", crate::reservation_schema::CONSOLE_PORT_COUNT),
+    ))
+}
+
+#[cfg(any(test, all(target_os = "macos", target_arch = "aarch64")))]
+enum IntentSpawnError {
+    Intent(io::Error),
+    Spawn(io::Error),
+}
+
+#[cfg(any(test, all(target_os = "macos", target_arch = "aarch64")))]
+fn persist_intent_then_spawn<T>(
+    persist_intent: impl FnOnce() -> io::Result<()>,
+    spawn: impl FnOnce() -> io::Result<T>,
+) -> Result<T, IntentSpawnError> {
+    persist_intent().map_err(IntentSpawnError::Intent)?;
+    spawn().map_err(IntentSpawnError::Spawn)
+}
+
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+fn append_error(primary: io::Error, secondary: Option<io::Error>) -> io::Error {
+    match secondary {
+        Some(secondary) => io::Error::new(primary.kind(), format!("{primary}; {secondary}")),
+        None => primary,
+    }
+}
+
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+fn quarantine_error(
+    reservation: &mut crate::reservation_acquisition::Reservation<'_>,
+    primary: io::Error,
+) -> io::Error {
+    match reservation.quarantine() {
+        Ok(()) => io::Error::new(
+            primary.kind(),
+            format!("{primary}; reservation quarantined"),
+        ),
+        Err(quarantine) => io::Error::new(
+            primary.kind(),
+            format!("{primary}; quarantine persistence failed: {quarantine}"),
+        ),
+    }
 }
 
 const LAUNCH_CLEANUP_TIMEOUT: Duration = Duration::from_secs(10);
@@ -87,6 +260,7 @@ impl OwnedLaunch for Child {
 
 /// Spawn failures own nothing; failures after spawn clean up the owned launch and keep the
 /// launch error primary.
+#[cfg(any(test, not(all(target_os = "macos", target_arch = "aarch64"))))]
 fn run_owned_launch<L: OwnedLaunch, T>(
     spawn: impl FnOnce() -> io::Result<L>,
     wait: impl FnOnce(&mut L) -> io::Result<T>,
@@ -249,6 +423,40 @@ fn wait_for_launch(
 mod tests {
     use super::*;
     use std::cell::RefCell;
+
+    #[test]
+    fn launch_intent_is_persisted_before_spawn() {
+        let events = RefCell::new(vec!["prepare", "acquire", "confirm"]);
+        let result = persist_intent_then_spawn(
+            || {
+                events.borrow_mut().push("intent persisted");
+                Ok(())
+            },
+            || {
+                events.borrow_mut().push("spawn");
+                Ok(())
+            },
+        );
+        assert!(result.is_ok());
+        assert_eq!(
+            *events.borrow(),
+            ["prepare", "acquire", "confirm", "intent persisted", "spawn"]
+        );
+    }
+
+    #[test]
+    fn failed_intent_persistence_prevents_spawn() {
+        let spawned = RefCell::new(false);
+        let result: Result<(), IntentSpawnError> = persist_intent_then_spawn(
+            || Err(io::Error::other("read-back failed")),
+            || {
+                *spawned.borrow_mut() = true;
+                Ok(())
+            },
+        );
+        assert!(matches!(result, Err(IntentSpawnError::Intent(_))));
+        assert!(!*spawned.borrow());
+    }
 
     #[derive(Default)]
     struct FakeLaunch {
