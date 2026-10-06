@@ -57,7 +57,12 @@ fn token_sid_and_known_folder_ignore_environment_and_cwd() {
         .env("LOCALAPPDATA", temp.join("bad-local"))
         .output()
         .unwrap();
-    assert!(result.status.success());
+    assert!(
+        result.status.success(),
+        "path helper failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&result.stdout),
+        String::from_utf8_lossy(&result.stderr)
+    );
     let output = String::from_utf8_lossy(&result.stdout);
     let actual = PathBuf::from(
         output

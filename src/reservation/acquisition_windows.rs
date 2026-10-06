@@ -428,8 +428,8 @@ fn private_file(path: &Path, write: bool) -> io::Result<File> {
 }
 
 fn security_invariant(file: &File, current: &NativeUser) -> io::Result<()> {
-    // Conservative ACL contract: explicit owner must be current token SID and every
-    // allow ACE must name that owner. Deny ACEs are harmless; unsupported ACE types fail closed.
+    // Protected DACL allows only the current token SID. Owner may also be the
+    // Administrators group when the process token creates objects elevated.
     const SE_FILE_OBJECT: u32 = 1;
     const OWNER_SECURITY_INFORMATION: u32 = 1;
     const DACL_SECURITY_INFORMATION: u32 = 4;
@@ -459,11 +459,18 @@ fn security_invariant(file: &File, current: &NativeUser) -> io::Result<()> {
             return Err(invalid("reservation object has invalid owner SID"));
         }
         let owner_len = unsafe { GetLengthSid(owner) } as usize;
-        if owner_len != current.sid.len()
-            || unsafe { EqualSid(owner, current.sid.as_ptr().cast_mut().cast()) } == 0
-        {
+        const BUILTIN_ADMINS_SID: [u8; 16] = [1, 2, 0, 0, 0, 0, 0, 5, 32, 0, 0, 0, 0x20, 2, 0, 0];
+        let owner_is_user = owner_len == current.sid.len()
+            && unsafe { EqualSid(owner, current.sid.as_ptr().cast_mut().cast()) } != 0;
+        let owner_is_builtin_admin = owner_len == BUILTIN_ADMINS_SID.len()
+            && unsafe { std::slice::from_raw_parts(owner.cast::<u8>(), owner_len) }
+                == BUILTIN_ADMINS_SID;
+        // Elevated Windows processes can create files with BUILTIN\\Administrators
+        // as owner. That privileged machine principal is trusted; the protected DACL
+        // still grants mutation only to the token user below.
+        if !owner_is_user && !owner_is_builtin_admin {
             return Err(invalid(
-                "reservation object owner is not current token user",
+                "reservation object owner is neither current user nor BUILTIN\\Administrators",
             ));
         }
         if dacl.is_null() {
@@ -515,7 +522,9 @@ fn security_invariant(file: &File, current: &NativeUser) -> io::Result<()> {
                     ));
                 }
                 let sid_ptr = unsafe { ace.cast::<u8>().add(8).cast::<c_void>() };
-                if unsafe { IsValidSid(sid_ptr) } == 0 || unsafe { EqualSid(owner, sid_ptr) } == 0 {
+                if unsafe { IsValidSid(sid_ptr) } == 0
+                    || unsafe { EqualSid(current.sid.as_ptr().cast_mut().cast(), sid_ptr) } == 0
+                {
                     return Err(invalid("reservation DACL grants another local principal"));
                 }
                 if mask & 0x001F_01FF != 0x001F_01FF {
