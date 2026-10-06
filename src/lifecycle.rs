@@ -16,6 +16,15 @@ use crate::adb::protocol::remaining_until;
     )
 ))]
 use crate::adb::shell::shell_v2_with_timeout;
+#[cfg(not(any(
+    windows,
+    all(target_os = "macos", target_arch = "aarch64"),
+    all(
+        test,
+        not(any(windows, all(target_os = "macos", target_arch = "aarch64")))
+    )
+)))]
+use crate::avd;
 #[cfg(any(
     windows,
     all(target_os = "macos", target_arch = "aarch64"),
@@ -25,6 +34,14 @@ use crate::adb::shell::shell_v2_with_timeout;
     )
 ))]
 use crate::{adb, slim};
+#[cfg(any(
+    windows,
+    all(target_os = "macos", target_arch = "aarch64"),
+    all(
+        test,
+        not(any(windows, all(target_os = "macos", target_arch = "aarch64")))
+    )
+))]
 use crate::{avd, platform};
 use std::io;
 use std::process::Child;
@@ -267,7 +284,10 @@ fn persist_intent_then_spawn<T>(
 
 #[cfg(any(
     all(target_os = "macos", target_arch = "aarch64"),
-    all(test, not(windows))
+    all(
+        test,
+        not(any(windows, all(target_os = "macos", target_arch = "aarch64")))
+    )
 ))]
 pub(crate) fn run_reserved_transaction<L: OwnedLaunch, T>(
     reservation: &mut crate::reservation_acquisition::Reservation<'_>,
