@@ -323,9 +323,9 @@ fn wait_until_stopped<'a>(
         }
         let process_states = processes.states()?;
         let owner_alive = role_alive(&process_states, ProcessRole::ConsoleOwner);
-        let parent_alive = role_alive(&process_states, ProcessRole::CapturedParent);
-        let helper_alive = role_alive(&process_states, ProcessRole::ShutdownHelper);
-        let process_alive = owner_alive || parent_alive || helper_alive;
+        let process_alive = process_states.iter().any(|(role, pid, state)| {
+            *state == ProcessState::Alive && process_required_for_completion(*role, *pid)
+        });
         if process_alive {
             process_exit_at = None;
         } else {
@@ -421,6 +421,24 @@ fn role_alive(states: &[(ProcessRole, u32, ProcessState)], role: ProcessRole) ->
     states
         .iter()
         .any(|(process_role, _, state)| *process_role == role && *state == ProcessState::Alive)
+}
+
+fn process_required_for_completion(role: ProcessRole, pid: u32) -> bool {
+    #[cfg(target_os = "macos")]
+    if role == ProcessRole::CapturedParent {
+        if pid == 1 {
+            // QEMU is reparented to launchd after EmuTrim exits. PID 1 is not
+            // an instance-owned process and cannot be a meaningful condition.
+            return false;
+        }
+        if pid == std::process::id() {
+            // Integrated reset calls stop in the launcher's process; waiting
+            // for that caller to exit would make stop completion impossible.
+            return false;
+        }
+    }
+    let _ = (role, pid);
+    true
 }
 
 fn format_pid_list(pids: &[u32]) -> String {
@@ -703,6 +721,80 @@ mod tests {
         assert!(role_alive(&states, ProcessRole::CapturedParent));
         assert!(!role_alive(&states, ProcessRole::ShutdownHelper));
         assert!(format_process_states(&states).contains("captured-parent PID 84 alive"));
+    }
+
+    #[test]
+    fn macos_reparented_qemu_does_not_wait_for_launchd_to_exit() {
+        let ops = FakeOps {
+            process_states: RefCell::new([false].into()),
+            parent_process_states: RefCell::new(std::iter::repeat_n(true, 20).collect()),
+            ..Default::default()
+        };
+        ops.kills.borrow_mut().push(5554);
+        owners(&ops, 5554, [None]);
+        let mut processes = ProcessWatches(vec![
+            WatchedProcess {
+                pid: 42,
+                role: ProcessRole::ConsoleOwner,
+                watch: Box::new(FakeProcessLiveness { ops: &ops, pid: 42 }),
+            },
+            WatchedProcess {
+                pid: 1,
+                role: ProcessRole::CapturedParent,
+                watch: Box::new(FakeProcessLiveness { ops: &ops, pid: 1 }),
+            },
+        ]);
+        let result = wait_until_stopped(
+            5554,
+            "emulator-5554",
+            42,
+            Instant::now() + Duration::from_secs(3),
+            &ops,
+            &mut processes,
+        );
+        #[cfg(target_os = "macos")]
+        assert!(result.is_ok(), "{result:?}");
+        #[cfg(not(target_os = "macos"))]
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::TimedOut);
+    }
+
+    #[test]
+    fn parent_completion_exemption_is_limited_to_macos_system_or_caller_parent() {
+        let current_pid = std::process::id();
+        #[cfg(target_os = "macos")]
+        {
+            assert!(!process_required_for_completion(
+                ProcessRole::CapturedParent,
+                1
+            ));
+            assert!(!process_required_for_completion(
+                ProcessRole::CapturedParent,
+                current_pid
+            ));
+            assert!(process_required_for_completion(
+                ProcessRole::CapturedParent,
+                84
+            ));
+            assert!(process_required_for_completion(
+                ProcessRole::ConsoleOwner,
+                1
+            ));
+            assert!(process_required_for_completion(
+                ProcessRole::ShutdownHelper,
+                1
+            ));
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            assert!(process_required_for_completion(
+                ProcessRole::CapturedParent,
+                1
+            ));
+            assert!(process_required_for_completion(
+                ProcessRole::CapturedParent,
+                current_pid
+            ));
+        }
     }
 
     fn owners(ops: &FakeOps, port: u16, sequence: impl IntoIterator<Item = Option<u32>>) {
