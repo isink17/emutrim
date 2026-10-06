@@ -1,9 +1,81 @@
 # ET-12 reservation and ownership contract
 
-Status: **open and incomplete**. The v2 branch adds an isolated macOS/APFS
+Status: **open and incomplete**. Owner decision (2026-10-06): ET-12 has
+platform-specific lifecycle guarantees. macOS v1 uses quarantine-only
+fail-closed semantics after uncertain lifecycle; Windows retains the stronger
+safe-retirement/reuse requirement pending ET-22 native qualification. This
+decision resolves the prior acceptance ambiguity; it does not change the
+historical research findings. The v2 branch adds an isolated macOS/APFS
 same-user reservation acquisition foundation. It is not wired into production
-launch, and it does not establish lifecycle/quiescence acceptance or Windows
-runtime acceptance.
+launch or runtime-accepted.
+
+## Authoritative platform-specific acceptance
+
+### macOS v1
+
+Same-user managed launches must acquire distinct reserved console/ADB pairs.
+After authenticated instance identity is established, supported lifecycle
+operations may target only that verified instance. If launch or lifecycle
+reaches a state where complete process quiescence cannot be proven, retain the
+reservation as `QUARANTINED` for automatic v1 behavior. Never automatically
+reclaim it based on PID/process absence, port availability, age, timestamps, or
+lock absence. Automatic reuse after uncertain macOS lifecycle is not required
+for v1. Exhaustion of the supported port-pair range fails closed and reports
+quarantined capacity. Safe automatic retirement/recovery is deferred.
+
+Complete quiescence is still required before any automatic reuse. Since the
+current macOS research does not establish that proof, macOS v1 performs no
+automatic reuse after uncertain lifecycle. There is currently no safe automatic
+or manual recovery from a quarantined macOS reservation unless independent
+quiescence can be established. A future unsafe override requires a separate
+owner/product decision; none is authorized.
+
+The console range `5554..=5682`, even ports only, provides 65 console/ADB
+pairs. Permanently quarantined pairs reduce capacity; when all pairs are
+unavailable or quarantined, new managed launches fail closed. This is an
+availability failure, not permission to reclaim uncertain reservations.
+Diagnostics should report available and quarantined counts, affected pairs
+where safe to display, quarantine reason, and that the pair was not
+automatically reclaimed.
+
+### Windows
+
+Windows is not downgraded to macOS quarantine-only semantics. Safe automatic
+retirement/reuse requires ET-22 native qualification, including ownership
+proof, reservation persistence, safe descendant cleanup, quiescence,
+PID-reuse-resistant lifecycle behavior, and disposable-instance runtime proof.
+Preserve quarantine whenever ownership or quiescence is uncertain. Generic CI
+or cross-compilation is insufficient evidence for native Windows behavior.
+
+## Next implementation boundary: macOS quarantine-only integration
+
+The next implementation wave should acquire the reservation before Emulator
+launch, persist pre-launch state, and durably record launch intent before
+entering an uncertain post-intent state. It should establish and use exact
+authenticated instance identity where available. Any uncertain post-intent
+failure remains quarantined; there is no automatic recovery. Exhaustion must
+surface fail-closed diagnostics. Reservation retirement/reuse is allowed only
+for a lifecycle path with an already positively proven safe condition; normal
+shutdown is not assumed sufficient without existing evidence. No force-clear
+is part of this boundary.
+
+The current evidence does not establish any post-intent success path that
+proves complete descendant quiescence, including authenticated console
+shutdown. Therefore no such path may automatically retire/reuse a reservation
+until that proof exists. Pre-intent safe abort remains distinct from
+post-intent quarantine.
+
+## Related acceptance and release gates
+
+ET-13 does not require macOS automatic reuse merely to prove safe concurrent
+acquisition and operation. It remains blocked until the platform-specific
+ET-12 integration is implemented and runtime-proven; quarantine-only macOS
+semantics are valid input to that proof. Do not remove the dependency or mark
+ET-13 unblocked based on this owner decision alone.
+
+ET-21 remains the Windows v1 release gate. The macOS quarantine-only decision
+does not satisfy or weaken ET-21; native Windows lifecycle evidence remains
+required.
 
 ## Historical problem and scope evolution
 
@@ -68,14 +140,15 @@ isolated emulator port pairs (5560/5561 and 5562/5563); they do not depend on
 real 5554/5555 being available. This proves fixture isolation, not runtime
 Emulator acceptance.
 
-## Remaining lifecycle blocker
+## Lifecycle research and platform decision
 
-ET-12 remains incomplete. On macOS, PID/process birth evidence does not make
-identity validation and later signalling atomic. Complete descendant quiescence
-has not been proven. Therefore safe automatic retirement is unproven, and safe
-automatic reuse after uncertain post-intent state is also unproven. Any
-uncertain post-intent state remains quarantined; no age-, PID- or port-based
-clearance is permitted.
+On macOS, PID/process birth evidence does not make identity validation and
+later signalling atomic. Complete descendant quiescence has not been proven.
+Therefore safe automatic retirement is unproven. The owner decision above
+adopts quarantine-only semantics for uncertain macOS v1 lifecycle; it does not
+weaken Windows requirements. Any uncertain post-intent state remains
+quarantined; no age-, PID-, port-, timestamp-, or lock-based clearance is
+permitted.
 
 **Reservation acquisition is not wired into production launch.** There is no
 process-signalling integration, automatic retirement or automatic reuse in
@@ -83,6 +156,8 @@ this foundation. Existing launch behavior is unchanged.
 
 ET-22 owns native Windows reservation/runtime qualification. Windows
 compilation or unrelated Windows CI does not satisfy that acceptance criterion.
+ET-12 remains open until macOS quarantine-only integration/runtime proof and
+Windows ET-22 qualification are complete.
 
 ## macOS lifecycle/quiescence architecture research (2026-10-05)
 
