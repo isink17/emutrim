@@ -292,7 +292,11 @@ pub(crate) fn run_reserved_transaction<L: OwnedLaunch, T>(
     }
 }
 
-#[cfg(any(windows, all(target_os = "macos", target_arch = "aarch64")))]
+#[cfg(any(
+    windows,
+    all(target_os = "macos", target_arch = "aarch64"),
+    all(test, not(windows))
+))]
 fn append_error(primary: io::Error, secondary: Option<io::Error>) -> io::Error {
     match secondary {
         Some(secondary) => io::Error::new(primary.kind(), format!("{primary}; {secondary}")),
@@ -300,7 +304,11 @@ fn append_error(primary: io::Error, secondary: Option<io::Error>) -> io::Error {
     }
 }
 
-#[cfg(any(windows, all(target_os = "macos", target_arch = "aarch64")))]
+#[cfg(any(
+    windows,
+    all(target_os = "macos", target_arch = "aarch64"),
+    all(test, not(windows))
+))]
 fn quarantine_error(
     reservation: &mut crate::reservation_acquisition::Reservation<'_>,
     primary: io::Error,

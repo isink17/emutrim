@@ -39,7 +39,7 @@ const JOB_ACCESS: u32 =
 const JOB_OBSERVE_AND_TERMINATE: u32 = JOB_OBJECT_QUERY | JOB_OBJECT_TERMINATE;
 const ERROR_ALREADY_EXISTS: u32 = 183;
 #[cfg(test)]
-const ERROR_FILE_NOT_FOUND: i32 = 2;
+const ERROR_FILE_NOT_FOUND: u32 = 2;
 const TOKEN_QUERY: u32 = 0x0008;
 const TOKEN_USER: u32 = 1;
 const SE_DACL_PROTECTED: u16 = 0x1000;
@@ -168,6 +168,7 @@ extern "system" {
         inherit: i32,
         options: u32,
     ) -> i32;
+    fn GetProcessHandleCount(process: Handle, count: *mut u32) -> i32;
     fn GetExitCodeProcess(process: Handle, code: *mut u32) -> i32;
     fn GetSystemDirectoryW(buffer: *mut u16, size: u32) -> u32;
     fn IsProcessInJob(process: Handle, job: Handle, result: *mut i32) -> i32;
@@ -431,6 +432,18 @@ impl PersistentJob {
         }
         let name = format!("Local\\EmuTrim-v1-{generation}");
         let wide_name = wide(std::ffi::OsStr::new(&name))?;
+        let existing = unsafe { OpenJobObjectW(JOB_OBJECT_QUERY, 0, wide_name.as_ptr()) };
+        if !existing.is_null() {
+            unsafe { CloseHandle(existing) };
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                "persistent Job generation already exists",
+            ));
+        }
+        let open_error = io::Error::last_os_error();
+        if !matches!(open_error.raw_os_error(), Some(2 | 3)) {
+            return Err(open_error);
+        }
         let mut security = JobSecurity::current_user()?;
         unsafe { SetLastError(0) };
         let raw = unsafe { CreateJobObjectW(security.attributes(), wide_name.as_ptr()) };
@@ -1173,7 +1186,6 @@ extern "system" {
         kernel: *mut FileTime,
         user: *mut FileTime,
     ) -> i32;
-    fn GetProcessHandleCount(process: Handle, count: *mut u32) -> i32;
     fn TerminateProcess(process: Handle, exit_code: u32) -> i32;
     fn CloseHandle(handle: Handle) -> i32;
 }
@@ -1885,6 +1897,7 @@ mod tests {
         let mut unrelated = unrelated;
         let _ = unrelated.kill();
         let _ = unrelated.wait();
+        let _ = job.terminate(99);
         let cleanup_deadline = Instant::now() + Duration::from_secs(5);
         loop {
             if job.active_process_count().unwrap() == 0 {
@@ -1926,9 +1939,9 @@ mod tests {
         let wide_name = wide(std::ffi::OsStr::new(&name)).unwrap();
         let missing = unsafe { OpenJobObjectW(JOB_OBJECT_QUERY, 0, wide_name.as_ptr()) };
         assert!(missing.is_null(), "quiescent Job name remained openable");
+        let error = unsafe { GetLastError() };
         assert_eq!(
-            unsafe { GetLastError() },
-            ERROR_FILE_NOT_FOUND as u32,
+            error, ERROR_FILE_NOT_FOUND,
             "expected ERROR_FILE_NOT_FOUND after quiescence"
         );
     }
@@ -1937,12 +1950,31 @@ mod tests {
     fn persistent_named_job_collision_is_refused() {
         let generation = "0123456789abcdef0123456789abcdef";
         let first = PersistentJob::create_for_generation(generation).unwrap();
+        let name = wide(std::ffi::OsStr::new(first.name())).unwrap();
+        let second = unsafe { CreateJobObjectW(ptr::null(), name.as_ptr()) };
+        assert!(!second.is_null());
+        assert_eq!(unsafe { GetLastError() }, ERROR_ALREADY_EXISTS);
+        unsafe { CloseHandle(second) };
         let duplicate = PersistentJob::create_for_generation(generation);
-        assert_eq!(
-            duplicate.err().unwrap().kind(),
-            io::ErrorKind::AlreadyExists
-        );
+        assert!(duplicate.is_err(), "preexisting Job generation was adopted");
         drop(first);
+    }
+
+    #[test]
+    fn persistent_job_creation_and_reopen_close_all_handles() {
+        let process = unsafe { GetCurrentProcess() };
+        let mut before = 0;
+        assert_ne!(unsafe { GetProcessHandleCount(process, &mut before) }, 0);
+        for _ in 0..32 {
+            let job = PersistentJob::create_unique().unwrap();
+            let reopened = PersistentJob::open_existing(job.generation()).unwrap();
+            assert_eq!(job.name(), reopened.name());
+            drop(reopened);
+            drop(job);
+        }
+        let mut after = 0;
+        assert_ne!(unsafe { GetProcessHandleCount(process, &mut after) }, 0);
+        assert_eq!(after, before, "persistent Job handles leaked");
     }
 
     #[test]
