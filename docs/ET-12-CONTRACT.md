@@ -75,21 +75,22 @@ explicit fail-closed error. Windows remains on its existing allocation path;
 ET-22 still owns Windows qualification.
 
 Implementation status: integration is implemented and lifecycle/acquisition
-synthetic checks pass (234 tests total);
-runtime proof remains pending. ET-12 remains open and ET-13 remains blocked
-pending that proof. No automatic retirement or reuse is implemented.
+synthetic checks pass (234 tests total). A disposable managed macOS AVD reached
+`VERIFIED_ACTIVE`; subsequent launches quarantined prior pairs. The authenticated
+stop command timed out after 30 seconds, although follow-up checks found the
+exact ADB transport and managed QEMU process absent. Its reservation remains
+`VERIFIED_ACTIVE`. Record this stop result for review; it does not enable
+retirement. ET-12 remains open and ET-13 remains blocked pending acceptance of
+runtime evidence. No automatic retirement or reuse is implemented.
 
-## Next implementation boundary: macOS quarantine-only integration
+## Deferred boundary: retirement and reconciliation
 
-The next implementation wave should acquire the reservation before Emulator
-launch, persist pre-launch state, and durably record launch intent before
-entering an uncertain post-intent state. It should establish and use exact
-authenticated instance identity where available. Any uncertain post-intent
-failure remains quarantined; there is no automatic recovery. Exhaustion must
-surface fail-closed diagnostics. Reservation retirement/reuse is allowed only
-for a lifecycle path with an already positively proven safe condition; normal
+This wave does not implement automatic retirement or reuse. Any uncertain
+post-intent failure remains quarantined; there is no automatic recovery.
+Exhaustion fails closed. Reservation retirement/reuse is allowed only for a
+lifecycle path with an already positively proven safe condition; normal
 shutdown is not assumed sufficient without existing evidence. No force-clear
-is part of this boundary.
+is authorized.
 
 The current evidence does not establish any post-intent success path that
 proves complete descendant quiescence, including authenticated console
