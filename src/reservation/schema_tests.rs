@@ -10,6 +10,7 @@ pub(super) fn record(state: State) -> Record {
             path: std::env::current_dir().unwrap().join("Alpha.avd"),
         }),
         state,
+        windows_job: None,
     }
 }
 
@@ -54,6 +55,38 @@ fn unknown_future_schema_fails_closed() {
     let mut value = serde_json::to_value(record(State::Reserved)).unwrap();
     value["schema_version"] = serde_json::json!(2);
     assert!(Record::parse(&serde_json::to_vec(&value).unwrap(), 5554).is_err());
+}
+
+#[test]
+fn windows_job_metadata_is_optional_strict_and_state_bound() {
+    let old = serde_json::to_vec(&record(State::VerifiedActive)).unwrap();
+    assert!(!String::from_utf8_lossy(&old).contains("windows_job"));
+    assert_eq!(
+        Record::parse(&old, 5554).unwrap(),
+        record(State::VerifiedActive)
+    );
+
+    let mut launch = serde_json::to_value(record(State::LaunchIntent)).unwrap();
+    launch["windows_job"] = serde_json::json!({
+        "generation": "0123456789abcdef0123456789abcdef",
+        "process_id": null,
+        "process_creation_ticks": null
+    });
+    assert!(Record::parse(&serde_json::to_vec(&launch).unwrap(), 5554).is_ok());
+
+    for invalid_job in [
+        serde_json::json!({"generation":"bad","process_id":null,"process_creation_ticks":null}),
+        serde_json::json!({"generation":"0123456789abcdef0123456789abcdef","process_id":12,"process_creation_ticks":null}),
+        serde_json::json!({"generation":"0123456789abcdef0123456789abcdef","process_id":12,"process_creation_ticks":34,"extra":true}),
+    ] {
+        let mut invalid = launch.clone();
+        invalid["windows_job"] = invalid_job;
+        assert!(Record::parse(&serde_json::to_vec(&invalid).unwrap(), 5554).is_err());
+    }
+
+    let mut spawned = launch;
+    spawned["state"] = serde_json::json!("SPAWNED_UNVERIFIED");
+    assert!(Record::parse(&serde_json::to_vec(&spawned).unwrap(), 5554).is_err());
 }
 
 #[test]

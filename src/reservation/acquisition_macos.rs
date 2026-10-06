@@ -299,6 +299,7 @@ impl Namespace {
                     serial: format!("emulator-{port}"),
                     avd: None,
                     state: State::SafeAbort,
+                    windows_job: None,
                 };
                 file.write_all(&serde_json::to_vec(&record)?)?;
                 file.sync_all()?;

@@ -12,8 +12,6 @@ use std::process::Command;
 use std::ptr;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
-#[cfg(test)]
-use std::time::SystemTime;
 use std::time::{Duration, Instant};
 
 type Handle = *mut c_void;
@@ -32,10 +30,19 @@ const WAIT_TIMEOUT: u32 = 258;
 const WAIT_FAILED: u32 = u32::MAX;
 const PROCESS_TERMINATE: u32 = 0x0001;
 const ERROR_INVALID_PARAMETER: i32 = 87;
-#[cfg(test)]
 const JOB_OBJECT_QUERY: u32 = 0x0004;
-#[cfg(test)]
+const JOB_OBJECT_ASSIGN_PROCESS: u32 = 0x0001;
+const JOB_OBJECT_SET_ATTRIBUTES: u32 = 0x0002;
 const JOB_OBJECT_TERMINATE: u32 = 0x0008;
+const JOB_ACCESS: u32 =
+    JOB_OBJECT_QUERY | JOB_OBJECT_ASSIGN_PROCESS | JOB_OBJECT_SET_ATTRIBUTES | JOB_OBJECT_TERMINATE;
+const JOB_OBSERVE_AND_TERMINATE: u32 = JOB_OBJECT_QUERY | JOB_OBJECT_TERMINATE;
+const ERROR_ALREADY_EXISTS: u32 = 183;
+#[cfg(test)]
+const ERROR_FILE_NOT_FOUND: i32 = 2;
+const TOKEN_QUERY: u32 = 0x0008;
+const TOKEN_USER: u32 = 1;
+const SE_DACL_PROTECTED: u16 = 0x1000;
 
 #[repr(C)]
 struct JobBasicLimits {
@@ -58,7 +65,6 @@ struct JobExtendedLimits {
 }
 
 #[repr(C)]
-#[cfg(test)]
 struct JobBasicAccountingInformation {
     total_user_time: i64,
     total_kernel_time: i64,
@@ -109,10 +115,8 @@ struct ProcessInformation {
 #[link(name = "kernel32")]
 extern "system" {
     fn CreateJobObjectW(security: *const c_void, name: *const u16) -> Handle;
-    #[cfg(test)]
     fn OpenJobObjectW(access: u32, inherit: i32, name: *const u16) -> Handle;
     fn SetInformationJobObject(job: Handle, class: i32, info: *const c_void, size: u32) -> i32;
-    #[cfg(test)]
     fn QueryInformationJobObject(
         job: Handle,
         class: i32,
@@ -120,10 +124,9 @@ extern "system" {
         size: u32,
         returned: *mut u32,
     ) -> i32;
-    #[cfg(test)]
     fn TerminateJobObject(job: Handle, exit_code: u32) -> i32;
-    #[cfg(test)]
     fn GetLastError() -> u32;
+    fn SetLastError(error: u32);
     fn InitializeProcThreadAttributeList(
         list: *mut c_void,
         count: u32,
@@ -153,6 +156,9 @@ extern "system" {
         info: *mut ProcessInformation,
     ) -> i32;
     fn GetCurrentProcess() -> Handle;
+    fn GetStdHandle(which: i32) -> Handle;
+    fn GetEnvironmentStringsW() -> *mut u16;
+    fn FreeEnvironmentStringsW(environment: *mut u16) -> i32;
     fn DuplicateHandle(
         source_process: Handle,
         source: Handle,
@@ -162,12 +168,637 @@ extern "system" {
         inherit: i32,
         options: u32,
     ) -> i32;
-    #[cfg(test)]
-    fn GetCurrentProcessId() -> u32;
     fn GetExitCodeProcess(process: Handle, code: *mut u32) -> i32;
     fn GetSystemDirectoryW(buffer: *mut u16, size: u32) -> u32;
-    #[cfg(test)]
     fn IsProcessInJob(process: Handle, job: Handle, result: *mut i32) -> i32;
+}
+
+#[link(name = "bcrypt")]
+extern "system" {
+    fn BCryptGenRandom(algorithm: Handle, buffer: *mut u8, length: u32, flags: u32) -> i32;
+}
+
+#[link(name = "advapi32")]
+extern "system" {
+    fn OpenProcessToken(process: Handle, access: u32, token: *mut Handle) -> i32;
+    fn GetTokenInformation(
+        token: Handle,
+        class: u32,
+        buffer: *mut c_void,
+        length: u32,
+        needed: *mut u32,
+    ) -> i32;
+    fn IsValidSid(sid: Handle) -> i32;
+    fn GetLengthSid(sid: Handle) -> u32;
+    fn InitializeAcl(acl: *mut c_void, length: u32, revision: u32) -> i32;
+    fn AddAccessAllowedAceEx(
+        acl: *mut c_void,
+        revision: u32,
+        flags: u32,
+        access: u32,
+        sid: Handle,
+    ) -> i32;
+    fn InitializeSecurityDescriptor(descriptor: *mut c_void, revision: u32) -> i32;
+    fn SetSecurityDescriptorDacl(
+        descriptor: *mut c_void,
+        present: i32,
+        dacl: *mut c_void,
+        defaulted: i32,
+    ) -> i32;
+    fn SetSecurityDescriptorControl(descriptor: *mut c_void, control: u16, set: u16) -> i32;
+}
+
+#[repr(C)]
+struct SidAndAttributes {
+    sid: Handle,
+    attributes: u32,
+}
+
+#[repr(C)]
+struct AbsoluteSecurityDescriptor {
+    revision: u8,
+    sbz1: u8,
+    control: u16,
+    owner: Handle,
+    group: Handle,
+    sacl: *mut c_void,
+    dacl: *mut c_void,
+}
+
+#[repr(C)]
+struct JobSecurityAttributes {
+    length: u32,
+    descriptor: *mut c_void,
+    inherit_handle: i32,
+}
+
+struct JobSecurity {
+    acl: Vec<u64>,
+    descriptor: AbsoluteSecurityDescriptor,
+    attributes: JobSecurityAttributes,
+}
+
+impl JobSecurity {
+    fn current_user() -> io::Result<Self> {
+        #[repr(C)]
+        struct AceHeader {
+            kind: u8,
+            flags: u8,
+            size: u16,
+        }
+        #[repr(C)]
+        struct AllowedAce {
+            header: AceHeader,
+            mask: u32,
+            sid_start: u32,
+        }
+        #[repr(C)]
+        struct AclHeader {
+            revision: u8,
+            sbz1: u8,
+            size: u16,
+            ace_count: u16,
+            sbz2: u16,
+        }
+
+        let sid = current_user_sid()?;
+        let acl_size =
+            size_of::<AclHeader>() + size_of::<AllowedAce>() - size_of::<u32>() + sid.len();
+        if acl_size > u16::MAX as usize {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "current-user Job ACL is too large",
+            ));
+        }
+        let mut acl = vec![0u64; acl_size.div_ceil(size_of::<u64>())];
+        let acl_ptr = acl.as_mut_ptr().cast();
+        if unsafe { InitializeAcl(acl_ptr, acl_size as u32, 2) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        if unsafe {
+            AddAccessAllowedAceEx(acl_ptr, 2, 0, JOB_ACCESS, sid.as_ptr().cast_mut().cast())
+        } == 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        let mut descriptor = AbsoluteSecurityDescriptor {
+            revision: 0,
+            sbz1: 0,
+            control: 0,
+            owner: ptr::null_mut(),
+            group: ptr::null_mut(),
+            sacl: ptr::null_mut(),
+            dacl: ptr::null_mut(),
+        };
+        if unsafe {
+            InitializeSecurityDescriptor(
+                (&mut descriptor as *mut AbsoluteSecurityDescriptor).cast(),
+                1,
+            )
+        } == 0
+            || unsafe {
+                SetSecurityDescriptorDacl(
+                    (&mut descriptor as *mut AbsoluteSecurityDescriptor).cast(),
+                    1,
+                    acl_ptr,
+                    0,
+                )
+            } == 0
+            || unsafe {
+                SetSecurityDescriptorControl(
+                    (&mut descriptor as *mut AbsoluteSecurityDescriptor).cast(),
+                    SE_DACL_PROTECTED,
+                    SE_DACL_PROTECTED,
+                )
+            } == 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        let attributes = JobSecurityAttributes {
+            length: size_of::<JobSecurityAttributes>() as u32,
+            descriptor: (&mut descriptor as *mut AbsoluteSecurityDescriptor).cast(),
+            inherit_handle: 0,
+        };
+        Ok(Self {
+            acl,
+            descriptor,
+            attributes,
+        })
+    }
+
+    fn attributes(&mut self) -> *mut c_void {
+        self.attributes.descriptor =
+            (&mut self.descriptor as *mut AbsoluteSecurityDescriptor).cast();
+        self.descriptor.dacl = self.acl.as_mut_ptr().cast();
+        (&mut self.attributes as *mut JobSecurityAttributes).cast()
+    }
+}
+
+fn current_user_sid() -> io::Result<Vec<u8>> {
+    let mut token = ptr::null_mut();
+    if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let token = OwnedHandle(token);
+    let mut needed = 0;
+    let result =
+        unsafe { GetTokenInformation(token.0, TOKEN_USER, ptr::null_mut(), 0, &mut needed) };
+    if result != 0 || unsafe { GetLastError() } != ERROR_INSUFFICIENT_BUFFER || needed == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let capacity = needed as usize;
+    let mut buffer = vec![0u64; capacity.div_ceil(size_of::<u64>())];
+    if unsafe {
+        GetTokenInformation(
+            token.0,
+            TOKEN_USER,
+            buffer.as_mut_ptr().cast(),
+            needed,
+            &mut needed,
+        )
+    } == 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    if needed as usize > capacity {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "TOKEN_USER returned length exceeds supplied buffer",
+        ));
+    }
+    let bytes =
+        unsafe { std::slice::from_raw_parts(buffer.as_ptr().cast::<u8>(), needed as usize) };
+    let user = unsafe { &*(bytes.as_ptr().cast::<SidAndAttributes>()) };
+    let start = bytes.as_ptr() as usize;
+    let end = start
+        .checked_add(bytes.len())
+        .ok_or_else(|| io::Error::other("TOKEN_USER buffer overflow"))?;
+    let sid_start = user.sid as usize;
+    if user.sid.is_null()
+        || sid_start < start
+        || sid_start >= end
+        || unsafe { IsValidSid(user.sid) } == 0
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "process token has invalid user SID",
+        ));
+    }
+    let sid_len = unsafe { GetLengthSid(user.sid) } as usize;
+    if sid_len == 0
+        || sid_start
+            .checked_add(sid_len)
+            .is_none_or(|sid_end| sid_end > end)
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "process token user SID is outside TOKEN_USER buffer",
+        ));
+    }
+    let offset = sid_start - start;
+    Ok(bytes[offset..offset + sid_len].to_vec())
+}
+
+pub(crate) struct PersistentJob {
+    handle: OwnedHandle,
+    name: String,
+    generation: String,
+}
+
+impl PersistentJob {
+    pub(crate) fn create_unique() -> io::Result<Self> {
+        let mut bytes = [0u8; 16];
+        let status =
+            unsafe { BCryptGenRandom(ptr::null_mut(), bytes.as_mut_ptr(), bytes.len() as u32, 2) };
+        if status != 0 {
+            return Err(io::Error::other(format!(
+                "BCryptGenRandom failed (NTSTATUS {status:#010x})"
+            )));
+        }
+        let generation = bytes
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect::<String>();
+        Self::create_for_generation(&generation)
+    }
+
+    fn create_for_generation(generation: &str) -> io::Result<Self> {
+        if !valid_generation(generation) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "invalid Job generation",
+            ));
+        }
+        let name = format!("Local\\EmuTrim-v1-{generation}");
+        let wide_name = wide(std::ffi::OsStr::new(&name))?;
+        let mut security = JobSecurity::current_user()?;
+        unsafe { SetLastError(0) };
+        let raw = unsafe { CreateJobObjectW(security.attributes(), wide_name.as_ptr()) };
+        if raw.is_null() {
+            return Err(io::Error::last_os_error());
+        }
+        let error = unsafe { GetLastError() };
+        if error == ERROR_ALREADY_EXISTS {
+            unsafe { CloseHandle(raw) };
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                "persistent Job generation already exists",
+            ));
+        }
+        Ok(Self {
+            handle: OwnedHandle(raw),
+            name,
+            generation: generation.to_owned(),
+        })
+    }
+
+    pub(crate) fn open_existing(generation: &str) -> io::Result<Self> {
+        if !valid_generation(generation) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "invalid Job generation",
+            ));
+        }
+        let name = format!("Local\\EmuTrim-v1-{generation}");
+        let wide_name = wide(std::ffi::OsStr::new(&name))?;
+        let raw = unsafe { OpenJobObjectW(JOB_OBSERVE_AND_TERMINATE, 0, wide_name.as_ptr()) };
+        if raw.is_null() {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(Self {
+            handle: OwnedHandle(raw),
+            name,
+            generation: generation.to_owned(),
+        })
+    }
+
+    pub(crate) fn name(&self) -> &str {
+        &self.name
+    }
+    pub(crate) fn generation(&self) -> &str {
+        &self.generation
+    }
+
+    #[cfg(test)]
+    pub(crate) fn contains_process(&self, pid: u32) -> io::Result<bool> {
+        let Some(process) = open_process(pid, PROCESS_QUERY_LIMITED_INFORMATION)? else {
+            return Ok(false);
+        };
+        self.contains_open_process(&process)
+    }
+
+    fn contains_open_process(&self, process: &OwnedHandle) -> io::Result<bool> {
+        let mut member = 0;
+        if unsafe { IsProcessInJob(process.0, self.handle.0, &mut member) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(member != 0)
+    }
+
+    pub(crate) fn active_process_count(&self) -> io::Result<u32> {
+        let mut info: JobBasicAccountingInformation = unsafe { zeroed() };
+        if unsafe {
+            QueryInformationJobObject(
+                self.handle.0,
+                1,
+                (&mut info as *mut JobBasicAccountingInformation).cast(),
+                size_of::<JobBasicAccountingInformation>() as u32,
+                ptr::null_mut(),
+            )
+        } == 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(info.active_processes)
+    }
+
+    pub(crate) fn terminate(&self, exit_code: u32) -> io::Result<()> {
+        if unsafe { TerminateJobObject(self.handle.0, exit_code) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
+
+    fn inheritable_handle(&self) -> io::Result<OwnedHandle> {
+        let mut duplicate = ptr::null_mut();
+        let current = unsafe { GetCurrentProcess() };
+        if unsafe {
+            DuplicateHandle(
+                current,
+                self.handle.0,
+                current,
+                &mut duplicate,
+                JOB_OBJECT_QUERY,
+                1,
+                0,
+            )
+        } == 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(OwnedHandle(duplicate))
+    }
+}
+
+pub(crate) struct OwnedProcess {
+    process: OwnedHandle,
+    job: PersistentJob,
+    pid: u32,
+    creation_ticks: u64,
+}
+
+pub(crate) struct JobProcessIdentity {
+    process: OwnedHandle,
+    pid: u32,
+    creation_ticks: u64,
+}
+
+impl JobProcessIdentity {
+    pub(crate) fn belongs_to(
+        &self,
+        job: &PersistentJob,
+        expected_creation: u64,
+    ) -> io::Result<bool> {
+        Ok(self.creation_ticks == expected_creation && job.contains_open_process(&self.process)?)
+    }
+}
+
+impl OwnedProcess {
+    pub(crate) fn id(&self) -> u32 {
+        self.pid
+    }
+    pub(crate) fn creation_ticks(&self) -> u64 {
+        self.creation_ticks
+    }
+
+    pub(crate) fn listener_identity(&self, port: u16) -> io::Result<Option<JobProcessIdentity>> {
+        let Some(pid) = listener_owner_pid(port)? else {
+            return Ok(None);
+        };
+        let Some(process) = open_process(pid, PROCESS_QUERY_LIMITED_INFORMATION)? else {
+            return Ok(None);
+        };
+        let creation_ticks = process_creation_ticks(&process)?;
+        Ok(Some(JobProcessIdentity {
+            process,
+            pid,
+            creation_ticks,
+        }))
+    }
+
+    pub(crate) fn listener_still_owned(
+        &self,
+        port: u16,
+        identity: &JobProcessIdentity,
+    ) -> io::Result<bool> {
+        Ok(listener_owner_pid(port)? == Some(identity.pid))
+    }
+
+    pub(crate) fn try_wait(&self) -> io::Result<Option<u32>> {
+        if process_wait_result(unsafe { WaitForSingleObject(self.process.0, 0) })? {
+            return Ok(None);
+        }
+        let mut code = 0;
+        if unsafe { GetExitCodeProcess(self.process.0, &mut code) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(Some(code))
+    }
+
+    pub(crate) fn terminate_job(&self) -> io::Result<()> {
+        self.job.terminate(1)
+    }
+
+    pub(crate) fn active_job_processes(&self) -> io::Result<u32> {
+        self.job.active_process_count()
+    }
+}
+
+pub(crate) fn spawn_in_job(command: Command, job: &PersistentJob) -> io::Result<OwnedProcess> {
+    let executable = wide(command.get_program())?;
+    let mut command_line = Vec::new();
+    quote_helper_arg(command.get_program(), &mut command_line)?;
+    for arg in command.get_args() {
+        command_line.push(b' ' as u16);
+        quote_helper_arg(arg, &mut command_line)?;
+    }
+    command_line.push(0);
+    if command_line.len() > 32767 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "Emulator command line too long",
+        ));
+    }
+    let directory = command
+        .get_current_dir()
+        .map(|path| wide(path.as_os_str()))
+        .transpose()?;
+
+    let standard_input = unsafe { GetStdHandle(-10) };
+    let null_input;
+    let standard_input = if standard_input.is_null() || standard_input == INVALID_HANDLE_VALUE {
+        null_input = OpenOptions::new().read(true).open("NUL")?;
+        null_input.as_raw_handle().cast()
+    } else {
+        standard_input
+    };
+    let inherited_input = inherit_helper_handle(standard_input)?;
+    let stdout = OpenOptions::new().write(true).open("NUL")?;
+    let stderr = OpenOptions::new().write(true).open("NUL")?;
+    let inherited = [
+        inherited_input,
+        inherit_helper_handle(stdout.as_raw_handle().cast())?,
+        inherit_helper_handle(stderr.as_raw_handle().cast())?,
+        job.inheritable_handle()?,
+    ];
+    let environment = environment_block(&command)?;
+    let mut handles = inherited.each_ref().map(|handle| handle.0);
+    let mut jobs = [job.handle.0];
+    let mut attributes = HelperAttributes::new()?;
+    attributes.set(0x0002_000d, &mut jobs)?;
+    attributes.set(0x0002_0002, &mut handles)?;
+    let mut startup: StartupInfoEx = unsafe { zeroed() };
+    startup.basic.size = size_of::<StartupInfoEx>() as u32;
+    startup.basic.flags = 0x100;
+    startup.basic.stdin = handles[0];
+    startup.basic.stdout = handles[1];
+    startup.basic.stderr = handles[2];
+    startup.attributes = attributes.0.as_mut_ptr().cast();
+    let mut info: ProcessInformation = unsafe { zeroed() };
+    if unsafe {
+        CreateProcessW(
+            executable.as_ptr(),
+            command_line.as_mut_ptr(),
+            ptr::null(),
+            ptr::null(),
+            1,
+            0x0008_0000 | 0x0000_0400,
+            environment.as_ptr().cast(),
+            directory.as_ref().map_or(ptr::null(), |path| path.as_ptr()),
+            &startup.basic,
+            &mut info,
+        )
+    } == 0
+    {
+        let error = io::Error::last_os_error();
+        return Err(io::Error::new(
+            error.kind(),
+            format!("CreateProcessW in persistent Job {}: {error}", job.name()),
+        ));
+    }
+    let process = OwnedHandle(info.process);
+    let _thread = OwnedHandle(info.thread);
+    let creation_ticks = match process_creation_ticks(&process) {
+        Ok(ticks) => ticks,
+        Err(error) => {
+            let _ = job.terminate(1);
+            return Err(error);
+        }
+    };
+    let owned_job = match PersistentJob::open_existing(job.generation()) {
+        Ok(job) => job,
+        Err(error) => {
+            let _ = job.terminate(1);
+            return Err(error);
+        }
+    };
+    Ok(OwnedProcess {
+        process,
+        job: owned_job,
+        pid: info.pid,
+        creation_ticks,
+    })
+}
+
+fn environment_block(command: &Command) -> io::Result<Vec<u16>> {
+    struct EnvironmentGuard(*mut u16);
+    impl Drop for EnvironmentGuard {
+        fn drop(&mut self) {
+            unsafe { FreeEnvironmentStringsW(self.0) };
+        }
+    }
+    let raw = unsafe { GetEnvironmentStringsW() };
+    if raw.is_null() {
+        return Err(io::Error::last_os_error());
+    }
+    let _guard = EnvironmentGuard(raw);
+    let mut entries = Vec::<(std::ffi::OsString, std::ffi::OsString)>::new();
+    let mut cursor = raw;
+    loop {
+        let mut length = 0;
+        while unsafe { *cursor.add(length) } != 0 {
+            length += 1;
+        }
+        if length == 0 {
+            break;
+        }
+        let entry = unsafe { std::slice::from_raw_parts(cursor, length) };
+        let split = entry
+            .iter()
+            .enumerate()
+            .skip(usize::from(entry.first() == Some(&(b'=' as u16))))
+            .find_map(|(i, unit)| (*unit == b'=' as u16).then_some(i))
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "malformed inherited environment",
+                )
+            })?;
+        entries.push((
+            std::ffi::OsString::from_wide(&entry[..split]),
+            std::ffi::OsString::from_wide(&entry[split + 1..]),
+        ));
+        cursor = unsafe { cursor.add(length + 1) };
+    }
+    for (key, value) in command.get_envs() {
+        if key.is_empty()
+            || key.encode_wide().any(|unit| unit == b'=' as u16)
+            || key
+                .encode_wide()
+                .chain(value.into_iter().flat_map(|value| value.encode_wide()))
+                .any(|unit| unit == 0)
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "invalid child environment entry",
+            ));
+        }
+        let Some(index) = entries.iter().position(|(existing, _)| {
+            existing
+                .to_string_lossy()
+                .eq_ignore_ascii_case(&key.to_string_lossy())
+        }) else {
+            if let Some(value) = value {
+                entries.push((key.to_os_string(), value.to_os_string()));
+            }
+            continue;
+        };
+        if let Some(value) = value {
+            entries[index].1 = value.to_os_string();
+        } else {
+            entries.remove(index);
+        }
+    }
+    entries.sort_by_key(|(key, _)| key.to_string_lossy().to_uppercase());
+    let mut block = Vec::new();
+    for (key, value) in entries {
+        block.extend(key.encode_wide());
+        block.push(b'=' as u16);
+        block.extend(value.encode_wide());
+        block.push(0);
+    }
+    if block.is_empty() {
+        block.push(0);
+    }
+    block.push(0);
+    Ok(block)
+}
+
+fn valid_generation(value: &str) -> bool {
+    value.len() == 32
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
 }
 
 // Opaque attribute storage is pointer-aligned and never resized after initialization.
@@ -1170,87 +1801,55 @@ pub fn process_stats(pid: u32) -> io::Result<ProcessStats> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::io::Write;
+    use std::ops::Deref;
 
-    struct TerminateTestJob(OwnedHandle);
+    struct TerminateTestJob(PersistentJob);
+
+    impl Deref for TerminateTestJob {
+        type Target = PersistentJob;
+        fn deref(&self) -> &Self::Target {
+            &self.0
+        }
+    }
 
     impl Drop for TerminateTestJob {
         fn drop(&mut self) {
-            unsafe { TerminateJobObject(self.0 .0, 99) };
+            let _ = self.0.terminate(99);
         }
     }
 
     #[test]
     fn persistent_named_job_survives_creator_exit_with_member_descendant() {
-        let name = format!(
-            "Local\\EmuTrim-ET22-{}-{}",
-            std::process::id(),
-            SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        );
-        let owner = Command::new(std::env::current_exe().unwrap())
-            .args([
-                "--exact",
-                "platform::windows::tests::persistent_job_owner_helper",
-                "--nocapture",
-            ])
-            .env("ET22_JOB_OWNER", "1")
-            .env("ET22_JOB_MEMBER", "1")
-            .env("ET22_JOB_DESCENDANT", "1")
-            .env("ET22_JOB_NAME", &name)
-            .env("ET22_JOB_SLEEP_MS", "30000")
-            .output()
-            .unwrap();
+        let owner = spawn_test_job_owner(30_000);
         assert!(
             owner.status.success(),
             "owner helper failed: stdout={} stderr={}",
             String::from_utf8_lossy(&owner.stdout),
             String::from_utf8_lossy(&owner.stderr)
         );
-        let member_pid = String::from_utf8_lossy(&owner.stdout)
+        let output = String::from_utf8_lossy(&owner.stdout);
+        let generation = output
+            .lines()
+            .find_map(|line| line.strip_prefix("JOB_GENERATION="))
+            .expect("owner helper did not report Job generation");
+        let name = format!("Local\\EmuTrim-v1-{generation}");
+        let member_pid = output
             .lines()
             .find_map(|line| line.strip_prefix("MEMBER_PID="))
             .expect("owner helper did not report member PID")
             .parse::<u32>()
             .unwrap();
 
-        let wide_name = wide(std::ffi::OsStr::new(&name)).unwrap();
-        let job = unsafe {
-            OpenJobObjectW(
-                JOB_OBJECT_QUERY | JOB_OBJECT_TERMINATE,
-                0,
-                wide_name.as_ptr(),
-            )
-        };
+        let job = TerminateTestJob(PersistentJob::open_existing(generation).unwrap());
+        assert_eq!(job.name(), name);
         assert!(
-            !job.is_null(),
-            "named Job could not be reopened after creator exit: {}",
-            io::Error::last_os_error()
+            job.contains_process(member_pid).unwrap(),
+            "reopened Job does not own exact member PID"
         );
-        let job = TerminateTestJob(OwnedHandle(job));
-        let member = open_process(member_pid, PROCESS_QUERY_LIMITED_INFORMATION)
-            .unwrap()
-            .expect("Job member exited before inspection");
-        let mut in_job = 0;
-        assert_ne!(
-            unsafe { IsProcessInJob(member.0, job.0 .0, &mut in_job) },
-            0
-        );
-        assert_ne!(in_job, 0, "reopened Job does not own the exact member PID");
 
         let descendant_pid = wait_for_descendant_pid(&name);
-        let descendant = open_process(descendant_pid, PROCESS_QUERY_LIMITED_INFORMATION)
-            .unwrap()
-            .expect("Job descendant exited before inspection");
-        let mut descendant_in_job = 0;
-        assert_ne!(
-            unsafe { IsProcessInJob(descendant.0, job.0 .0, &mut descendant_in_job) },
-            0
-        );
-        assert_ne!(
-            descendant_in_job, 0,
+        assert!(
+            job.contains_process(descendant_pid).unwrap(),
             "exact descendant PID is not in reopened Job"
         );
 
@@ -1264,39 +1863,16 @@ mod tests {
             .env("ET22_JOB_SLEEP_MS", "30000")
             .spawn()
             .unwrap();
-        let unrelated_process = open_process(unrelated.id(), PROCESS_QUERY_LIMITED_INFORMATION)
-            .unwrap()
-            .unwrap();
-        let mut unrelated_in_job = 1;
-        assert_ne!(
-            unsafe { IsProcessInJob(unrelated_process.0, job.0 .0, &mut unrelated_in_job) },
-            0
-        );
-        assert_eq!(
-            unrelated_in_job, 0,
+        assert!(
+            !job.contains_process(unrelated.id()).unwrap(),
             "unrelated process was reported in exact Job"
         );
 
         let deadline = Instant::now() + Duration::from_secs(5);
         loop {
-            let mut accounting: JobBasicAccountingInformation = unsafe { zeroed() };
-            if unsafe {
-                QueryInformationJobObject(
-                    job.0 .0,
-                    1,
-                    (&mut accounting as *mut JobBasicAccountingInformation).cast(),
-                    size_of::<JobBasicAccountingInformation>() as u32,
-                    ptr::null_mut(),
-                )
-            } == 0
-            {
-                panic!("querying reopened Job: {}", io::Error::last_os_error());
-            }
-            assert!(
-                accounting.active_processes >= 1,
-                "reopened Job lost its active member"
-            );
-            if accounting.active_processes >= 2 {
+            let active_processes = job.active_process_count().unwrap();
+            assert!(active_processes >= 1, "reopened Job lost its active member");
+            if active_processes >= 2 {
                 break;
             }
             assert!(
@@ -1306,27 +1882,12 @@ mod tests {
             thread::sleep(Duration::from_millis(20));
         }
 
-        assert_ne!(unsafe { TerminateJobObject(job.0 .0, 99) }, 0);
-        drop(unrelated_process);
         let mut unrelated = unrelated;
         let _ = unrelated.kill();
         let _ = unrelated.wait();
         let cleanup_deadline = Instant::now() + Duration::from_secs(5);
         loop {
-            let mut accounting: JobBasicAccountingInformation = unsafe { zeroed() };
-            assert_ne!(
-                unsafe {
-                    QueryInformationJobObject(
-                        job.0 .0,
-                        1,
-                        (&mut accounting as *mut JobBasicAccountingInformation).cast(),
-                        size_of::<JobBasicAccountingInformation>() as u32,
-                        ptr::null_mut(),
-                    )
-                },
-                0
-            );
-            if accounting.active_processes == 0 {
+            if job.active_process_count().unwrap() == 0 {
                 break;
             }
             assert!(Instant::now() < cleanup_deadline);
@@ -1336,27 +1897,25 @@ mod tests {
 
     #[test]
     fn persistent_named_job_naturally_quiesces_and_disappears() {
-        let name = test_job_name();
-        let owner = spawn_test_job_owner(&name, 1200);
+        let owner = spawn_test_job_owner(1200);
         assert!(
             owner.status.success(),
             "{}",
             String::from_utf8_lossy(&owner.stderr)
         );
-        let wide_name = wide(std::ffi::OsStr::new(&name)).unwrap();
-        let raw = unsafe { OpenJobObjectW(JOB_OBJECT_QUERY, 0, wide_name.as_ptr()) };
-        assert!(
-            !raw.is_null(),
-            "reopening naturally exiting Job: {}",
-            io::Error::last_os_error()
-        );
-        let job = OwnedHandle(raw);
+        let output = String::from_utf8_lossy(&owner.stdout);
+        let generation = output
+            .lines()
+            .find_map(|line| line.strip_prefix("JOB_GENERATION="))
+            .unwrap();
+        let job = PersistentJob::open_existing(generation).unwrap();
+        let name = job.name().to_owned();
         let deadline = Instant::now() + Duration::from_secs(5);
         let mut observed_active = false;
         loop {
-            let accounting = query_job_accounting(job.0).unwrap();
-            observed_active |= accounting.active_processes > 0;
-            if accounting.active_processes == 0 {
+            let active = job.active_process_count().unwrap();
+            observed_active |= active > 0;
+            if active == 0 {
                 assert!(observed_active, "Job never reported an active process");
                 break;
             }
@@ -1364,52 +1923,76 @@ mod tests {
             thread::sleep(Duration::from_millis(10));
         }
         drop(job);
+        let wide_name = wide(std::ffi::OsStr::new(&name)).unwrap();
         let missing = unsafe { OpenJobObjectW(JOB_OBJECT_QUERY, 0, wide_name.as_ptr()) };
         assert!(missing.is_null(), "quiescent Job name remained openable");
         assert_eq!(
             unsafe { GetLastError() },
-            2,
+            ERROR_FILE_NOT_FOUND as u32,
             "expected ERROR_FILE_NOT_FOUND after quiescence"
         );
     }
 
     #[test]
     fn persistent_named_job_collision_is_refused() {
-        let name = test_job_name();
-        let wide_name = wide(std::ffi::OsStr::new(&name)).unwrap();
-        let first = unsafe { CreateJobObjectW(ptr::null(), wide_name.as_ptr()) };
-        assert!(
-            !first.is_null(),
-            "creating collision fixture: {}",
-            io::Error::last_os_error()
+        let generation = "0123456789abcdef0123456789abcdef";
+        let first = PersistentJob::create_for_generation(generation).unwrap();
+        let duplicate = PersistentJob::create_for_generation(generation);
+        assert_eq!(
+            duplicate.err().unwrap().kind(),
+            io::ErrorKind::AlreadyExists
         );
-        let _first = OwnedHandle(first);
-        let second = unsafe { CreateJobObjectW(ptr::null(), wide_name.as_ptr()) };
-        assert!(
-            !second.is_null(),
-            "opening existing collision fixture: {}",
-            io::Error::last_os_error()
-        );
-        let already_exists = unsafe { GetLastError() } == 183;
-        let _second = OwnedHandle(second);
-        assert!(
-            already_exists,
-            "preexisting named Job was not identified as ERROR_ALREADY_EXISTS"
-        );
+        drop(first);
     }
 
-    fn test_job_name() -> String {
-        format!(
-            "Local\\EmuTrim-ET22-{}-{}",
-            unsafe { GetCurrentProcessId() },
-            SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        )
+    #[test]
+    fn persistent_job_generation_and_environment_are_strict() {
+        let job = PersistentJob::create_unique().unwrap();
+        assert_eq!(job.generation().len(), 32);
+        assert!(valid_generation(job.generation()));
+        assert_eq!(
+            job.name(),
+            format!("Local\\EmuTrim-v1-{}", job.generation())
+        );
+        for generation in ["", "0123456789ABCDEF0123456789ABCDEF", "../name"] {
+            assert!(PersistentJob::open_existing(generation).is_err());
+        }
+
+        let mut command = Command::new("emulator.exe");
+        command.env("pAtH", "ET22_PATH").env_remove("COMSPEC");
+        let block = environment_block(&command).unwrap();
+        let entries = environment_entries(&block);
+        let paths: Vec<_> = entries
+            .iter()
+            .filter(|(key, _)| key.eq_ignore_ascii_case("PATH"))
+            .collect();
+        assert_eq!(paths.len(), 1);
+        assert_eq!(paths[0].1, "ET22_PATH");
+        assert!(!entries
+            .iter()
+            .any(|(key, _)| key.eq_ignore_ascii_case("COMSPEC")));
     }
 
-    fn spawn_test_job_owner(name: &str, sleep_ms: u64) -> std::process::Output {
+    fn environment_entries(block: &[u16]) -> Vec<(String, String)> {
+        block
+            .split(|unit| *unit == 0)
+            .filter(|entry| !entry.is_empty())
+            .filter_map(|entry| {
+                let skip = usize::from(entry.first() == Some(&(b'=' as u16)));
+                let split = entry
+                    .iter()
+                    .enumerate()
+                    .skip(skip)
+                    .find_map(|(index, unit)| (*unit == b'=' as u16).then_some(index))?;
+                Some((
+                    String::from_utf16(&entry[..split]).unwrap(),
+                    String::from_utf16(&entry[split + 1..]).unwrap(),
+                ))
+            })
+            .collect()
+    }
+
+    fn spawn_test_job_owner(sleep_ms: u64) -> std::process::Output {
         Command::new(std::env::current_exe().unwrap())
             .args([
                 "--exact",
@@ -1419,7 +2002,6 @@ mod tests {
             .env("ET22_JOB_OWNER", "1")
             .env("ET22_JOB_MEMBER", "1")
             .env("ET22_JOB_DESCENDANT", "1")
-            .env("ET22_JOB_NAME", name)
             .env("ET22_JOB_SLEEP_MS", sleep_ms.to_string())
             .output()
             .unwrap()
@@ -1443,93 +2025,30 @@ mod tests {
         std::env::temp_dir().join(format!("{unique}.pid"))
     }
 
-    fn query_job_accounting(job: Handle) -> io::Result<JobBasicAccountingInformation> {
-        let mut accounting: JobBasicAccountingInformation = unsafe { zeroed() };
-        if unsafe {
-            QueryInformationJobObject(
-                job,
-                1,
-                (&mut accounting as *mut JobBasicAccountingInformation).cast(),
-                size_of::<JobBasicAccountingInformation>() as u32,
-                ptr::null_mut(),
-            )
-        } == 0
-        {
-            return Err(io::Error::last_os_error());
-        }
-        Ok(accounting)
-    }
-
     #[test]
     fn persistent_job_owner_helper() {
         if std::env::var_os("ET22_JOB_OWNER").is_none() {
             return;
         }
-        let name = std::env::var_os("ET22_JOB_NAME").unwrap();
-        let wide_name = wide(name.as_os_str()).unwrap();
-        let job = unsafe { CreateJobObjectW(ptr::null(), wide_name.as_ptr()) };
-        assert!(
-            !job.is_null(),
-            "creating named Job: {}",
-            io::Error::last_os_error()
-        );
-        assert_ne!(
-            unsafe { GetLastError() },
-            183,
-            "test Job name unexpectedly existed"
-        );
-
+        let job = PersistentJob::create_unique().unwrap();
         let executable = std::env::current_exe().unwrap();
-        let application = wide(executable.as_os_str()).unwrap();
-        let mut command = Vec::new();
-        quote_helper_arg(executable.as_os_str(), &mut command).unwrap();
-        for arg in [
-            "--exact",
-            "platform::windows::tests::persistent_job_member_helper",
-            "--nocapture",
-        ] {
-            command.push(b' ' as u16);
-            quote_helper_arg(std::ffi::OsStr::new(arg), &mut command).unwrap();
-        }
-        command.push(0);
-        let inherited_job = inherit_helper_handle(job).unwrap();
-        let mut jobs = [job];
-        let mut handles = [inherited_job.0];
-        let mut attributes = HelperAttributes::new().unwrap();
-        attributes.set(0x0002_000d, &mut jobs).unwrap();
-        attributes.set(0x0002_0002, &mut handles).unwrap();
-        let mut startup: StartupInfoEx = unsafe { zeroed() };
-        startup.basic.size = size_of::<StartupInfoEx>() as u32;
-        startup.attributes = attributes.0.as_mut_ptr().cast();
-        let mut info: ProcessInformation = unsafe { zeroed() };
-        std::env::set_var(
-            "ET22_JOB_INHERITED_HANDLE",
-            (inherited_job.0 as usize).to_string(),
-        );
-        assert_ne!(
-            unsafe {
-                CreateProcessW(
-                    application.as_ptr(),
-                    command.as_mut_ptr(),
-                    ptr::null(),
-                    ptr::null(),
-                    1,
-                    0x0008_0000 | 0x0800_0000,
-                    ptr::null(),
-                    ptr::null(),
-                    &startup.basic,
-                    &mut info,
-                )
-            },
-            0,
-            "creating Job member: {}",
-            io::Error::last_os_error()
-        );
-        let _thread = OwnedHandle(info.thread);
-        let _process = OwnedHandle(info.process);
-        // Only the explicit handle-list entry is inherited by the member.
-        println!("MEMBER_PID={}", info.pid);
-        std::io::stdout().flush().unwrap();
+        let mut command = Command::new(executable);
+        command
+            .args([
+                "--exact",
+                "platform::windows::tests::persistent_job_member_helper",
+                "--nocapture",
+            ])
+            .env("ET22_JOB_MEMBER", "1")
+            .env("ET22_JOB_DESCENDANT", "1")
+            .env("ET22_JOB_NAME", job.name())
+            .env(
+                "ET22_JOB_SLEEP_MS",
+                std::env::var("ET22_JOB_SLEEP_MS").unwrap(),
+            );
+        let member = spawn_in_job(command, &job).unwrap();
+        println!("JOB_GENERATION={}", job.generation());
+        println!("MEMBER_PID={}", member.id());
         // Closing the creating handle and this helper process must not lose Job identity.
     }
 
@@ -1538,12 +2057,6 @@ mod tests {
         if std::env::var_os("ET22_JOB_MEMBER").is_none() {
             return;
         }
-        let _job_keepalive = OwnedHandle(
-            std::env::var("ET22_JOB_INHERITED_HANDLE")
-                .unwrap()
-                .parse::<usize>()
-                .unwrap() as Handle,
-        );
         let mut child = Command::new(std::env::current_exe().unwrap())
             .args([
                 "--exact",

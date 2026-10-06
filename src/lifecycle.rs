@@ -58,7 +58,23 @@ pub(crate) fn launch_and_wait(
         let serial = format!("emulator-{port}");
         run_owned_launch(
             || avd::start_mode(name, ram, port, snapshot, headless, managed),
-            |child| wait_for_launch(child, name, serial, port, verify_process, timings),
+            |child| {
+                wait_for_launch(
+                    child,
+                    name,
+                    serial,
+                    port,
+                    verify_process,
+                    |owner, launch| {
+                        if verify_process {
+                            platform::belongs_to_launch(owner, launch)
+                        } else {
+                            Ok(true)
+                        }
+                    },
+                    timings,
+                )
+            },
         )
     }
 }
@@ -115,10 +131,31 @@ fn run_reserved_launch(
             Ok(()) => {
                 let serial = format!("emulator-{port}");
                 let command = prepared.command(port);
+                #[cfg(windows)]
+                {
+                    let job = platform::PersistentJob::create_unique()?;
+                    return run_reserved_job_transaction(
+                        &mut reservation,
+                        &job,
+                        || command.spawn_in_job(&job),
+                        |child| wait_for_job_launch(child, name, serial, port, &job, timings),
+                    );
+                }
+                #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
                 return run_reserved_transaction(
                     &mut reservation,
                     || command.spawn(),
-                    |child| wait_for_launch(child, name, serial, port, true, timings),
+                    |child| {
+                        wait_for_launch(
+                            child,
+                            name,
+                            serial,
+                            port,
+                            true,
+                            platform::belongs_to_launch,
+                            timings,
+                        )
+                    },
                 );
             }
             Err(error) if error.kind() == io::ErrorKind::AddrInUse => {
@@ -142,6 +179,52 @@ fn run_reserved_launch(
     ))
 }
 
+#[cfg(windows)]
+fn run_reserved_job_transaction<T>(
+    reservation: &mut crate::reservation_acquisition::Reservation<'_>,
+    job: &platform::PersistentJob,
+    spawn: impl FnOnce() -> io::Result<platform::OwnedProcess>,
+    verify: impl FnOnce(&mut platform::OwnedProcess) -> io::Result<T>,
+) -> io::Result<T> {
+    let mut launch = match persist_intent_then_spawn(
+        || reservation.launch_intent_for_job(job.generation()),
+        spawn,
+    ) {
+        Ok(launch) => launch,
+        Err(IntentSpawnError::Intent(primary) | IntentSpawnError::Spawn(primary)) => {
+            return Err(quarantine_error(reservation, primary));
+        }
+    };
+    if let Err(primary) =
+        reservation.spawned_unverified_with_identity(launch.id(), launch.creation_ticks())
+    {
+        let cleanup = cleanup_owned_launch(&mut launch);
+        return Err(quarantine_error(
+            reservation,
+            append_error(primary, cleanup.err()),
+        ));
+    }
+    match verify(&mut launch) {
+        Ok(value) => match reservation.verified_active() {
+            Ok(()) => Ok(value),
+            Err(primary) => {
+                let cleanup = cleanup_owned_launch(&mut launch);
+                Err(quarantine_error(
+                    reservation,
+                    append_error(primary, cleanup.err()),
+                ))
+            }
+        },
+        Err(primary) => {
+            let cleanup = cleanup_owned_launch(&mut launch);
+            Err(quarantine_error(
+                reservation,
+                append_error(primary, cleanup.err()),
+            ))
+        }
+    }
+}
+
 #[cfg(any(test, windows, all(target_os = "macos", target_arch = "aarch64")))]
 enum IntentSpawnError {
     Intent(io::Error),
@@ -157,7 +240,10 @@ fn persist_intent_then_spawn<T>(
     spawn().map_err(IntentSpawnError::Spawn)
 }
 
-#[cfg(any(windows, all(target_os = "macos", target_arch = "aarch64")))]
+#[cfg(any(
+    all(target_os = "macos", target_arch = "aarch64"),
+    all(test, not(windows))
+))]
 pub(crate) fn run_reserved_transaction<L: OwnedLaunch, T>(
     reservation: &mut crate::reservation_acquisition::Reservation<'_>,
     spawn: impl FnOnce() -> io::Result<L>,
@@ -267,6 +353,54 @@ impl OwnedLaunch for Child {
     }
 }
 
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+trait LaunchProcess {
+    fn id(&self) -> u32;
+    fn is_running(&mut self) -> io::Result<bool>;
+}
+
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+impl LaunchProcess for Child {
+    fn id(&self) -> u32 {
+        Child::id(self)
+    }
+    fn is_running(&mut self) -> io::Result<bool> {
+        Ok(self.try_wait()?.is_none())
+    }
+}
+
+#[cfg(windows)]
+impl OwnedLaunch for platform::OwnedProcess {
+    fn terminate_descendants(&mut self) -> io::Result<()> {
+        self.terminate_job()?;
+        let deadline = Instant::now() + LAUNCH_CLEANUP_TIMEOUT;
+        while self.active_job_processes()? != 0 {
+            if Instant::now() >= deadline {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "persistent Job did not quiesce after termination",
+                ));
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        Ok(())
+    }
+
+    fn terminate_launcher(&mut self) -> io::Result<()> {
+        let deadline = Instant::now() + LAUNCH_CLEANUP_TIMEOUT;
+        while self.try_wait()?.is_none() {
+            if Instant::now() >= deadline {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    format!("launched emulator process {} did not exit", self.id()),
+                ));
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        Ok(())
+    }
+}
+
 /// Spawn failures own nothing; failures after spawn clean up the owned launch and keep the
 /// launch error primary.
 #[cfg(any(
@@ -315,12 +449,14 @@ fn cleanup_owned_launch(launch: &mut impl OwnedLaunch) -> io::Result<()> {
     }
 }
 
-fn wait_for_launch(
-    child: &mut Child,
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+fn wait_for_launch<P: LaunchProcess>(
+    child: &mut P,
     name: &str,
     serial: String,
     port: u16,
     verify_process: bool,
+    owns_process: impl Fn(u32, u32) -> io::Result<bool>,
     timings: bool,
 ) -> io::Result<VerifiedEmulator> {
     let launch_pid = child.id();
@@ -341,12 +477,12 @@ fn wait_for_launch(
                 return Ok(Some(true));
             }
             match platform::console_owner_pid(port)? {
-                Some(owner) => Ok(Some(platform::belongs_to_launch(owner, launch_pid)?)),
+                Some(owner) => Ok(Some(owns_process(owner, launch_pid)?)),
                 None => Ok(None),
             }
         },
         |deadline| {
-            let running = child.try_wait().map(|status| status.is_none())?;
+            let running = child.is_running()?;
             let console = remaining_until(deadline).is_ok()
                 && avd::console::avd_name_until(port, deadline).is_ok_and(|actual| actual == name);
             Ok((running, console))
@@ -369,7 +505,7 @@ fn wait_for_launch(
         }
         return Err(crate::transport_timeout_error(
             &serial,
-            child.try_wait()?.is_none(),
+            child.is_running()?,
             timing.state.as_deref(),
             timing.error.as_deref(),
         ));
@@ -403,7 +539,121 @@ fn wait_for_launch(
             }
             ready
         },
-        || child.try_wait().map(|status| status.is_none()),
+        || Ok(child.is_running()?),
+        |remaining| thread::sleep(remaining.min(Duration::from_millis(500))),
+        || {},
+    )?;
+    match boot {
+        crate::BootWait::Ready => {}
+        crate::BootWait::TimedOut => {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                format!("Android boot timed out on {serial}; guest was not modified"),
+            ));
+        }
+        crate::BootWait::ProcessExited => {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                format!("emulator process exited before Android boot completed on {serial}"),
+            ));
+        }
+    }
+    Ok(VerifiedEmulator {
+        name: name.into(),
+        serial,
+        port,
+        launch_pid,
+        timing,
+    })
+}
+
+#[cfg(windows)]
+fn wait_for_job_launch(
+    child: &mut platform::OwnedProcess,
+    name: &str,
+    serial: String,
+    port: u16,
+    job: &platform::PersistentJob,
+    timings: bool,
+) -> io::Result<VerifiedEmulator> {
+    let launch_pid = child.id();
+    let mut timing = crate::StartupTiming {
+        capture: timings,
+        launched: Some(Instant::now()),
+        ..crate::StartupTiming::default()
+    };
+    println!("started {name} as {serial}");
+    println!("waiting for ADB transport...");
+    let deadline = Instant::now() + Duration::from_secs(120);
+    let ready = crate::wait_for_transport_with(
+        &serial,
+        deadline,
+        |deadline| adb::track::devices_with_timeout(crate::default_adb_addr(), deadline),
+        || Ok(Some(true)),
+        |deadline| {
+            let running = child.try_wait()?.is_none();
+            let console = remaining_until(deadline).is_ok()
+                && avd::console::avd_name_until(port, deadline).is_ok_and(|actual| actual == name);
+            Ok((running, console))
+        },
+        |remaining| thread::sleep(remaining.min(Duration::from_millis(500))),
+        &mut timing,
+    )?;
+    if timing.console.is_none() {
+        return Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            format!("timed out waiting for authenticated console for {name}"),
+        ));
+    }
+    if !ready {
+        return Err(crate::transport_timeout_error(
+            &serial,
+            child.try_wait()?.is_none(),
+            timing.state.as_deref(),
+            timing.error.as_deref(),
+        ));
+    }
+    let listener = child
+        .listener_identity(port)?
+        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "console listener disappeared"))?;
+    if !listener.belongs_to(job, child.creation_ticks())?
+        || !child.listener_still_owned(port, &listener)?
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "authenticated console listener is not stably owned by this launch Job",
+        ));
+    }
+    let qemu = shell_v2_with_timeout(
+        crate::default_adb_addr(),
+        &serial,
+        "getprop ro.kernel.qemu",
+        Instant::now() + Duration::from_secs(3),
+    )?;
+    if qemu.status != 0 || !slim::is_emulator(&serial, &qemu.stdout) {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!("requested launch did not verify as emulator transport {serial}"),
+        ));
+    }
+
+    println!("waiting for Android boot...");
+    let deadline = Instant::now() + Duration::from_secs(120);
+    let boot = crate::wait_for_boot_until(
+        &serial,
+        deadline,
+        |deadline| {
+            let ready = crate::adb::shell::boot_completed_with_timeout(
+                crate::default_adb_addr(),
+                &serial,
+                deadline,
+            );
+            if matches!(&ready, Ok(true)) {
+                timing.boot = Some(Instant::now());
+            }
+            ready
+        },
+        || Ok(child.try_wait()?.is_none()),
         |remaining| thread::sleep(remaining.min(Duration::from_millis(500))),
         || {},
     )?;

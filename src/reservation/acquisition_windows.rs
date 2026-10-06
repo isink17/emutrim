@@ -1,6 +1,6 @@
 use crate::reservation_schema::{
-    valid_port, AvdIdentity, Record, State, CONSOLE_PORT_COUNT, FIRST_CONSOLE_PORT,
-    LAST_CONSOLE_PORT,
+    valid_port, AvdIdentity, Record, State, WindowsJobIdentity, CONSOLE_PORT_COUNT,
+    FIRST_CONSOLE_PORT, LAST_CONSOLE_PORT,
 };
 use serde::{Deserialize, Serialize};
 use std::ffi::c_void;
@@ -1180,6 +1180,7 @@ impl Namespace {
                     serial: format!("emulator-{port}"),
                     avd: None,
                     state: State::SafeAbort,
+                    windows_job: None,
                 };
                 let bytes = serde_json::to_vec(&record)?;
                 Record::parse(&bytes, port)?;
@@ -1385,17 +1386,65 @@ impl Reservation<'_> {
         let _adb = TcpListener::bind(SocketAddrV4::new(Ipv4Addr::LOCALHOST, port + 1))?;
         self.persist(State::SocketsConfirmed)
     }
+    #[cfg(test)]
     pub(crate) fn launch_intent(&mut self) -> io::Result<()> {
         if self.record.state != State::SocketsConfirmed {
             return Err(invalid("launch intent requires SOCKETS_CONFIRMED"));
         }
         self.persist(State::LaunchIntent)
     }
+    pub(crate) fn launch_intent_for_job(&mut self, generation: &str) -> io::Result<()> {
+        if self.record.state != State::SocketsConfirmed {
+            return Err(invalid("launch intent requires SOCKETS_CONFIRMED"));
+        }
+        if generation.len() != 32
+            || !generation
+                .bytes()
+                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+        {
+            return Err(invalid("invalid persistent Job generation"));
+        }
+        let previous = self.record.windows_job.replace(WindowsJobIdentity {
+            generation: generation.to_owned(),
+            process_id: None,
+            process_creation_ticks: None,
+        });
+        if let Err(error) = self.persist(State::LaunchIntent) {
+            self.record.windows_job = previous;
+            return Err(error);
+        }
+        Ok(())
+    }
+    #[cfg(all(test, not(windows)))]
     pub(crate) fn spawned_unverified(&mut self) -> io::Result<()> {
         if self.record.state != State::LaunchIntent {
             return Err(invalid("spawn record requires LAUNCH_INTENT"));
         }
         self.persist(State::SpawnedUnverified)
+    }
+    pub(crate) fn spawned_unverified_with_identity(
+        &mut self,
+        pid: u32,
+        creation_ticks: u64,
+    ) -> io::Result<()> {
+        if self.record.state != State::LaunchIntent || pid == 0 || creation_ticks == 0 {
+            return Err(invalid(
+                "spawn record requires launch identity and LAUNCH_INTENT",
+            ));
+        }
+        let Some(identity) = self.record.windows_job.as_mut() else {
+            return Err(invalid("launch intent has no persistent Job generation"));
+        };
+        let previous = (identity.process_id, identity.process_creation_ticks);
+        identity.process_id = Some(pid);
+        identity.process_creation_ticks = Some(creation_ticks);
+        if let Err(error) = self.persist(State::SpawnedUnverified) {
+            if let Some(identity) = self.record.windows_job.as_mut() {
+                (identity.process_id, identity.process_creation_ticks) = previous;
+            }
+            return Err(error);
+        }
+        Ok(())
     }
     pub(crate) fn verified_active(&mut self) -> io::Result<()> {
         if self.record.state != State::SpawnedUnverified {

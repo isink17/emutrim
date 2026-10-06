@@ -263,6 +263,7 @@ fn malformed_manifest_and_replaced_registered_file_fail_closed() {
             serial: "emulator-5554".into(),
             avd: None,
             state: State::SafeAbort,
+            windows_job: None,
         })
         .unwrap(),
     )
@@ -279,6 +280,33 @@ fn post_intent_record_is_never_reclaimed_after_lock_release() {
     reservation.launch_intent().unwrap();
     drop(reservation);
     assert!(namespace.acquire(5554, fixture.avd()).is_err());
+}
+
+#[test]
+fn persistent_job_identity_is_durable_before_and_after_spawn() {
+    let fixture = Fixture::new();
+    let namespace = fixture.open();
+    let mut reservation = namespace.acquire(5678, fixture.avd()).unwrap();
+    reservation.confirm_sockets().unwrap();
+    let generation = "0123456789abcdef0123456789abcdef";
+    reservation.launch_intent_for_job(generation).unwrap();
+    let launch_intent =
+        Record::parse(&fs::read(fixture.0.join("5678.lock")).unwrap(), 5678).unwrap();
+    assert_eq!(launch_intent.state, State::LaunchIntent);
+    let identity = launch_intent.windows_job.unwrap();
+    assert_eq!(identity.generation, generation);
+    assert_eq!(identity.process_id, None);
+    assert_eq!(identity.process_creation_ticks, None);
+
+    reservation
+        .spawned_unverified_with_identity(12345, 67890)
+        .unwrap();
+    let spawned = Record::parse(&fs::read(fixture.0.join("5678.lock")).unwrap(), 5678).unwrap();
+    assert_eq!(spawned.state, State::SpawnedUnverified);
+    let identity = spawned.windows_job.unwrap();
+    assert_eq!(identity.process_id, Some(12345));
+    assert_eq!(identity.process_creation_ticks, Some(67890));
+    reservation.verified_active().unwrap();
 }
 
 #[test]

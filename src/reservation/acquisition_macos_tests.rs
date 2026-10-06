@@ -27,6 +27,7 @@ fn record(state: State) -> Record {
             path: std::env::current_dir().unwrap().join("Alpha.avd"),
         }),
         state,
+        windows_job: None,
     }
 }
 
@@ -37,6 +38,7 @@ fn test_record(port: u16, state: State) -> Record {
         serial: format!("emulator-{port}"),
         avd: record(state).avd,
         state,
+        windows_job: None,
     }
 }
 

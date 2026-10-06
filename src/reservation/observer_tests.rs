@@ -12,6 +12,7 @@ fn observer_preserves_unknown_and_quarantine_semantics() {
             path: std::env::current_dir().unwrap().join("Alpha.avd"),
         }),
         state: State::Quarantined,
+        windows_job: None,
     };
     let items = inventory_items(vec![
         ReservationInfo {
