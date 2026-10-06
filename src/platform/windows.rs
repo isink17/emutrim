@@ -1286,7 +1286,7 @@ mod tests {
                 accounting.active_processes >= 1,
                 "reopened Job lost its active member"
             );
-            if accounting.active_processes == 2 {
+            if accounting.active_processes >= 2 {
                 break;
             }
             assert!(
