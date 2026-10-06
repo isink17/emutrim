@@ -12,7 +12,9 @@ use std::process::Command;
 use std::ptr;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
-use std::time::{Duration, Instant, SystemTime};
+#[cfg(test)]
+use std::time::SystemTime;
+use std::time::{Duration, Instant};
 
 type Handle = *mut c_void;
 const INVALID_HANDLE_VALUE: Handle = -1isize as Handle;
@@ -30,7 +32,9 @@ const WAIT_TIMEOUT: u32 = 258;
 const WAIT_FAILED: u32 = u32::MAX;
 const PROCESS_TERMINATE: u32 = 0x0001;
 const ERROR_INVALID_PARAMETER: i32 = 87;
+#[cfg(test)]
 const JOB_OBJECT_QUERY: u32 = 0x0004;
+#[cfg(test)]
 const JOB_OBJECT_TERMINATE: u32 = 0x0008;
 
 #[repr(C)]
@@ -54,6 +58,7 @@ struct JobExtendedLimits {
 }
 
 #[repr(C)]
+#[cfg(test)]
 struct JobBasicAccountingInformation {
     total_user_time: i64,
     total_kernel_time: i64,
@@ -104,8 +109,10 @@ struct ProcessInformation {
 #[link(name = "kernel32")]
 extern "system" {
     fn CreateJobObjectW(security: *const c_void, name: *const u16) -> Handle;
+    #[cfg(test)]
     fn OpenJobObjectW(access: u32, inherit: i32, name: *const u16) -> Handle;
     fn SetInformationJobObject(job: Handle, class: i32, info: *const c_void, size: u32) -> i32;
+    #[cfg(test)]
     fn QueryInformationJobObject(
         job: Handle,
         class: i32,
@@ -113,7 +120,9 @@ extern "system" {
         size: u32,
         returned: *mut u32,
     ) -> i32;
+    #[cfg(test)]
     fn TerminateJobObject(job: Handle, exit_code: u32) -> i32;
+    #[cfg(test)]
     fn GetLastError() -> u32;
     fn InitializeProcThreadAttributeList(
         list: *mut c_void,
@@ -153,6 +162,7 @@ extern "system" {
         inherit: i32,
         options: u32,
     ) -> i32;
+    #[cfg(test)]
     fn GetCurrentProcessId() -> u32;
     fn GetExitCodeProcess(process: Handle, code: *mut u32) -> i32;
     fn GetSystemDirectoryW(buffer: *mut u16, size: u32) -> u32;
@@ -1534,7 +1544,7 @@ mod tests {
                 .parse::<usize>()
                 .unwrap() as Handle,
         );
-        let child = Command::new(std::env::current_exe().unwrap())
+        let mut child = Command::new(std::env::current_exe().unwrap())
             .args([
                 "--exact",
                 "platform::windows::tests::persistent_job_descendant_helper",
@@ -1544,9 +1554,7 @@ mod tests {
             .unwrap();
         let path = descendant_pid_path(&std::env::var("ET22_JOB_NAME").unwrap());
         fs::write(path, child.id().to_string()).unwrap();
-        thread::sleep(Duration::from_millis(
-            std::env::var("ET22_JOB_SLEEP_MS").unwrap().parse().unwrap(),
-        ));
+        child.wait().unwrap();
     }
 
     #[test]
