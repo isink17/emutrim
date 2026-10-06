@@ -153,6 +153,7 @@ extern "system" {
         inherit: i32,
         options: u32,
     ) -> i32;
+    fn GetCurrentProcessId() -> u32;
     fn GetExitCodeProcess(process: Handle, code: *mut u32) -> i32;
     fn GetSystemDirectoryW(buffer: *mut u16, size: u32) -> u32;
     #[cfg(test)]
@@ -1189,6 +1190,7 @@ mod tests {
             .env("ET22_JOB_MEMBER", "1")
             .env("ET22_JOB_DESCENDANT", "1")
             .env("ET22_JOB_NAME", &name)
+            .env("ET22_JOB_SLEEP_MS", "30000")
             .output()
             .unwrap();
         assert!(
@@ -1228,6 +1230,43 @@ mod tests {
         );
         assert_ne!(in_job, 0, "reopened Job does not own the exact member PID");
 
+        let descendant_pid = wait_for_descendant_pid(&name);
+        let descendant = open_process(descendant_pid, PROCESS_QUERY_LIMITED_INFORMATION)
+            .unwrap()
+            .expect("Job descendant exited before inspection");
+        let mut descendant_in_job = 0;
+        assert_ne!(
+            unsafe { IsProcessInJob(descendant.0, job.0 .0, &mut descendant_in_job) },
+            0
+        );
+        assert_ne!(
+            descendant_in_job, 0,
+            "exact descendant PID is not in reopened Job"
+        );
+
+        let unrelated = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "platform::windows::tests::persistent_job_unrelated_helper",
+                "--nocapture",
+            ])
+            .env("ET22_JOB_UNRELATED", "1")
+            .env("ET22_JOB_SLEEP_MS", "30000")
+            .spawn()
+            .unwrap();
+        let unrelated_process = open_process(unrelated.id(), PROCESS_QUERY_LIMITED_INFORMATION)
+            .unwrap()
+            .unwrap();
+        let mut unrelated_in_job = 1;
+        assert_ne!(
+            unsafe { IsProcessInJob(unrelated_process.0, job.0 .0, &mut unrelated_in_job) },
+            0
+        );
+        assert_eq!(
+            unrelated_in_job, 0,
+            "unrelated process was reported in exact Job"
+        );
+
         let deadline = Instant::now() + Duration::from_secs(5);
         loop {
             let mut accounting: JobBasicAccountingInformation = unsafe { zeroed() };
@@ -1247,7 +1286,7 @@ mod tests {
                 accounting.active_processes >= 1,
                 "reopened Job lost its active member"
             );
-            if accounting.active_processes >= 2 {
+            if accounting.active_processes == 2 {
                 break;
             }
             assert!(
@@ -1258,6 +1297,10 @@ mod tests {
         }
 
         assert_ne!(unsafe { TerminateJobObject(job.0 .0, 99) }, 0);
+        drop(unrelated_process);
+        let mut unrelated = unrelated;
+        let _ = unrelated.kill();
+        let _ = unrelated.wait();
         let cleanup_deadline = Instant::now() + Duration::from_secs(5);
         loop {
             let mut accounting: JobBasicAccountingInformation = unsafe { zeroed() };
@@ -1279,6 +1322,132 @@ mod tests {
             assert!(Instant::now() < cleanup_deadline);
             thread::sleep(Duration::from_millis(20));
         }
+    }
+
+    #[test]
+    fn persistent_named_job_naturally_quiesces_and_disappears() {
+        let name = test_job_name();
+        let owner = spawn_test_job_owner(&name, 1200);
+        assert!(
+            owner.status.success(),
+            "{}",
+            String::from_utf8_lossy(&owner.stderr)
+        );
+        let wide_name = wide(std::ffi::OsStr::new(&name)).unwrap();
+        let raw = unsafe { OpenJobObjectW(JOB_OBJECT_QUERY, 0, wide_name.as_ptr()) };
+        assert!(
+            !raw.is_null(),
+            "reopening naturally exiting Job: {}",
+            io::Error::last_os_error()
+        );
+        let job = OwnedHandle(raw);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut observed_active = false;
+        loop {
+            let accounting = query_job_accounting(job.0).unwrap();
+            observed_active |= accounting.active_processes > 0;
+            if accounting.active_processes == 0 {
+                assert!(observed_active, "Job never reported an active process");
+                break;
+            }
+            assert!(Instant::now() < deadline, "Job did not naturally quiesce");
+            thread::sleep(Duration::from_millis(10));
+        }
+        drop(job);
+        let missing = unsafe { OpenJobObjectW(JOB_OBJECT_QUERY, 0, wide_name.as_ptr()) };
+        assert!(missing.is_null(), "quiescent Job name remained openable");
+        assert_eq!(
+            unsafe { GetLastError() },
+            2,
+            "expected ERROR_FILE_NOT_FOUND after quiescence"
+        );
+    }
+
+    #[test]
+    fn persistent_named_job_collision_is_refused() {
+        let name = test_job_name();
+        let wide_name = wide(std::ffi::OsStr::new(&name)).unwrap();
+        let first = unsafe { CreateJobObjectW(ptr::null(), wide_name.as_ptr()) };
+        assert!(
+            !first.is_null(),
+            "creating collision fixture: {}",
+            io::Error::last_os_error()
+        );
+        let _first = OwnedHandle(first);
+        let second = unsafe { CreateJobObjectW(ptr::null(), wide_name.as_ptr()) };
+        assert!(
+            !second.is_null(),
+            "opening existing collision fixture: {}",
+            io::Error::last_os_error()
+        );
+        let already_exists = unsafe { GetLastError() } == 183;
+        let _second = OwnedHandle(second);
+        assert!(
+            already_exists,
+            "preexisting named Job was not identified as ERROR_ALREADY_EXISTS"
+        );
+    }
+
+    fn test_job_name() -> String {
+        format!(
+            "Local\\EmuTrim-ET22-{}-{}",
+            unsafe { GetCurrentProcessId() },
+            SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        )
+    }
+
+    fn spawn_test_job_owner(name: &str, sleep_ms: u64) -> std::process::Output {
+        Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "platform::windows::tests::persistent_job_owner_helper",
+                "--nocapture",
+            ])
+            .env("ET22_JOB_OWNER", "1")
+            .env("ET22_JOB_MEMBER", "1")
+            .env("ET22_JOB_DESCENDANT", "1")
+            .env("ET22_JOB_NAME", name)
+            .env("ET22_JOB_SLEEP_MS", sleep_ms.to_string())
+            .output()
+            .unwrap()
+    }
+
+    fn wait_for_descendant_pid(name: &str) -> u32 {
+        let path = descendant_pid_path(name);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            if let Ok(pid) = fs::read_to_string(&path) {
+                let _ = fs::remove_file(path);
+                return pid.trim().parse().unwrap();
+            }
+            assert!(Instant::now() < deadline, "descendant PID was not reported");
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    fn descendant_pid_path(name: &str) -> PathBuf {
+        let unique = name.rsplit('\\').next().unwrap();
+        std::env::temp_dir().join(format!("{unique}.pid"))
+    }
+
+    fn query_job_accounting(job: Handle) -> io::Result<JobBasicAccountingInformation> {
+        let mut accounting: JobBasicAccountingInformation = unsafe { zeroed() };
+        if unsafe {
+            QueryInformationJobObject(
+                job,
+                1,
+                (&mut accounting as *mut JobBasicAccountingInformation).cast(),
+                size_of::<JobBasicAccountingInformation>() as u32,
+                ptr::null_mut(),
+            )
+        } == 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(accounting)
     }
 
     #[test]
@@ -1313,13 +1482,20 @@ mod tests {
             quote_helper_arg(std::ffi::OsStr::new(arg), &mut command).unwrap();
         }
         command.push(0);
+        let inherited_job = inherit_helper_handle(job).unwrap();
         let mut jobs = [job];
+        let mut handles = [inherited_job.0];
         let mut attributes = HelperAttributes::new().unwrap();
         attributes.set(0x0002_000d, &mut jobs).unwrap();
+        attributes.set(0x0002_0002, &mut handles).unwrap();
         let mut startup: StartupInfoEx = unsafe { zeroed() };
         startup.basic.size = size_of::<StartupInfoEx>() as u32;
         startup.attributes = attributes.0.as_mut_ptr().cast();
         let mut info: ProcessInformation = unsafe { zeroed() };
+        std::env::set_var(
+            "ET22_JOB_INHERITED_HANDLE",
+            (inherited_job.0 as usize).to_string(),
+        );
         assert_ne!(
             unsafe {
                 CreateProcessW(
@@ -1327,7 +1503,7 @@ mod tests {
                     command.as_mut_ptr(),
                     ptr::null(),
                     ptr::null(),
-                    0,
+                    1,
                     0x0008_0000 | 0x0800_0000,
                     ptr::null(),
                     ptr::null(),
@@ -1341,6 +1517,7 @@ mod tests {
         );
         let _thread = OwnedHandle(info.thread);
         let _process = OwnedHandle(info.process);
+        // Only the explicit handle-list entry is inherited by the member.
         println!("MEMBER_PID={}", info.pid);
         std::io::stdout().flush().unwrap();
         // Closing the creating handle and this helper process must not lose Job identity.
@@ -1351,6 +1528,12 @@ mod tests {
         if std::env::var_os("ET22_JOB_MEMBER").is_none() {
             return;
         }
+        let _job_keepalive = OwnedHandle(
+            std::env::var("ET22_JOB_INHERITED_HANDLE")
+                .unwrap()
+                .parse::<usize>()
+                .unwrap() as Handle,
+        );
         let child = Command::new(std::env::current_exe().unwrap())
             .args([
                 "--exact",
@@ -1359,8 +1542,11 @@ mod tests {
             ])
             .spawn()
             .unwrap();
-        assert!(child.id() != 0);
-        thread::sleep(Duration::from_secs(30));
+        let path = descendant_pid_path(&std::env::var("ET22_JOB_NAME").unwrap());
+        fs::write(path, child.id().to_string()).unwrap();
+        thread::sleep(Duration::from_millis(
+            std::env::var("ET22_JOB_SLEEP_MS").unwrap().parse().unwrap(),
+        ));
     }
 
     #[test]
@@ -1368,7 +1554,18 @@ mod tests {
         if std::env::var_os("ET22_JOB_DESCENDANT").is_none() {
             return;
         }
-        thread::sleep(Duration::from_secs(30));
+        thread::sleep(Duration::from_millis(
+            std::env::var("ET22_JOB_SLEEP_MS").unwrap().parse().unwrap(),
+        ));
+    }
+
+    #[test]
+    fn persistent_job_unrelated_helper() {
+        if std::env::var_os("ET22_JOB_UNRELATED").is_some() {
+            thread::sleep(Duration::from_millis(
+                std::env::var("ET22_JOB_SLEEP_MS").unwrap().parse().unwrap(),
+            ));
+        }
     }
 
     #[test]
