@@ -24,7 +24,7 @@ impl Fixture {
                 .as_nanos()
         ));
         fs::create_dir(&path).unwrap();
-        Self(path)
+        Self(path.join("reservations-v1"))
     }
     fn open(&self) -> Namespace {
         Namespace::open(&self.0).unwrap_or_else(|error| {
@@ -41,7 +41,9 @@ impl Fixture {
 
 impl Drop for Fixture {
     fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
+        if let Some(parent) = self.0.parent() {
+            let _ = fs::remove_dir_all(parent);
+        }
     }
 }
 
@@ -49,7 +51,7 @@ impl Drop for Fixture {
 fn private_dacl_is_protected_for_directories_and_files() {
     let fixture = Fixture::new();
     let user = NativeUser::current().unwrap();
-    let dir = fixture.0.join("secured");
+    let dir = fixture.0.clone();
     let mut security = super::PrivateSecurity::new(&user, true).unwrap();
     let wide: Vec<u16> = std::os::windows::ffi::OsStrExt::encode_wide(dir.as_os_str())
         .chain(Some(0))
@@ -63,7 +65,7 @@ fn private_dacl_is_protected_for_directories_and_files() {
     assert_descriptor_protected(&directory, &user);
     drop(directory);
 
-    let path = fixture.0.join("secured.lock");
+    let path = fixture.0.with_extension("lock");
     let mut security = super::PrivateSecurity::new(&user, false).unwrap();
     let wide: Vec<u16> = std::os::windows::ffi::OsStrExt::encode_wide(path.as_os_str())
         .chain(Some(0))
@@ -159,6 +161,18 @@ fn native_path_helper() {
 }
 
 #[test]
+fn local_app_data_parent_has_only_trusted_write_authority() {
+    let user = NativeUser::current().unwrap();
+    let namespace = native_namespace_path().unwrap();
+    let local_app_data = namespace
+        .parent()
+        .and_then(std::path::Path::parent)
+        .unwrap();
+    let handle = super::open_directory(local_app_data, false).unwrap();
+    super::local_app_data_parent_invariant(&handle, &user).unwrap();
+}
+
+#[test]
 fn namespace_initializes_exact_pair_set_and_reopens() {
     let fixture = Fixture::new();
     let namespace = fixture.open();
@@ -213,6 +227,7 @@ fn post_intent_record_is_never_reclaimed_after_lock_release() {
 fn reparse_root_is_rejected_when_symlink_creation_is_available() {
     let fixture = Fixture::new();
     let target = Fixture::new();
+    fs::create_dir(&target.0).unwrap();
     let link = fixture.0.with_extension("junction");
     if std::os::windows::fs::symlink_dir(&target.0, &link).is_ok() {
         assert!(Namespace::open(&link).is_err());
