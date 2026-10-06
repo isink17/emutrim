@@ -7,9 +7,6 @@ use std::io::{BufRead, BufReader, Write};
 use std::path::PathBuf;
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Mutex;
-
-static TEST_LOCK: Mutex<()> = Mutex::new(());
 
 struct Fixture(PathBuf);
 
@@ -23,7 +20,9 @@ impl Fixture {
         )))
     }
     fn open(&self) -> Namespace {
-        Namespace::open(&self.0).unwrap()
+        Namespace::open(&self.0).unwrap_or_else(|error| {
+            panic!("opening fixture namespace {}: {error}", self.0.display())
+        })
     }
     fn avd(&self) -> AvdIdentity {
         AvdIdentity {
@@ -41,7 +40,6 @@ impl Drop for Fixture {
 
 #[test]
 fn token_sid_and_known_folder_ignore_environment_and_cwd() {
-    let _guard = TEST_LOCK.lock().unwrap();
     let sid = NativeUser::current().unwrap();
     assert!(!sid.sid.is_empty());
     let expected = native_namespace_path().unwrap();
@@ -80,7 +78,6 @@ fn native_path_helper() {
 
 #[test]
 fn namespace_initializes_exact_pair_set_and_reopens() {
-    let _guard = TEST_LOCK.lock().unwrap();
     let fixture = Fixture::new();
     let namespace = fixture.open();
     drop(namespace);
@@ -95,7 +92,6 @@ fn namespace_initializes_exact_pair_set_and_reopens() {
 
 #[test]
 fn malformed_manifest_and_replaced_registered_file_fail_closed() {
-    let _guard = TEST_LOCK.lock().unwrap();
     let fixture = Fixture::new();
     drop(fixture.open());
     fs::write(fixture.0.join("manifest.json"), b"{}").unwrap();
@@ -122,7 +118,6 @@ fn malformed_manifest_and_replaced_registered_file_fail_closed() {
 
 #[test]
 fn post_intent_record_is_never_reclaimed_after_lock_release() {
-    let _guard = TEST_LOCK.lock().unwrap();
     let fixture = Fixture::new();
     let namespace = fixture.open();
     let mut reservation = namespace.acquire(5554, fixture.avd()).unwrap();
@@ -134,7 +129,6 @@ fn post_intent_record_is_never_reclaimed_after_lock_release() {
 
 #[test]
 fn reparse_root_is_rejected_when_symlink_creation_is_available() {
-    let _guard = TEST_LOCK.lock().unwrap();
     let fixture = Fixture::new();
     let target = Fixture::new();
     fs::create_dir(&target.0).unwrap();
@@ -183,7 +177,6 @@ impl HoldingHelper {
 
 #[test]
 fn cooperating_process_lock_is_pair_scoped_and_released_on_exit() {
-    let _guard = TEST_LOCK.lock().unwrap();
     let fixture = Fixture::new();
     drop(fixture.open());
     let mut first = HoldingHelper::start(&fixture);

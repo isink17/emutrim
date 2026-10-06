@@ -5,7 +5,7 @@ use std::path::PathBuf;
 
 pub(crate) const FIRST_CONSOLE_PORT: u16 = 5554;
 pub(crate) const LAST_CONSOLE_PORT: u16 = 5682;
-#[cfg(any(windows, all(target_os = "macos", target_arch = "aarch64")))]
+#[cfg(any(test, windows, all(target_os = "macos", target_arch = "aarch64")))]
 pub(crate) const CONSOLE_PORT_COUNT: usize = 65;
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]

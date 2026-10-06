@@ -278,6 +278,10 @@ fn invalid(message: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message)
 }
 
+fn context(error: io::Error, stage: &str) -> io::Error {
+    io::Error::new(error.kind(), format!("{stage}: {error}"))
+}
+
 pub(crate) fn native_namespace_path() -> io::Result<PathBuf> {
     let _user = NativeUser::current()?;
     let mut path = ptr::null_mut();
@@ -613,7 +617,7 @@ pub(crate) struct Namespace {
 
 impl Namespace {
     pub(crate) fn open(root: &Path) -> io::Result<Self> {
-        let user = NativeUser::current()?;
+        let user = NativeUser::current().map_err(|error| context(error, "resolve token SID"))?;
         if !root.is_absolute()
             || root
                 .components()
@@ -626,18 +630,23 @@ impl Namespace {
         let parent = root
             .parent()
             .ok_or_else(|| invalid("reservation namespace has no parent"))?;
-        let production_root = native_namespace_path()? == root;
+        let production_root = native_namespace_path()
+            .map_err(|error| context(error, "resolve LocalAppData"))?
+            == root;
         if production_root {
             let created_parent = match fs::create_dir(parent) {
                 Ok(()) => true,
                 Err(error) if error.kind() == io::ErrorKind::AlreadyExists => false,
                 Err(error) => return Err(error),
             };
-            let parent_handle = open_directory(parent, true)?;
+            let parent_handle = open_directory(parent, true)
+                .map_err(|error| context(error, "open EmuTrim parent"))?;
             if created_parent {
-                set_private_dacl(&parent_handle, &user)?;
+                set_private_dacl(&parent_handle, &user)
+                    .map_err(|error| context(error, "secure EmuTrim parent"))?;
             }
-            security_invariant(&parent_handle, &user)?;
+            security_invariant(&parent_handle, &user)
+                .map_err(|error| context(error, "validate EmuTrim parent security"))?;
         }
         no_reparse(parent)?;
         let parent_handle = open_directory(parent, false)?;
@@ -653,11 +662,14 @@ impl Namespace {
                 "reservation namespace parent changed during initialization",
             ));
         }
-        let root_handle = open_directory(root, true)?;
+        let root_handle =
+            open_directory(root, true).map_err(|error| context(error, "open namespace root"))?;
         if created {
-            set_private_dacl(&root_handle, &user)?;
+            set_private_dacl(&root_handle, &user)
+                .map_err(|error| context(error, "secure namespace root"))?;
         }
-        security_invariant(&root_handle, &user)?;
+        security_invariant(&root_handle, &user)
+            .map_err(|error| context(error, "validate namespace root security"))?;
         let root_id = file_id(&root_handle)?;
         let manifest_path = root.join("manifest.json");
         if created {
@@ -669,7 +681,8 @@ impl Namespace {
                     .write(true)
                     .create_new(true)
                     .open(&path)?;
-                set_private_dacl(&file, &user)?;
+                set_private_dacl(&file, &user)
+                    .map_err(|error| context(error, "secure reservation file"))?;
                 let record = Record {
                     schema_version: 1,
                     port,
@@ -694,7 +707,8 @@ impl Namespace {
                 .write(true)
                 .create_new(true)
                 .open(&manifest_path)?;
-            set_private_dacl(&file, &user)?;
+            set_private_dacl(&file, &user)
+                .map_err(|error| context(error, "secure reservation manifest"))?;
             file.write_all(&bytes)?;
             file.sync_all()?;
             security_invariant(&file, &user)?;
