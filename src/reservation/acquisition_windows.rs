@@ -68,29 +68,12 @@ struct FileIdInfo {
     id: [u8; 16],
 }
 
-#[repr(C)]
-union OverlappedOffset {
-    position: u64,
-    pointer: *mut c_void,
-}
-
-#[repr(C)]
+#[repr(C, align(8))]
 struct Overlapped {
     internal: usize,
     internal_high: usize,
-    offset: OverlappedOffset,
+    offset: u64,
     event: Handle,
-}
-
-impl Default for Overlapped {
-    fn default() -> Self {
-        Self {
-            internal: 0,
-            internal_high: 0,
-            offset: OverlappedOffset { position: 0 },
-            event: ptr::null_mut(),
-        }
-    }
 }
 
 #[link(name = "advapi32")]
@@ -859,7 +842,12 @@ impl Namespace {
         if file_id(&file)? != identity {
             return Err(invalid("registered reservation file was replaced"));
         }
-        let mut overlapped = Overlapped::default();
+        let mut overlapped = Overlapped {
+            internal: 0,
+            internal_high: 0,
+            offset: 0,
+            event: ptr::null_mut(),
+        };
         if unsafe {
             LockFileEx(
                 file.as_raw_handle().cast(),
