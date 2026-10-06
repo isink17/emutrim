@@ -282,13 +282,7 @@ fn persist_intent_then_spawn<T>(
     spawn().map_err(IntentSpawnError::Spawn)
 }
 
-#[cfg(any(
-    all(target_os = "macos", target_arch = "aarch64"),
-    all(
-        test,
-        not(any(windows, all(target_os = "macos", target_arch = "aarch64")))
-    )
-))]
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 pub(crate) fn run_reserved_transaction<L: OwnedLaunch, T>(
     reservation: &mut crate::reservation_acquisition::Reservation<'_>,
     spawn: impl FnOnce() -> io::Result<L>,
@@ -337,14 +331,7 @@ pub(crate) fn run_reserved_transaction<L: OwnedLaunch, T>(
     }
 }
 
-#[cfg(any(
-    windows,
-    all(target_os = "macos", target_arch = "aarch64"),
-    all(
-        test,
-        not(any(windows, all(target_os = "macos", target_arch = "aarch64")))
-    )
-))]
+#[cfg(any(windows, all(target_os = "macos", target_arch = "aarch64")))]
 fn append_error(primary: io::Error, secondary: Option<io::Error>) -> io::Error {
     match secondary {
         Some(secondary) => io::Error::new(primary.kind(), format!("{primary}; {secondary}")),
@@ -352,14 +339,7 @@ fn append_error(primary: io::Error, secondary: Option<io::Error>) -> io::Error {
     }
 }
 
-#[cfg(any(
-    windows,
-    all(target_os = "macos", target_arch = "aarch64"),
-    all(
-        test,
-        not(any(windows, all(target_os = "macos", target_arch = "aarch64")))
-    )
-))]
+#[cfg(any(windows, all(target_os = "macos", target_arch = "aarch64")))]
 fn quarantine_error(
     reservation: &mut crate::reservation_acquisition::Reservation<'_>,
     primary: io::Error,
