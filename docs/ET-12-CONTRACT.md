@@ -74,7 +74,8 @@ Malformed or unsafe namespace state stops launch. Exhaustion returns an
 explicit fail-closed error. Windows remains on its existing allocation path;
 ET-22 still owns Windows qualification.
 
-Implementation status: integration is implemented and synthetic checks pass;
+Implementation status: integration is implemented and lifecycle/acquisition
+synthetic checks pass (234 tests total);
 runtime proof remains pending. ET-12 remains open and ET-13 remains blocked
 pending that proof. No automatic retirement or reuse is implemented.
 

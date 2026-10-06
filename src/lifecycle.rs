@@ -115,51 +115,11 @@ fn run_reserved_launch(
             Ok(()) => {
                 let serial = format!("emulator-{port}");
                 let command = prepared.command(port);
-                let mut child = match persist_intent_then_spawn(
-                    || reservation.launch_intent(),
+                return run_reserved_transaction(
+                    &mut reservation,
                     || command.spawn(),
-                ) {
-                    Ok(child) => child,
-                    Err(IntentSpawnError::Intent(primary)) => {
-                        return Err(quarantine_error(
-                            &mut reservation,
-                            io::Error::new(
-                                primary.kind(),
-                                format!("failed to persist launch intent; Emulator was not spawned: {primary}"),
-                            ),
-                        ));
-                    }
-                    Err(IntentSpawnError::Spawn(primary)) => {
-                        return Err(quarantine_error(&mut reservation, primary));
-                    }
-                };
-                if let Err(primary) = reservation.spawned_unverified() {
-                    let cleanup = cleanup_owned_launch(&mut child);
-                    return Err(quarantine_error(
-                        &mut reservation,
-                        append_error(primary, cleanup.err()),
-                    ));
-                }
-                let result = wait_for_launch(&mut child, name, serial, port, true, timings);
-                return match result {
-                    Ok(verified) => match reservation.verified_active() {
-                        Ok(()) => Ok(verified),
-                        Err(error) => {
-                            let cleanup = cleanup_owned_launch(&mut child);
-                            Err(quarantine_error(
-                                &mut reservation,
-                                append_error(error, cleanup.err()),
-                            ))
-                        }
-                    },
-                    Err(primary) => {
-                        let cleanup = cleanup_owned_launch(&mut child);
-                        Err(quarantine_error(
-                            &mut reservation,
-                            append_error(primary, cleanup.err()),
-                        ))
-                    }
-                };
+                    |child| wait_for_launch(child, name, serial, port, true, timings),
+                );
             }
             Err(error) if error.kind() == io::ErrorKind::AddrInUse => {
                 occupied += 1;
@@ -198,6 +158,55 @@ fn persist_intent_then_spawn<T>(
 }
 
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+pub(crate) fn run_reserved_transaction<L: OwnedLaunch, T>(
+    reservation: &mut crate::reservation_acquisition::Reservation<'_>,
+    spawn: impl FnOnce() -> io::Result<L>,
+    verify: impl FnOnce(&mut L) -> io::Result<T>,
+) -> io::Result<T> {
+    let mut launch = match persist_intent_then_spawn(|| reservation.launch_intent(), spawn) {
+        Ok(launch) => launch,
+        Err(IntentSpawnError::Intent(primary)) => {
+            return Err(quarantine_error(
+                reservation,
+                io::Error::new(
+                    primary.kind(),
+                    format!("failed to persist launch intent; Emulator was not spawned: {primary}"),
+                ),
+            ));
+        }
+        Err(IntentSpawnError::Spawn(primary)) => {
+            return Err(quarantine_error(reservation, primary));
+        }
+    };
+    if let Err(primary) = reservation.spawned_unverified() {
+        let cleanup = cleanup_owned_launch(&mut launch);
+        return Err(quarantine_error(
+            reservation,
+            append_error(primary, cleanup.err()),
+        ));
+    }
+    match verify(&mut launch) {
+        Ok(verified) => match reservation.verified_active() {
+            Ok(()) => Ok(verified),
+            Err(primary) => {
+                let cleanup = cleanup_owned_launch(&mut launch);
+                Err(quarantine_error(
+                    reservation,
+                    append_error(primary, cleanup.err()),
+                ))
+            }
+        },
+        Err(primary) => {
+            let cleanup = cleanup_owned_launch(&mut launch);
+            Err(quarantine_error(
+                reservation,
+                append_error(primary, cleanup.err()),
+            ))
+        }
+    }
+}
+
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 fn append_error(primary: io::Error, secondary: Option<io::Error>) -> io::Error {
     match secondary {
         Some(secondary) => io::Error::new(primary.kind(), format!("{primary}; {secondary}")),
@@ -225,7 +234,7 @@ fn quarantine_error(
 const LAUNCH_CLEANUP_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Process tree created by one `emulator` spawn; only this launch's own processes are targeted.
-trait OwnedLaunch {
+pub(crate) trait OwnedLaunch {
     fn terminate_descendants(&mut self) -> io::Result<()>;
     fn terminate_launcher(&mut self) -> io::Result<()>;
 }
