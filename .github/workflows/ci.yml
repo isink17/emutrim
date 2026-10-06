@@ -31,8 +31,8 @@ jobs:
         if: runner.os == 'Windows'
         run: |
           # Fresh test processes exercise cold initialization and concurrent helpers.
-          for ($attempt = 1; $attempt -le 3; $attempt++) {
-            cargo test --locked platform::windows::tests:: -- --nocapture
+          for ($attempt = 1; $attempt -le 5; $attempt++) {
+            cargo test --locked reservation_acquisition::windows::tests:: -- --nocapture
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           }
       - run: cargo clippy --locked --all-targets --all-features -- -D warnings

@@ -32,14 +32,12 @@ const WRITE_DAC: u32 = 0x0004_0000;
 const SE_DACL_PROTECTED: u16 = 0x1000;
 const OWNER_SECURITY_INFORMATION: u32 = 0x0000_0001;
 const DACL_SECURITY_INFORMATION: u32 = 0x0000_0004;
-const PROTECTED_DACL_SECURITY_INFORMATION: u32 = 0x8000_0000;
 const SE_FILE_OBJECT: u32 = 1;
 const ACL_SIZE_INFORMATION: u32 = 2;
 const ACCESS_ALLOWED_ACE_TYPE: u8 = 0;
 const ACCESS_DENIED_ACE_TYPE: u8 = 1;
 const OBJECT_INHERIT_ACE: u8 = 0x01;
 const CONTAINER_INHERIT_ACE: u8 = 0x02;
-const INHERITED_ACE: u8 = 0x10;
 const GENERIC_ACCESS_MASK: u32 = 0xF000_0000;
 const FILE_ALL_ACCESS: u32 = 0x001F_01FF;
 const LOCKFILE_FAIL_IMMEDIATELY: u32 = 1;
@@ -140,15 +138,13 @@ unsafe extern "system" {
         sacl: *mut *mut c_void,
         descriptor: *mut *mut c_void,
     ) -> u32;
-    fn SetSecurityInfo(
-        object: Handle,
-        object_type: u32,
-        security_info: u32,
-        owner: Sid,
-        group: Sid,
-        dacl: *mut c_void,
-        sacl: *mut c_void,
-    ) -> u32;
+    fn EqualSid(first: Sid, second: Sid) -> i32;
+    fn GetAclInformation(acl: *mut c_void, info: *mut c_void, size: u32, class: u32) -> i32;
+    fn GetSecurityDescriptorControl(
+        descriptor: *mut c_void,
+        control: *mut u16,
+        revision: *mut u32,
+    ) -> i32;
     fn InitializeSecurityDescriptor(descriptor: *mut c_void, revision: u32) -> i32;
     fn SetSecurityDescriptorDacl(
         descriptor: *mut c_void,
@@ -157,13 +153,6 @@ unsafe extern "system" {
         defaulted: i32,
     ) -> i32;
     fn SetSecurityDescriptorControl(descriptor: *mut c_void, control: u16, set: u16) -> i32;
-    fn EqualSid(first: Sid, second: Sid) -> i32;
-    fn GetAclInformation(acl: *mut c_void, info: *mut c_void, size: u32, class: u32) -> i32;
-    fn GetSecurityDescriptorControl(
-        descriptor: *mut c_void,
-        control: *mut u16,
-        revision: *mut u32,
-    ) -> i32;
     fn GetAce(acl: *mut c_void, index: u32, ace: *mut *mut c_void) -> i32;
     fn LocalFree(memory: Handle) -> Handle;
 }
@@ -354,6 +343,40 @@ impl PrivateSecurity {
         self.descriptor.dacl = self.acl.as_mut_ptr().cast();
         &mut self.attributes
     }
+}
+
+fn create_private_directory(path: &Path, user: &NativeUser) -> io::Result<bool> {
+    let mut security = PrivateSecurity::new(user, true)?;
+    let wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+    if unsafe { CreateDirectoryW(wide.as_ptr(), security.attributes()) } != 0 {
+        return Ok(true);
+    }
+    let error = io::Error::last_os_error();
+    if error.raw_os_error() == Some(183) {
+        Ok(false)
+    } else {
+        Err(error)
+    }
+}
+
+fn create_private_file(path: &Path, access: u32, user: &NativeUser) -> io::Result<File> {
+    let mut security = PrivateSecurity::new(user, false)?;
+    let wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+    let handle = unsafe {
+        CreateFileW(
+            wide.as_ptr(),
+            access,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            security.attributes().cast(),
+            1,    // CREATE_NEW
+            0x80, // FILE_ATTRIBUTE_NORMAL
+            ptr::null_mut(),
+        )
+    };
+    if handle == -1isize as Handle {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(unsafe { File::from_raw_handle(handle.cast()) })
 }
 
 fn os_error(code: u32) -> io::Error {
@@ -726,6 +749,9 @@ fn security_invariant(file: &File, current: &NativeUser) -> io::Result<()> {
         {
             return Err(io::Error::last_os_error());
         }
+        if info.ace_count != 1 {
+            return Err(invalid("reservation DACL must contain exactly one ACE"));
+        }
         for index in 0..info.ace_count {
             let mut ace = ptr::null_mut();
             if unsafe { GetAce(dacl, index, &mut ace) } == 0 {
@@ -733,8 +759,8 @@ fn security_invariant(file: &File, current: &NativeUser) -> io::Result<()> {
             }
             // ACE_HEADER is { BYTE AceType, BYTE AceFlags, WORD AceSize }.
             let kind = unsafe { *ace.cast::<u8>() };
-            if !matches!(kind, ACCESS_ALLOWED_ACE_TYPE | ACCESS_DENIED_ACE_TYPE) {
-                return Err(invalid("unsupported reservation ACE type"));
+            if kind != ACCESS_ALLOWED_ACE_TYPE {
+                return Err(invalid("reservation DACL contains unsupported ACE type"));
             }
             // Both supported ACE forms carry a mask then SID after the four-byte header.
             let bytes = ace.cast::<u8>();
@@ -743,26 +769,17 @@ fn security_invariant(file: &File, current: &NativeUser) -> io::Result<()> {
             if ace_size < 8 + 8 || ace_size > info.bytes_in_use as usize {
                 return Err(invalid("malformed reservation ACE size"));
             }
-            if kind == ACCESS_DENIED_ACE_TYPE {
-                // Denies can only reduce the current user's authority; the allow policy
-                // below remains the sole source of granted authority.
-                continue;
-            }
             // Generic or inherited grants are not accepted; only an explicit owner grant is supported.
             let mask = unsafe { *bytes.add(4).cast::<u32>() };
-            if flags & INHERITED_ACE != 0 || mask & GENERIC_ACCESS_MASK != 0 {
+            let expected_flags = if is_directory {
+                OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE
+            } else {
+                0
+            };
+            if flags != expected_flags || mask & GENERIC_ACCESS_MASK != 0 {
                 return Err(invalid(&format!(
                         "unsupported reservation allow ACE flags={flags:#04x} mask={mask:#010x} directory={is_directory}"
                     )));
-            }
-            if is_directory
-                && flags & (OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE)
-                    != (OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE)
-            {
-                return Err(invalid("reservation directory ACE lacks child inheritance"));
-            }
-            if !is_directory && flags & (OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE) != 0 {
-                return Err(invalid("reservation file ACE unexpectedly inherits"));
             }
             let sid_ptr = unsafe { bytes.add(8).cast::<c_void>() };
             let sid_len = if unsafe { IsValidSid(sid_ptr) } != 0 {
@@ -771,7 +788,7 @@ fn security_invariant(file: &File, current: &NativeUser) -> io::Result<()> {
                 0
             };
             if sid_len == 0
-                || sid_len > ace_size - 8
+                || sid_len != ace_size - 8
                 || unsafe { EqualSid(current.sid.as_ptr().cast_mut().cast(), sid_ptr) } == 0
             {
                 return Err(invalid("reservation DACL grants another local principal"));
@@ -790,97 +807,112 @@ fn security_invariant(file: &File, current: &NativeUser) -> io::Result<()> {
     result
 }
 
-fn set_private_dacl(file: &File, user: &NativeUser) -> io::Result<()> {
-    const ACL_REVISION: u8 = 2;
-    #[repr(C)]
-    struct AceHeader {
-        kind: u8,
-        flags: u8,
-        size: u16,
-    }
-    #[repr(C)]
-    struct AllowedAce {
-        header: AceHeader,
-        mask: u32,
-        sid_start: u32,
-    }
-    #[repr(C)]
-    struct AclHeader {
-        revision: u8,
-        sbz1: u8,
-        size: u16,
-        ace_count: u16,
-        sbz2: u16,
-    }
-    #[link(name = "advapi32")]
-    unsafe extern "system" {
-        fn InitializeAcl(acl: *mut c_void, length: u32, revision: u32) -> i32;
-        fn AddAccessAllowedAceEx(
-            acl: *mut c_void,
-            revision: u32,
-            flags: u32,
-            access: u32,
-            sid: Sid,
-        ) -> i32;
-    }
-    let ace_size = size_of::<AllowedAce>() - size_of::<u32>() + user.sid.len();
-    let acl_size = size_of::<AclHeader>() + ace_size;
-    if acl_size > u16::MAX as usize {
-        return Err(invalid("user SID ACL is too large"));
-    }
-    let mut acl_storage = vec![0u64; acl_size.div_ceil(size_of::<u64>())];
-    let acl = acl_storage.as_mut_ptr().cast::<c_void>();
-    if unsafe { InitializeAcl(acl, acl_size as u32, ACL_REVISION as u32) } == 0 {
-        return Err(io::Error::last_os_error());
-    }
-    let mut attributes = FileAttributeTagInfo {
-        attributes: 0,
-        tag: 0,
-    };
-    if unsafe {
-        GetFileInformationByHandleEx(
-            file.as_raw_handle().cast(),
-            9,
-            (&mut attributes as *mut FileAttributeTagInfo).cast(),
-            size_of::<FileAttributeTagInfo>() as u32,
-        )
-    } == 0
-    {
-        return Err(io::Error::last_os_error());
-    }
-    // Container directories pass the same restricted authority to child files.
-    let flags = if attributes.attributes & 0x10 != 0 {
-        (OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE) as u32
-    } else {
-        0
-    };
-    if unsafe {
-        AddAccessAllowedAceEx(
-            acl,
-            ACL_REVISION as u32,
-            flags,
-            FILE_ALL_ACCESS,
-            user.sid.as_ptr().cast_mut().cast(),
-        )
-    } == 0
-    {
-        return Err(io::Error::last_os_error());
-    }
+fn local_app_data_parent_invariant(file: &File, current: &NativeUser) -> io::Result<()> {
+    let mut owner = ptr::null_mut();
+    let mut dacl = ptr::null_mut();
+    let mut descriptor = ptr::null_mut();
     let error = unsafe {
-        SetSecurityInfo(
+        GetSecurityInfo(
             file.as_raw_handle().cast(),
             SE_FILE_OBJECT,
-            DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+            OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
+            &mut owner,
             ptr::null_mut(),
+            &mut dacl,
             ptr::null_mut(),
-            acl,
-            ptr::null_mut(),
+            &mut descriptor,
         )
     };
     if error != 0 {
         return Err(os_error(error));
     }
-    security_invariant(file, user)
+    let result = (|| {
+        if owner.is_null()
+            || unsafe { IsValidSid(owner) } == 0
+            || unsafe { EqualSid(owner, current.sid.as_ptr().cast_mut().cast()) } == 0
+        {
+            return Err(invalid("LocalAppData owner is not the current token user"));
+        }
+        if dacl.is_null() {
+            return Err(invalid("LocalAppData has a null DACL"));
+        }
+        let mut info = AclSizeInformation {
+            ace_count: 0,
+            bytes_in_use: 0,
+            bytes_free: 0,
+        };
+        if unsafe {
+            GetAclInformation(
+                dacl,
+                (&mut info as *mut AclSizeInformation).cast(),
+                size_of::<AclSizeInformation>() as u32,
+                ACL_SIZE_INFORMATION,
+            )
+        } == 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        const GENERIC_WRITE: u32 = 0x4000_0000;
+        const GENERIC_ALL: u32 = 0x1000_0000;
+        const WRITE_AUTHORITY: u32 = GENERIC_WRITE
+            | GENERIC_ALL
+            | 0x0000_0002 // FILE_WRITE_DATA / FILE_ADD_FILE
+            | 0x0000_0004 // FILE_APPEND_DATA / FILE_ADD_SUBDIRECTORY
+            | 0x0000_0010 // FILE_WRITE_EA
+            | 0x0000_0040 // FILE_DELETE_CHILD
+            | 0x0000_0100 // FILE_WRITE_ATTRIBUTES
+            | 0x0001_0000 // DELETE
+            | 0x0004_0000 // WRITE_DAC
+            | 0x0008_0000; // WRITE_OWNER
+        const BUILTIN_ADMINS_SID: [u8; 16] = [1, 2, 0, 0, 0, 0, 0, 5, 32, 0, 0, 0, 0x20, 2, 0, 0];
+        const LOCAL_SYSTEM_SID: [u8; 12] = [1, 1, 0, 0, 0, 0, 0, 5, 18, 0, 0, 0];
+        for index in 0..info.ace_count {
+            let mut ace = ptr::null_mut();
+            if unsafe { GetAce(dacl, index, &mut ace) } == 0 {
+                return Err(io::Error::last_os_error());
+            }
+            let bytes = ace.cast::<u8>();
+            let kind = unsafe { *bytes };
+            if kind == ACCESS_DENIED_ACE_TYPE {
+                continue;
+            }
+            if kind != ACCESS_ALLOWED_ACE_TYPE {
+                return Err(invalid("unsupported LocalAppData ACE type"));
+            }
+            let ace_size = unsafe { *bytes.add(2).cast::<u16>() } as usize;
+            if ace_size < 16 || ace_size > info.bytes_in_use as usize {
+                return Err(invalid("malformed LocalAppData ACE"));
+            }
+            let mask = unsafe { *bytes.add(4).cast::<u32>() };
+            if mask & WRITE_AUTHORITY == 0 {
+                continue;
+            }
+            let sid = unsafe { bytes.add(8).cast::<c_void>() };
+            if unsafe { IsValidSid(sid) } == 0 {
+                return Err(invalid("invalid LocalAppData write ACE SID"));
+            }
+            let sid_len = unsafe { GetLengthSid(sid) } as usize;
+            if sid_len > ace_size - 8 {
+                return Err(invalid("truncated LocalAppData write ACE SID"));
+            }
+            let sid_bytes = unsafe { std::slice::from_raw_parts(sid.cast::<u8>(), sid_len) };
+            let trusted = unsafe { EqualSid(sid, current.sid.as_ptr().cast_mut().cast()) != 0 }
+                || sid_bytes == BUILTIN_ADMINS_SID
+                || sid_bytes == LOCAL_SYSTEM_SID;
+            if !trusted {
+                return Err(invalid(
+                    "LocalAppData grants write authority to another principal",
+                ));
+            }
+        }
+        Ok(())
+    })();
+    unsafe {
+        if !descriptor.is_null() {
+            LocalFree(descriptor);
+        }
+    }
+    result
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -917,28 +949,34 @@ impl Namespace {
             .map_err(|error| context(error, "resolve LocalAppData"))?
             == root;
         if production_root {
-            let created_parent = match fs::create_dir(parent) {
-                Ok(()) => true,
-                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => false,
-                Err(error) => return Err(error),
-            };
+            let local_app_data = parent
+                .parent()
+                .ok_or_else(|| invalid("EmuTrim parent is outside LocalAppData"))?;
+            no_reparse(local_app_data)?;
+            let app_data_handle = open_directory(local_app_data, false)
+                .map_err(|error| context(error, "open LocalAppData parent"))?;
+            local_app_data_parent_invariant(&app_data_handle, &user)
+                .map_err(|error| context(error, "validate LocalAppData parent security"))?;
+            let app_data_id = file_id(&app_data_handle)?;
+            create_private_directory(parent, &user)
+                .map_err(|error| context(error, "create protected EmuTrim parent"))?;
+            no_reparse(local_app_data)?;
+            let app_data_after = open_directory(local_app_data, false)?;
+            if file_id(&app_data_after)? != app_data_id {
+                return Err(invalid("LocalAppData changed during EmuTrim creation"));
+            }
+            local_app_data_parent_invariant(&app_data_after, &user)
+                .map_err(|error| context(error, "revalidate LocalAppData parent security"))?;
             let parent_handle = open_directory(parent, true)
                 .map_err(|error| context(error, "open EmuTrim parent"))?;
-            if created_parent {
-                set_private_dacl(&parent_handle, &user)
-                    .map_err(|error| context(error, "secure EmuTrim parent"))?;
-            }
             security_invariant(&parent_handle, &user)
                 .map_err(|error| context(error, "validate EmuTrim parent security"))?;
         }
         no_reparse(parent)?;
         let parent_handle = open_directory(parent, false)?;
         let parent_id = file_id(&parent_handle)?;
-        let created = match fs::create_dir(root) {
-            Ok(()) => true,
-            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => false,
-            Err(e) => return Err(e),
-        };
+        let created = create_private_directory(root, &user)
+            .map_err(|error| context(error, "create protected namespace root"))?;
         no_reparse(root)?;
         if file_id(&open_directory(parent, false)?)? != parent_id {
             return Err(invalid(
@@ -947,10 +985,6 @@ impl Namespace {
         }
         let root_handle =
             open_directory(root, true).map_err(|error| context(error, "open namespace root"))?;
-        if created {
-            set_private_dacl(&root_handle, &user)
-                .map_err(|error| context(error, "secure namespace root"))?;
-        }
         security_invariant(&root_handle, &user)
             .map_err(|error| context(error, "validate namespace root security"))?;
         let root_id = file_id(&root_handle)?;
@@ -959,14 +993,9 @@ impl Namespace {
             let mut pairs = Vec::with_capacity(CONSOLE_PORT_COUNT);
             for port in (FIRST_CONSOLE_PORT..=LAST_CONSOLE_PORT).step_by(2) {
                 let path = root.join(format!("{port}.lock"));
-                let mut file = OpenOptions::new()
-                    .read(true)
-                    .write(true)
-                    .access_mode(GENERIC_READ | GENERIC_WRITE | WRITE_DAC)
-                    .create_new(true)
-                    .open(&path)?;
-                set_private_dacl(&file, &user)
-                    .map_err(|error| context(error, "secure reservation file"))?;
+                let mut file =
+                    create_private_file(&path, GENERIC_READ | GENERIC_WRITE | WRITE_DAC, &user)
+                        .map_err(|error| context(error, "create protected reservation file"))?;
                 let record = Record {
                     schema_version: 1,
                     port,
@@ -987,13 +1016,8 @@ impl Namespace {
                 pairs,
             };
             let bytes = serde_json::to_vec(&manifest)?;
-            let mut file = OpenOptions::new()
-                .write(true)
-                .access_mode(GENERIC_WRITE | WRITE_DAC)
-                .create_new(true)
-                .open(&manifest_path)?;
-            set_private_dacl(&file, &user)
-                .map_err(|error| context(error, "secure reservation manifest"))?;
+            let mut file = create_private_file(&manifest_path, GENERIC_WRITE | WRITE_DAC, &user)
+                .map_err(|error| context(error, "create protected reservation manifest"))?;
             file.write_all(&bytes)?;
             file.sync_all()?;
             security_invariant(&file, &user)?;
