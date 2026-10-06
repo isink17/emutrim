@@ -928,6 +928,178 @@ struct Manifest {
     pairs: Vec<FileId>,
 }
 
+pub(crate) fn inspect() -> io::Result<Vec<crate::reservation::ReservationInfo>> {
+    let user = NativeUser::current()?;
+    let root = native_namespace_path()?;
+    let parent = root
+        .parent()
+        .ok_or_else(|| invalid("reservation namespace has no parent"))?;
+    let local_app_data = parent
+        .parent()
+        .ok_or_else(|| invalid("EmuTrim parent is outside LocalAppData"))?;
+    no_reparse(local_app_data)?;
+    let app_data = open_directory(local_app_data, false)?;
+    local_app_data_parent_invariant(&app_data, &user)?;
+    let app_data_id = file_id(&app_data)?;
+    let parent_handle = match open_directory(parent, false) {
+        Ok(handle) => handle,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(error),
+    };
+    security_invariant(&parent_handle, &user)
+        .map_err(|error| context(error, "validate EmuTrim parent security"))?;
+    let parent_id = file_id(&parent_handle)?;
+    let result = inspect_at_with_user(&root, &user)?;
+    no_reparse(local_app_data)?;
+    let final_app_data = open_directory(local_app_data, false)?;
+    if file_id(&final_app_data)? != app_data_id {
+        return Err(invalid(
+            "LocalAppData changed during reservation inspection",
+        ));
+    }
+    local_app_data_parent_invariant(&final_app_data, &user)?;
+    no_reparse(parent)?;
+    let final_parent = open_directory(parent, false)?;
+    if file_id(&final_parent)? != parent_id {
+        return Err(invalid(
+            "EmuTrim parent changed during reservation inspection",
+        ));
+    }
+    security_invariant(&final_parent, &user)?;
+    Ok(result)
+}
+
+pub(crate) fn inspect_at(root: &Path) -> io::Result<Vec<crate::reservation::ReservationInfo>> {
+    let user = NativeUser::current()?;
+    inspect_at_with_user(root, &user)
+}
+
+fn inspect_at_with_user(
+    root: &Path,
+    user: &NativeUser,
+) -> io::Result<Vec<crate::reservation::ReservationInfo>> {
+    if !root.is_absolute()
+        || root
+            .components()
+            .any(|part| part == std::path::Component::ParentDir)
+    {
+        return Err(invalid(
+            "reservation namespace path must be absolute and normalized",
+        ));
+    }
+    let metadata = match fs::symlink_metadata(root) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(error),
+    };
+    if !metadata.is_dir() {
+        return Err(invalid("reservation namespace is not a directory"));
+    }
+    no_reparse(root)?;
+    let root_handle = open_directory(root, false)?;
+    security_invariant(&root_handle, user)?;
+    let root_id = file_id(&root_handle)?;
+    let mut manifest_file = private_file(&root.join("manifest.json"), false)?;
+    security_invariant(&manifest_file, user)?;
+    let manifest_id = file_id(&manifest_file)?;
+    let manifest: Manifest = serde_json::from_slice(&bounded_read(&mut manifest_file, 64 * 1024)?)
+        .map_err(|_| invalid("malformed reservation manifest"))?;
+    if manifest.schema_version != 1
+        || manifest.root != root_id
+        || manifest.pairs.len() != CONSOLE_PORT_COUNT
+    {
+        return Err(invalid("reservation manifest identity mismatch"));
+    }
+    let mut expected = Vec::with_capacity(CONSOLE_PORT_COUNT + 1);
+    expected.push("manifest.json".to_owned());
+    let mut inventory = Vec::with_capacity(CONSOLE_PORT_COUNT);
+    for (index, port) in (FIRST_CONSOLE_PORT..=LAST_CONSOLE_PORT)
+        .step_by(2)
+        .enumerate()
+    {
+        let name = format!("{port}.lock");
+        expected.push(name.clone());
+        let mut file = match private_file(&root.join(&name), false) {
+            Ok(file) => file,
+            Err(error) => {
+                inventory.push(observer_error(port, error, false));
+                continue;
+            }
+        };
+        if let Err(error) = security_invariant(&file, user) {
+            inventory.push(observer_error(port, error, false));
+            continue;
+        }
+        if file_id(&file)? != manifest.pairs[index] {
+            return Err(invalid("registered reservation file was replaced"));
+        }
+        let bytes = match bounded_read(&mut file, 16 * 1024) {
+            Ok(bytes) => bytes,
+            Err(error) => {
+                inventory.push(observer_error(port, error, false));
+                continue;
+            }
+        };
+        match Record::parse(&bytes, port) {
+            Ok(record) => inventory.push(crate::reservation::ReservationInfo {
+                port,
+                adb_port: port + 1,
+                record: Some(record),
+                // LockFileEx has no read-only lock-query API. The observer reads records
+                // without acquiring a lock, so lock ownership remains unknown.
+                locked: None,
+                reason: None,
+            }),
+            Err(error) => inventory.push(observer_error(port, error, true)),
+        }
+    }
+    expected.sort_unstable();
+    let mut actual = fs::read_dir(root)?
+        .map(|entry| entry.map(|entry| entry.file_name().to_string_lossy().into_owned()))
+        .collect::<io::Result<Vec<_>>>()?;
+    actual.sort_unstable();
+    if actual != expected {
+        return Err(invalid(
+            "reservation namespace has an incomplete or unexpected file set",
+        ));
+    }
+    no_reparse(root)?;
+    let final_root = open_directory(root, false)?;
+    if file_id(&final_root)? != root_id {
+        return Err(invalid("reservation root was replaced during inspection"));
+    }
+    let mut final_manifest = private_file(&root.join("manifest.json"), false)?;
+    security_invariant(&final_manifest, user)?;
+    if file_id(&final_manifest)? != manifest_id
+        || serde_json::from_slice::<Manifest>(&bounded_read(&mut final_manifest, 64 * 1024)?)
+            .ok()
+            .as_ref()
+            != Some(&manifest)
+    {
+        return Err(invalid("reservation manifest changed during inspection"));
+    }
+    Ok(inventory)
+}
+
+fn observer_error(
+    port: u16,
+    error: io::Error,
+    invalid_record: bool,
+) -> crate::reservation::ReservationInfo {
+    let prefix = if invalid_record {
+        "invalid"
+    } else {
+        "inaccessible"
+    };
+    crate::reservation::ReservationInfo {
+        port,
+        adb_port: port + 1,
+        record: None,
+        locked: None,
+        reason: Some(format!("{prefix}: {error}")),
+    }
+}
+
 pub(crate) struct Namespace {
     root: PathBuf,
     manifest: Manifest,

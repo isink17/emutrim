@@ -173,6 +173,64 @@ fn local_app_data_parent_has_only_trusted_write_authority() {
 }
 
 #[test]
+fn readonly_observer_reports_safe_reserved_post_intent_and_invalid_states() {
+    let fixture = Fixture::new();
+    let namespace = fixture.open();
+    let clean_record = fs::read(fixture.0.join("5554.lock")).unwrap();
+    let clean = super::inspect_at(&fixture.0).unwrap();
+    assert_eq!(fs::read(fixture.0.join("5554.lock")).unwrap(), clean_record);
+    assert_eq!(clean.len(), CONSOLE_PORT_COUNT);
+    assert!(clean
+        .iter()
+        .all(|item| item.record.as_ref().unwrap().state == State::SafeAbort));
+
+    let port = 5680;
+    let mut reservation = namespace.acquire(port, fixture.avd()).unwrap();
+    let reserved_record = fs::read(fixture.0.join(format!("{port}.lock"))).unwrap();
+    let held = super::inspect_at(&fixture.0).unwrap();
+    assert_eq!(
+        fs::read(fixture.0.join(format!("{port}.lock"))).unwrap(),
+        reserved_record
+    );
+    let item = held.iter().find(|item| item.port == port).unwrap();
+    assert_eq!(item.record.as_ref().unwrap().state, State::Reserved);
+    assert_eq!(item.locked, None);
+    reservation.confirm_sockets().unwrap();
+    reservation.launch_intent().unwrap();
+    let post_intent = super::inspect_at(&fixture.0).unwrap();
+    assert_eq!(
+        post_intent
+            .iter()
+            .find(|item| item.port == port)
+            .unwrap()
+            .record
+            .as_ref()
+            .unwrap()
+            .state,
+        State::LaunchIntent
+    );
+    drop(reservation);
+
+    let path = fixture.0.join("5554.lock");
+    let mut record_file = super::private_file(&path, true).unwrap();
+    record_file.set_len(0).unwrap();
+    use std::io::Write;
+    record_file.write_all(b"{}").unwrap();
+    record_file.sync_all().unwrap();
+    let invalid = super::inspect_at(&fixture.0).unwrap();
+    let item = invalid.iter().find(|item| item.port == 5554).unwrap();
+    assert!(item.record.is_none());
+    assert!(item.reason.as_deref().unwrap().starts_with("invalid:"));
+}
+
+#[test]
+fn readonly_observer_rejects_unsafe_namespace_security() {
+    let fixture = Fixture::new();
+    fs::create_dir(&fixture.0).unwrap();
+    assert!(super::inspect_at(&fixture.0).is_err());
+}
+
+#[test]
 fn namespace_initializes_exact_pair_set_and_reopens() {
     let fixture = Fixture::new();
     let namespace = fixture.open();

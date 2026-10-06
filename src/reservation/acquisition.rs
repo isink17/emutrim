@@ -7,7 +7,9 @@ pub(crate) use macos::{native_namespace_path, Namespace, Reservation};
 #[path = "acquisition_windows.rs"]
 mod windows;
 #[cfg(windows)]
-pub(crate) use windows::{native_namespace_path, Namespace, Reservation};
+pub(crate) use windows::{
+    inspect as inspect_windows, native_namespace_path, Namespace, Reservation,
+};
 #[cfg(not(any(windows, all(target_os = "macos", target_arch = "aarch64"))))]
 #[allow(dead_code)]
 pub(crate) fn native_namespace_path() -> std::io::Result<std::path::PathBuf> {
