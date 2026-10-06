@@ -585,7 +585,7 @@ fn security_invariant(file: &File, current: &NativeUser) -> io::Result<()> {
                 let flags = unsafe { *ace.cast::<u8>().add(1) };
                 let mask = unsafe { *ace.cast::<u8>().add(4).cast::<u32>() };
                 if flags & 0x10 != 0
-                    || (!is_directory && flags & 0x03 != 0)
+                    || (!is_directory && flags & 0x1F != 0)
                     || mask & 0xF000_0000 != 0
                 {
                     return Err(invalid(&format!(
