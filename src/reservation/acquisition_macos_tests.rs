@@ -416,6 +416,47 @@ fn state_ordering_refuses_post_intent_retirement_and_verified_reuse() {
 }
 
 #[test]
+fn verified_active_is_only_reached_from_spawned_and_is_never_reused() {
+    let _sockets = SOCKETS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let fixture = Fixture::new();
+    let namespace = fixture.open_test_pair();
+    let mut guard = namespace.acquire(TEST_PORT, fixture.avd()).unwrap();
+    assert!(guard.verified_active().is_err());
+    guard.confirm_sockets().unwrap();
+    assert!(guard.verified_active().is_err());
+    guard.launch_intent().unwrap();
+    assert!(guard.verified_active().is_err());
+    guard.spawned_unverified().unwrap();
+    guard.verified_active().unwrap();
+    drop(guard);
+    assert!(namespace.acquire(TEST_PORT, fixture.avd()).is_err());
+    assert_eq!(fixture.read(TEST_PORT).state, State::Quarantined);
+}
+
+#[test]
+fn all_65_post_intent_pairs_are_refused_and_quarantined() {
+    let _sockets = SOCKETS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let fixture = Fixture::new();
+    let namespace = fixture.open();
+    for port in (5554..=5682).step_by(2) {
+        fs::write(
+            fixture.root.join(format!("{port}.lock")),
+            serde_json::to_vec(&test_record(port, State::LaunchIntent)).unwrap(),
+        )
+        .unwrap();
+    }
+    for port in (5554..=5682).step_by(2) {
+        assert!(namespace.acquire(port, fixture.avd()).is_err());
+        assert_eq!(fixture.read(port).state, State::Quarantined);
+    }
+    assert_eq!((5554..=5682).step_by(2).count(), 65);
+}
+
+#[test]
 fn each_partially_occupied_socket_refuses_confirmation() {
     let _sockets = SOCKETS
         .lock()
