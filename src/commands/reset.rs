@@ -43,8 +43,8 @@ pub fn run(args: Vec<String>) -> io::Result<()> {
             "reset requires verified process-to-console identity support",
         ));
     }
+    #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
     avd::available_console_port()?;
-
     print_plan(name);
     if !yes {
         println!("No changes made. Re-run with --yes to reset.");

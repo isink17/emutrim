@@ -415,6 +415,219 @@ fn state_ordering_refuses_post_intent_retirement_and_verified_reuse() {
     assert_eq!(fixture.read(5556).state, State::Quarantined);
 }
 
+struct FakeOwnedLaunch {
+    events: std::rc::Rc<std::cell::RefCell<Vec<&'static str>>>,
+    cleanup_fails: bool,
+}
+
+impl crate::lifecycle::OwnedLaunch for FakeOwnedLaunch {
+    fn terminate_descendants(&mut self) -> io::Result<()> {
+        self.events.borrow_mut().push("descendants");
+        if self.cleanup_fails {
+            Err(io::Error::other("descendant cleanup failed"))
+        } else {
+            Ok(())
+        }
+    }
+
+    fn terminate_launcher(&mut self) -> io::Result<()> {
+        self.events.borrow_mut().push("launcher");
+        if self.cleanup_fails {
+            Err(io::Error::other("launcher cleanup failed"))
+        } else {
+            Ok(())
+        }
+    }
+}
+
+#[test]
+fn reserved_spawn_error_quarantines_without_verification_or_cleanup() {
+    let _sockets = SOCKETS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let fixture = Fixture::new();
+    let namespace = fixture.open_test_pair();
+    let mut reservation = namespace.acquire(TEST_PORT, fixture.avd()).unwrap();
+    reservation.confirm_sockets().unwrap();
+    let events = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+    let error = crate::lifecycle::run_reserved_transaction(
+        &mut reservation,
+        || {
+            events.borrow_mut().push("spawn");
+            Err::<FakeOwnedLaunch, _>(io::Error::other("spawn failed"))
+        },
+        |_| {
+            events.borrow_mut().push("verify");
+            Ok(())
+        },
+    )
+    .unwrap_err();
+    assert!(error.to_string().contains("spawn failed"));
+    assert!(error.to_string().contains("reservation quarantined"));
+    assert_eq!(*events.borrow(), ["spawn"]);
+    assert_eq!(fixture.read(TEST_PORT).state, State::Quarantined);
+}
+
+#[test]
+fn spawned_state_persistence_failure_cleans_up_and_never_verifies() {
+    let _sockets = SOCKETS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let fixture = Fixture::new();
+    let namespace = fixture.open_test_pair();
+    let mut reservation = namespace.acquire(TEST_PORT, fixture.avd()).unwrap();
+    reservation.confirm_sockets().unwrap();
+    let events = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+    let launch_events = events.clone();
+    let path = fixture.root.join(format!("{TEST_PORT}.lock"));
+    let error = crate::lifecycle::run_reserved_transaction(
+        &mut reservation,
+        move || {
+            launch_events.borrow_mut().push("spawn");
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o666))?;
+            Ok(FakeOwnedLaunch {
+                events: launch_events,
+                cleanup_fails: false,
+            })
+        },
+        |_| {
+            events.borrow_mut().push("verify");
+            Ok(())
+        },
+    )
+    .unwrap_err();
+    fs::set_permissions(
+        fixture.root.join(format!("{TEST_PORT}.lock")),
+        fs::Permissions::from_mode(0o600),
+    )
+    .unwrap();
+    assert!(error.to_string().contains("quarantine persistence failed"));
+    assert_eq!(
+        *events.borrow(),
+        ["spawn", "descendants", "launcher", "descendants"]
+    );
+    assert_eq!(fixture.read(TEST_PORT).state, State::LaunchIntent);
+    drop(reservation);
+    assert!(namespace.acquire(TEST_PORT, fixture.avd()).is_err());
+    assert_eq!(fixture.read(TEST_PORT).state, State::Quarantined);
+}
+
+#[test]
+fn verification_failure_cleans_and_quarantines_and_surfaces_cleanup_failure() {
+    let _sockets = SOCKETS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let fixture = Fixture::new();
+    let namespace = fixture.open_test_pair();
+    let mut reservation = namespace.acquire(TEST_PORT, fixture.avd()).unwrap();
+    reservation.confirm_sockets().unwrap();
+    let events = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+    let launch_events = events.clone();
+    let error = crate::lifecycle::run_reserved_transaction(
+        &mut reservation,
+        move || {
+            launch_events.borrow_mut().push("spawn");
+            Ok(FakeOwnedLaunch {
+                events: launch_events,
+                cleanup_fails: true,
+            })
+        },
+        |launch| {
+            launch.events.borrow_mut().push("verify");
+            Err::<(), _>(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "QEMU mismatch",
+            ))
+        },
+    )
+    .unwrap_err();
+    assert!(error.to_string().contains("QEMU mismatch"));
+    assert!(error.to_string().contains("descendant cleanup failed"));
+    assert_eq!(
+        *events.borrow(),
+        ["spawn", "verify", "descendants", "launcher"]
+    );
+    assert_eq!(fixture.read(TEST_PORT).state, State::Quarantined);
+}
+
+#[test]
+fn fully_verified_reserved_launch_persists_verified_active_and_refuses_reuse() {
+    let _sockets = SOCKETS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let fixture = Fixture::new();
+    let namespace = fixture.open_test_pair();
+    let mut reservation = namespace.acquire(TEST_PORT, fixture.avd()).unwrap();
+    reservation.confirm_sockets().unwrap();
+    let events = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+    let launch_events = events.clone();
+    let result = crate::lifecycle::run_reserved_transaction(
+        &mut reservation,
+        move || {
+            launch_events.borrow_mut().push("spawn");
+            Ok(FakeOwnedLaunch {
+                events: launch_events,
+                cleanup_fails: false,
+            })
+        },
+        |launch| {
+            launch
+                .events
+                .borrow_mut()
+                .push("verified identity and boot");
+            Ok("ready")
+        },
+    )
+    .unwrap();
+    assert_eq!(result, "ready");
+    assert_eq!(*events.borrow(), ["spawn", "verified identity and boot"]);
+    assert_eq!(fixture.read(TEST_PORT).state, State::VerifiedActive);
+    drop(reservation);
+    assert!(namespace.acquire(TEST_PORT, fixture.avd()).is_err());
+    assert_eq!(fixture.read(TEST_PORT).state, State::Quarantined);
+}
+
+#[test]
+fn verified_active_is_only_reached_from_spawned_and_is_never_reused() {
+    let _sockets = SOCKETS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let fixture = Fixture::new();
+    let namespace = fixture.open_test_pair();
+    let mut guard = namespace.acquire(TEST_PORT, fixture.avd()).unwrap();
+    assert!(guard.verified_active().is_err());
+    guard.confirm_sockets().unwrap();
+    assert!(guard.verified_active().is_err());
+    guard.launch_intent().unwrap();
+    assert!(guard.verified_active().is_err());
+    guard.spawned_unverified().unwrap();
+    guard.verified_active().unwrap();
+    drop(guard);
+    assert!(namespace.acquire(TEST_PORT, fixture.avd()).is_err());
+    assert_eq!(fixture.read(TEST_PORT).state, State::Quarantined);
+}
+
+#[test]
+fn all_65_post_intent_pairs_are_refused_and_quarantined() {
+    let _sockets = SOCKETS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let fixture = Fixture::new();
+    let namespace = fixture.open();
+    for port in (5554..=5682).step_by(2) {
+        fs::write(
+            fixture.root.join(format!("{port}.lock")),
+            serde_json::to_vec(&test_record(port, State::LaunchIntent)).unwrap(),
+        )
+        .unwrap();
+    }
+    for port in (5554..=5682).step_by(2) {
+        assert!(namespace.acquire(port, fixture.avd()).is_err());
+        assert_eq!(fixture.read(port).state, State::Quarantined);
+    }
+    assert_eq!((5554..=5682).step_by(2).count(), 65);
+}
+
 #[test]
 fn each_partially_occupied_socket_refuses_confirmation() {
     let _sockets = SOCKETS

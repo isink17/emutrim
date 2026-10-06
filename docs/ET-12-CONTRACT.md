@@ -6,8 +6,9 @@ fail-closed semantics after uncertain lifecycle; Windows retains the stronger
 safe-retirement/reuse requirement pending ET-22 native qualification. This
 decision resolves the prior acceptance ambiguity; it does not change the
 historical research findings. The v2 branch adds an isolated macOS/APFS
-same-user reservation acquisition foundation. It is not wired into production
-launch or runtime-accepted.
+same-user reservation acquisition foundation. The stacked quarantine-launch
+integration wires it into Apple Silicon macOS production launch; runtime
+acceptance is still pending.
 
 ## Authoritative platform-specific acceptance
 
@@ -47,17 +48,93 @@ PID-reuse-resistant lifecycle behavior, and disposable-instance runtime proof.
 Preserve quarantine whenever ownership or quiescence is uncertain. Generic CI
 or cross-compilation is insufficient evidence for native Windows behavior.
 
-## Next implementation boundary: macOS quarantine-only integration
+## Quarantine-only launch integration status
 
-The next implementation wave should acquire the reservation before Emulator
-launch, persist pre-launch state, and durably record launch intent before
-entering an uncertain post-intent state. It should establish and use exact
-authenticated instance identity where available. Any uncertain post-intent
-failure remains quarantined; there is no automatic recovery. Exhaustion must
-surface fail-closed diagnostics. Reservation retirement/reuse is allowed only
-for a lifecycle path with an already positively proven safe condition; normal
+Branch `feature/et-12-quarantine-launch-integration` stacks on the v2
+acquisition foundation. On Apple Silicon macOS, every EmuTrim launch uses the
+same reservation namespace, including launches of external AVD definitions;
+this prevents EmuTrim's external-AVD path from racing its managed path. External
+AVD files are inspected but never changed by reservation metadata.
+
+Launch preparation completes before acquisition: AVD/config and image checks,
+RAM validation, SDK and Emulator resolution, managed-home setup, layout and
+datadir decisions, and command construction all precede durable launch intent.
+The selected pair is reservation-owned and socket-confirmed before intent is
+synced and read back. Only then can Emulator spawn. Existing process-owner,
+authenticated console AVD, exact ADB serial, QEMU identity, and boot-complete
+checks remain required. `VERIFIED_ACTIVE` is written only after all these checks
+pass. Any error after intent triggers best-effort owned-launch cleanup and
+quarantine; cleanup never enables reuse. Successful stop does not retire a
+record. A persisted `VERIFIED_ACTIVE` record may therefore lag process exit,
+and will be quarantined rather than reused on later acquisition.
+
+The supported pool has 65 pairs. Held or post-intent pairs are skipped;
+socket-occupied pairs can return to pre-intent `SAFE_ABORT` and be skipped.
+Malformed or unsafe namespace state stops launch. Exhaustion returns an
+explicit fail-closed error. Windows remains on its existing allocation path;
+ET-22 still owns Windows qualification.
+
+Implementation status: integration is implemented and lifecycle/acquisition
+synthetic checks pass (239 tests total after stop-diagnostic and spawn-error coverage). A disposable managed macOS AVD reached
+`VERIFIED_ACTIVE`; subsequent launches quarantined prior pairs. An earlier
+authenticated stop attempt on `emulator-5560` timed out after 30 seconds even
+though follow-up checks found its exact ADB transport and managed QEMU process
+absent. The later controlled reproduction and fix are recorded below. ET-12
+remains open pending review/acceptance. No automatic retirement or reuse is
+implemented.
+
+Stop-timeout follow-up (2026-10-06): the prior implementation's timeout text
+reported only `original process still alive/exited`, conflating the authenticated
+console owner with its captured immediate parent and any captured shutdown
+helpers. A measured reproduction on `emulator-5564` identified the unsatisfied
+condition: QEMU/console-owner PID 62660, listener 5564, exact ADB transport, and
+shutdown helper PID 62790 had exited/disappeared by the first sample (about one
+second after stop began); the captured immediate parent was PID 1, present
+through T+32 seconds. Stop failed with `console-owner PID 62660 exited,
+captured-parent PID 1 alive, shutdown-helper PID 62790 exited; console listener
+absent; exact ADB transport absent; helper enumeration clear; current shutdown
+helper PIDs none`. The recorded launch PID and console-owner/QEMU PID were both
+62660; its immediate parent was EmuTrim CLI PID 62659 at launch, then PID 1
+(launchd) after that CLI returned. PID 1 is not per-instance completion
+evidence.
+
+The process-watch model now records console-owner, captured-parent, and
+shutdown-helper roles and reports each PID/state separately, alongside current
+helper enumeration, console listener, and exact ADB state. macOS stop completion
+does not wait for captured parent PID 1, nor for the current EmuTrim caller when
+integrated reset invokes stop in that process. Other captured parents, console
+owner, and helpers remain required; listener and exact ADB absence plus the
+one-second stable absence window remain required. Windows behavior is unchanged.
+This establishes authenticated stop completion only; the reservation remains
+`VERIFIED_ACTIVE` and is never automatically retired or reused.
+
+Three consecutive corrected runtime launch/stop cycles passed on the disposable
+managed AVD with `--no-slim --headless`: `emulator-5566` (QEMU 65744),
+`emulator-5568` (QEMU 69727), and `emulator-5570` (QEMU 71516). Each reached
+exact managed AVD/QEMU/ADB/boot verification, then authenticated stop returned
+success. For 5566, owner/listener/ADB were absent by the first one-second sample;
+the stop command returned within the following sample window. Follow-up checks
+for 5568 and 5570 found their QEMU processes, listeners, and exact transports
+absent. All returned within the existing 30-second bound; finer stop timing was
+not instrumented on those two cycles. Each reservation remains
+`VERIFIED_ACTIVE`. Pixel_7 on 5554 was not stopped or signalled. A separate
+initial launch on 5562 reached boot but its process disappeared before a stop
+attempt; it is not counted as stop proof.
+
+The first exact-head carrier run exposed a strict Clippy failure on Windows and
+Linux: intent/spawn error payloads were only matched with wildcards in the
+shared state-order test. The intent test now reads and asserts the persistence
+error, and a focused test reads and asserts the spawn error, without lint
+allowances.
+
+## Deferred boundary: retirement and reconciliation
+
+This wave does not implement automatic retirement or reuse. Any uncertain
+post-intent failure remains quarantined; there is no automatic recovery.
+Exhaustion fails closed. Reservation retirement/reuse is allowed only for a
+lifecycle path with an already positively proven safe condition; normal
 shutdown is not assumed sufficient without existing evidence. No force-clear
-is part of this boundary.
+is authorized.
 
 The current evidence does not establish any post-intent success path that
 proves complete descendant quiescence, including authenticated console

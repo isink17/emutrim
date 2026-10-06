@@ -4,8 +4,6 @@ use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::thread;
 use std::time::{Duration, Instant};
 
-const FIRST_PORT: u16 = 5554;
-const LAST_PORT: u16 = 5682;
 const STOP_TIMEOUT: Duration = Duration::from_secs(30);
 
 trait ProcessLiveness {
@@ -14,20 +12,33 @@ trait ProcessLiveness {
 
 struct WatchedProcess<'a> {
     pid: u32,
+    role: ProcessRole,
     watch: Box<dyn ProcessLiveness + 'a>,
 }
 
-struct ProcessWatches<'a>(Vec<WatchedProcess<'a>>);
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ProcessRole {
+    ConsoleOwner,
+    CapturedParent,
+    ShutdownHelper,
+}
 
-impl ProcessLiveness for ProcessWatches<'_> {
-    fn is_alive(&mut self) -> io::Result<bool> {
-        let mut alive = false;
-        for process in &mut self.0 {
-            alive |= process.watch.is_alive()?;
-        }
-        Ok(alive)
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ProcessState {
+    Alive,
+    Exited,
+}
+
+impl std::fmt::Display for ProcessState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Alive => "alive",
+            Self::Exited => "exited",
+        })
     }
 }
+
+struct ProcessWatches<'a>(Vec<WatchedProcess<'a>>);
 
 impl ProcessLiveness for platform::ProcessWatch {
     fn is_alive(&mut self) -> io::Result<bool> {
@@ -151,7 +162,10 @@ fn stop_target(target: &str, ops: &impl StopOps, timeout: Duration) -> io::Resul
         vec![(port, owner, name)]
     } else {
         let mut matches = Vec::new();
-        for port in (FIRST_PORT..=LAST_PORT).step_by(2) {
+        for port in (crate::reservation_schema::FIRST_CONSOLE_PORT
+            ..=crate::reservation_schema::LAST_CONSOLE_PORT)
+            .step_by(2)
+        {
             let Some(owner) = ops.console_owner_pid(port)? else {
                 continue;
             };
@@ -205,6 +219,7 @@ fn stop_authenticated(
     let owner_process = ops.watch_process(owner_pid)?;
     let mut processes = ProcessWatches(vec![WatchedProcess {
         pid: owner_pid,
+        role: ProcessRole::ConsoleOwner,
         watch: owner_process,
     }]);
     if !processes.0[0].watch.is_alive()? {
@@ -225,6 +240,7 @@ fn stop_authenticated(
         }
         processes.0.push(WatchedProcess {
             pid: parent_pid,
+            role: ProcessRole::CapturedParent,
             watch: parent,
         });
     }
@@ -293,7 +309,11 @@ fn wait_until_stopped<'a>(
             for pid in &shutdown_helpers {
                 if !processes.0.iter().any(|process| process.pid == *pid) {
                     match ops.watch_process(*pid) {
-                        Ok(watch) => processes.0.push(WatchedProcess { pid: *pid, watch }),
+                        Ok(watch) => processes.0.push(WatchedProcess {
+                            pid: *pid,
+                            role: ProcessRole::ShutdownHelper,
+                            watch,
+                        }),
                         Err(error) if error.kind() == io::ErrorKind::NotFound => {}
                         Err(error) => return Err(error),
                     }
@@ -301,7 +321,11 @@ fn wait_until_stopped<'a>(
             }
             next_helper_check = now + Duration::from_millis(500);
         }
-        let process_alive = processes.is_alive()?;
+        let process_states = processes.states()?;
+        let owner_alive = role_alive(&process_states, ProcessRole::ConsoleOwner);
+        let process_alive = process_states.iter().any(|(role, pid, state)| {
+            *state == ProcessState::Alive && process_required_for_completion(*role, *pid)
+        });
         if process_alive {
             process_exit_at = None;
         } else {
@@ -321,14 +345,14 @@ fn wait_until_stopped<'a>(
             .iter()
             .find(|device| device.serial == serial)
             .map(|device| device.state.as_str());
-        if !process_alive
+        if !owner_alive
             && console_owner == Some(owner_pid)
             && process_exit_at.is_some_and(|exited| exited.elapsed() >= Duration::from_secs(1))
         {
             return Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
                 format!(
-                    "original process {owner_pid} exited but console port {port} still reports its PID; refusing ambiguous shutdown completion"
+                    "console-owner process {owner_pid} exited but console port {port} still reports its PID; refusing ambiguous shutdown completion"
                 ),
             ));
         }
@@ -348,17 +372,93 @@ fn wait_until_stopped<'a>(
             return Err(io::Error::new(
                 io::ErrorKind::TimedOut,
                 format!(
-                    "emulator-{port} shutdown timed out: original process {}; console listener {}; exact ADB transport {}; shutdown helper {}",
-                    if process_alive { "still alive" } else { "exited" },
+                    "emulator-{port} shutdown timed out: {}; console listener {}; exact ADB transport {}; helper enumeration {}; current shutdown helper PIDs {}",
+                    format_process_states(&process_states),
                     if console_owner.is_some() { "still present" } else { "absent" },
                     adb_state.unwrap_or("absent"),
-                    if shutdown_helpers.is_empty() { "absent" } else { "still active" }
+                    if shutdown_helpers.is_empty() { "clear" } else { "active" },
+                    format_pid_list(&shutdown_helpers)
                 ),
             ));
         }
         thread::sleep(
             Duration::from_millis(100).min(deadline.saturating_duration_since(Instant::now())),
         );
+    }
+}
+
+impl ProcessWatches<'_> {
+    fn states(&mut self) -> io::Result<Vec<(ProcessRole, u32, ProcessState)>> {
+        self.0
+            .iter_mut()
+            .map(|process| {
+                Ok((
+                    process.role,
+                    process.pid,
+                    if process.watch.is_alive()? {
+                        ProcessState::Alive
+                    } else {
+                        ProcessState::Exited
+                    },
+                ))
+            })
+            .collect()
+    }
+}
+
+fn format_process_states(states: &[(ProcessRole, u32, ProcessState)]) -> String {
+    if states.is_empty() {
+        return "captured processes none".into();
+    }
+    states
+        .iter()
+        .map(|(role, pid, state)| format!("{} PID {pid} {state}", role.label()))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+fn role_alive(states: &[(ProcessRole, u32, ProcessState)], role: ProcessRole) -> bool {
+    states
+        .iter()
+        .any(|(process_role, _, state)| *process_role == role && *state == ProcessState::Alive)
+}
+
+fn process_required_for_completion(role: ProcessRole, pid: u32) -> bool {
+    #[cfg(target_os = "macos")]
+    if role == ProcessRole::CapturedParent {
+        if pid == 1 {
+            // QEMU is reparented to launchd after EmuTrim exits. PID 1 is not
+            // an instance-owned process and cannot be a meaningful condition.
+            return false;
+        }
+        if pid == std::process::id() {
+            // Integrated reset calls stop in the launcher's process; waiting
+            // for that caller to exit would make stop completion impossible.
+            return false;
+        }
+    }
+    let _ = (role, pid);
+    true
+}
+
+fn format_pid_list(pids: &[u32]) -> String {
+    if pids.is_empty() {
+        "none".into()
+    } else {
+        pids.iter()
+            .map(u32::to_string)
+            .collect::<Vec<_>>()
+            .join(",")
+    }
+}
+
+impl ProcessRole {
+    fn label(self) -> &'static str {
+        match self {
+            Self::ConsoleOwner => "console-owner",
+            Self::CapturedParent => "captured-parent",
+            Self::ShutdownHelper => "shutdown-helper",
+        }
     }
 }
 
@@ -563,8 +663,138 @@ mod tests {
     fn process_watches(ops: &FakeOps, pid: u32) -> ProcessWatches<'_> {
         ProcessWatches(vec![WatchedProcess {
             pid,
+            role: ProcessRole::ConsoleOwner,
             watch: Box::new(FakeProcessLiveness { ops, pid }),
         }])
+    }
+
+    #[test]
+    fn timeout_diagnostics_classify_owner_parent_helpers_listener_and_adb() {
+        let ops = FakeOps {
+            process_states: RefCell::new([false].into()),
+            parent_process_states: RefCell::new([true].into()),
+            ..Default::default()
+        };
+        ops.kills.borrow_mut().push(5554);
+        owners(&ops, 5554, [None]);
+        let mut processes = ProcessWatches(vec![
+            WatchedProcess {
+                pid: 42,
+                role: ProcessRole::ConsoleOwner,
+                watch: Box::new(FakeProcessLiveness { ops: &ops, pid: 42 }),
+            },
+            WatchedProcess {
+                pid: 84,
+                role: ProcessRole::CapturedParent,
+                watch: Box::new(FakeProcessLiveness { ops: &ops, pid: 84 }),
+            },
+        ]);
+        let error = wait_until_stopped(
+            5554,
+            "emulator-5554",
+            42,
+            Instant::now(),
+            &ops,
+            &mut processes,
+        )
+        .unwrap_err();
+        let message = error.to_string();
+        assert!(message.contains("console-owner PID 42 exited"), "{message}");
+        assert!(
+            message.contains("captured-parent PID 84 alive"),
+            "{message}"
+        );
+        assert!(message.contains("console listener absent"), "{message}");
+        assert!(message.contains("exact ADB transport absent"), "{message}");
+        assert!(message.contains("helper enumeration clear"), "{message}");
+        assert!(message.contains("shutdown helper PIDs none"), "{message}");
+    }
+
+    #[test]
+    fn role_liveness_is_separate_and_diagnostics_do_not_change_completion_policy() {
+        let states = [
+            (ProcessRole::ConsoleOwner, 42, ProcessState::Exited),
+            (ProcessRole::CapturedParent, 84, ProcessState::Alive),
+            (ProcessRole::ShutdownHelper, 88, ProcessState::Exited),
+        ];
+        assert!(!role_alive(&states, ProcessRole::ConsoleOwner));
+        assert!(role_alive(&states, ProcessRole::CapturedParent));
+        assert!(!role_alive(&states, ProcessRole::ShutdownHelper));
+        assert!(format_process_states(&states).contains("captured-parent PID 84 alive"));
+    }
+
+    #[test]
+    fn macos_reparented_qemu_does_not_wait_for_launchd_to_exit() {
+        let ops = FakeOps {
+            process_states: RefCell::new([false].into()),
+            parent_process_states: RefCell::new(std::iter::repeat_n(true, 20).collect()),
+            ..Default::default()
+        };
+        ops.kills.borrow_mut().push(5554);
+        owners(&ops, 5554, [None]);
+        let mut processes = ProcessWatches(vec![
+            WatchedProcess {
+                pid: 42,
+                role: ProcessRole::ConsoleOwner,
+                watch: Box::new(FakeProcessLiveness { ops: &ops, pid: 42 }),
+            },
+            WatchedProcess {
+                pid: 1,
+                role: ProcessRole::CapturedParent,
+                watch: Box::new(FakeProcessLiveness { ops: &ops, pid: 1 }),
+            },
+        ]);
+        let result = wait_until_stopped(
+            5554,
+            "emulator-5554",
+            42,
+            Instant::now() + Duration::from_secs(3),
+            &ops,
+            &mut processes,
+        );
+        #[cfg(target_os = "macos")]
+        assert!(result.is_ok(), "{result:?}");
+        #[cfg(not(target_os = "macos"))]
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::TimedOut);
+    }
+
+    #[test]
+    fn parent_completion_exemption_is_limited_to_macos_system_or_caller_parent() {
+        let current_pid = std::process::id();
+        #[cfg(target_os = "macos")]
+        {
+            assert!(!process_required_for_completion(
+                ProcessRole::CapturedParent,
+                1
+            ));
+            assert!(!process_required_for_completion(
+                ProcessRole::CapturedParent,
+                current_pid
+            ));
+            assert!(process_required_for_completion(
+                ProcessRole::CapturedParent,
+                84
+            ));
+            assert!(process_required_for_completion(
+                ProcessRole::ConsoleOwner,
+                1
+            ));
+            assert!(process_required_for_completion(
+                ProcessRole::ShutdownHelper,
+                1
+            ));
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            assert!(process_required_for_completion(
+                ProcessRole::CapturedParent,
+                1
+            ));
+            assert!(process_required_for_completion(
+                ProcessRole::CapturedParent,
+                current_pid
+            ));
+        }
     }
 
     fn owners(ops: &FakeOps, port: u16, sequence: impl IntoIterator<Item = Option<u32>>) {
@@ -733,6 +963,7 @@ mod tests {
         owners(&ops, 5554, [None]);
         let mut processes = ProcessWatches(vec![WatchedProcess {
             pid: 42,
+            role: ProcessRole::ConsoleOwner,
             watch: Box::new(FakeProcessLiveness { ops: &ops, pid: 42 }),
         }]);
         let started = Instant::now();

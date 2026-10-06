@@ -55,3 +55,18 @@ fn unknown_future_schema_fails_closed() {
     value["schema_version"] = serde_json::json!(2);
     assert!(Record::parse(&serde_json::to_vec(&value).unwrap(), 5554).is_err());
 }
+
+#[test]
+fn supported_port_range_has_exact_even_console_boundaries() {
+    use super::{valid_port, CONSOLE_PORT_COUNT, FIRST_CONSOLE_PORT, LAST_CONSOLE_PORT};
+    let ports: Vec<_> = (FIRST_CONSOLE_PORT..=LAST_CONSOLE_PORT)
+        .step_by(2)
+        .collect();
+    assert_eq!(ports.len(), CONSOLE_PORT_COUNT);
+    assert_eq!(ports.first(), Some(&5554));
+    assert_eq!(ports.last(), Some(&5682));
+    assert!(valid_port(5554));
+    assert!(valid_port(5682));
+    assert!(!valid_port(5555));
+    assert!(!valid_port(5684));
+}
