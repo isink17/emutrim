@@ -1,0 +1,47 @@
+name: npm release
+
+on:
+  push:
+    tags: ['v*']
+
+concurrency:
+  group: npm-release-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  publish:
+    name: Publish verified npm package
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          registry-url: https://registry.npmjs.org
+          package-manager-cache: false
+      - name: Verify tag, package version, and native binaries
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          version="${TAG#v}"
+          cargo_version="$(cargo metadata --no-deps --format-version 1 | ruby -rjson -e 'puts JSON.parse(STDIN.read)["packages"][0]["version"]')"
+          npm_version="$(node -p "require('./npm/package.json').version")"
+          test "$version" = "$cargo_version" && test "$version" = "$npm_version"
+          file npm/vendor/emutrim | rg -q 'Mach-O 64-bit executable arm64'
+          file npm/vendor/emutrim.exe | rg -q 'PE32\+ executable.*x86-64'
+      - name: Test and pack
+        run: |
+          npm --prefix npm test
+          npm pack ./npm --pack-destination "$RUNNER_TEMP"
+      - name: Publish public package with npm trusted publishing
+        if: ${{ vars.NPM_PUBLISH_ENABLED == 'true' }}
+        run: npm publish --provenance --access public "$RUNNER_TEMP"/*.tgz
+      - name: Keep publishing disabled until owner setup
+        if: ${{ vars.NPM_PUBLISH_ENABLED != 'true' }}
+        run: echo "Package checks passed; npm publication is disabled."
