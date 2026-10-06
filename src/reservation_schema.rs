@@ -1,11 +1,9 @@
 use serde::{Deserialize, Serialize};
-#[cfg(any(test, all(target_os = "macos", target_arch = "aarch64")))]
 use std::io;
 use std::path::PathBuf;
 
 pub(crate) const FIRST_CONSOLE_PORT: u16 = 5554;
 pub(crate) const LAST_CONSOLE_PORT: u16 = 5682;
-#[cfg(any(test, all(target_os = "macos", target_arch = "aarch64")))]
 pub(crate) const CONSOLE_PORT_COUNT: usize = 65;
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -37,7 +35,6 @@ pub(crate) struct Record {
     pub state: State,
 }
 
-#[cfg(any(test, all(target_os = "macos", target_arch = "aarch64")))]
 fn invalid(message: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message)
 }
@@ -46,7 +43,6 @@ pub(crate) fn valid_port(port: u16) -> bool {
     (FIRST_CONSOLE_PORT..=LAST_CONSOLE_PORT).contains(&port) && port.is_multiple_of(2)
 }
 
-#[cfg(any(test, all(target_os = "macos", target_arch = "aarch64")))]
 impl Record {
     pub(crate) fn parse(bytes: &[u8], port: u16) -> io::Result<Self> {
         if bytes.len() > 16 * 1024 {
