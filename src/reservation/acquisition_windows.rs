@@ -969,6 +969,7 @@ pub(crate) fn inspect() -> io::Result<Vec<crate::reservation::ReservationInfo>> 
     Ok(result)
 }
 
+#[cfg(test)]
 pub(crate) fn inspect_at(root: &Path) -> io::Result<Vec<crate::reservation::ReservationInfo>> {
     let user = NativeUser::current()?;
     inspect_at_with_user(root, &user)
