@@ -269,8 +269,29 @@ impl HoldingHelper {
             .unwrap();
         let output = child.stdout.take().unwrap();
         let mut reader = BufReader::new(output);
-        let mut ready = String::new();
-        reader.read_line(&mut ready).unwrap();
+        let (sender, receiver) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let mut ready = String::new();
+            let result = reader.read_line(&mut ready).map(|_| ready);
+            let _ = sender.send(result);
+        });
+        let ready = match receiver.recv_timeout(std::time::Duration::from_secs(15)) {
+            Ok(Ok(ready)) => ready,
+            Ok(Err(error)) => panic!("reading lock helper output: {error}"),
+            Err(error) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                let mut stderr = String::new();
+                if let Some(mut pipe) = child.stderr.take() {
+                    use std::io::Read;
+                    let _ = pipe.read_to_string(&mut stderr);
+                }
+                panic!(
+                    "lock helper timed out on {}: {error}; stderr={stderr}",
+                    fixture.0.display()
+                );
+            }
+        };
         if ready.trim() != "LOCKED" {
             let mut stderr = String::new();
             if let Some(mut pipe) = child.stderr.take() {
@@ -324,14 +345,17 @@ fn lock_helper() {
     let port: u16 = std::env::var("ET22_HELPER_PORT").unwrap().parse().unwrap();
     let mode = std::env::var("ET22_HELPER_MODE").unwrap();
     let root = PathBuf::from(root);
+    eprintln!("lock helper opening namespace {}", root.display());
     let namespace = Namespace::open(&root)
         .unwrap_or_else(|error| panic!("helper opening namespace {}: {error}", root.display()));
+    eprintln!("lock helper opened namespace {}", root.display());
     let avd = AvdIdentity {
         name: "TestAvd".into(),
         path: PathBuf::from("C:\\TestAvd.avd"),
     };
     if mode == "hold" {
         let _reservation = namespace.acquire(port, avd).unwrap();
+        eprintln!("lock helper acquired pair {port}");
         println!("LOCKED");
         std::io::stdout().flush().unwrap();
         let mut command = String::new();

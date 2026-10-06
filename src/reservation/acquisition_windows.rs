@@ -40,6 +40,7 @@ const CONTAINER_INHERIT_ACE: u8 = 0x02;
 const GENERIC_ACCESS_MASK: u32 = 0xF000_0000;
 const FILE_ALL_ACCESS: u32 = 0x001F_01FF;
 const LOCKFILE_FAIL_IMMEDIATELY: u32 = 1;
+const LOCKFILE_EXCLUSIVE_LOCK: u32 = 2;
 const RESERVATION_LOCK_OFFSET: u32 = 16 * 1024;
 const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
 const INVALID_FILE_ATTRIBUTES: u32 = u32::MAX;
@@ -1120,7 +1121,7 @@ impl Namespace {
         if unsafe {
             LockFileEx(
                 file.as_raw_handle().cast(),
-                LOCKFILE_FAIL_IMMEDIATELY,
+                LOCKFILE_FAIL_IMMEDIATELY | LOCKFILE_EXCLUSIVE_LOCK,
                 0,
                 1,
                 0,
