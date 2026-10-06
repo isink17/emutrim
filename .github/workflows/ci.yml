@@ -35,5 +35,12 @@ jobs:
             cargo test --locked reservation_acquisition::windows::tests:: -- --nocapture
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           }
+      - name: Repeat native Windows persistent Job tests
+        if: runner.os == 'Windows'
+        run: |
+          for ($attempt = 1; $attempt -le 5; $attempt++) {
+            cargo test --locked platform::windows::tests::persistent_named_job -- --nocapture
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
       - run: cargo clippy --locked --all-targets --all-features -- -D warnings
       - run: cargo build --release --locked
