@@ -75,7 +75,7 @@ explicit fail-closed error. Windows remains on its existing allocation path;
 ET-22 still owns Windows qualification.
 
 Implementation status: integration is implemented and lifecycle/acquisition
-synthetic checks pass (236 tests total after stop-diagnostic coverage). A disposable managed macOS AVD reached
+synthetic checks pass (237 tests total after stop-diagnostic and spawn-error coverage). A disposable managed macOS AVD reached
 `VERIFIED_ACTIVE`; subsequent launches quarantined prior pairs. The authenticated
 stop command timed out after 30 seconds, although follow-up checks found the
 exact ADB transport and managed QEMU process absent. Its reservation remains
@@ -97,6 +97,13 @@ The acceptance AVD remains provisioned, but a new run was not attempted because
 the shared ADB server also has the unrelated Android Studio `Pixel_7` attached;
 the lifecycle API has no isolated ADB server option. No stop signal was sent to
 that instance. Stop completion remains distinct from reservation retirement.
+
+The first exact-head carrier run exposed a strict Clippy failure on Windows and
+Linux: intent/spawn error payloads were only matched with wildcards in the
+shared state-order test, so those platform test builds reported them as unread.
+The intent test now reads and asserts the persisted-intent error, and a focused
+test reads and asserts the spawn error; this preserves both original errors
+without lint allowances.
 
 ## Deferred boundary: retirement and reconciliation
 
