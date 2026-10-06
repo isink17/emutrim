@@ -256,16 +256,32 @@ struct HoldingHelper {
 
 impl HoldingHelper {
     fn start(fixture: &Fixture) -> Self {
+        assert!(
+            fixture.0.is_dir(),
+            "lock fixture disappeared before helper start: {}",
+            fixture.0.display()
+        );
         let mut child = helper_args(&fixture.0, 5554, "hold")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
             .spawn()
             .unwrap();
         let output = child.stdout.take().unwrap();
         let mut reader = BufReader::new(output);
         let mut ready = String::new();
         reader.read_line(&mut ready).unwrap();
-        assert_eq!(ready.trim(), "LOCKED");
+        if ready.trim() != "LOCKED" {
+            let mut stderr = String::new();
+            if let Some(mut pipe) = child.stderr.take() {
+                use std::io::Read;
+                let _ = pipe.read_to_string(&mut stderr);
+            }
+            panic!(
+                "lock helper did not acquire {}: stdout={ready:?} stderr={stderr}",
+                fixture.0.display()
+            );
+        }
         Self {
             input: child.stdin.take().unwrap(),
             child,
