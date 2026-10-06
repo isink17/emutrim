@@ -34,7 +34,7 @@ jobs:
           Copy-Item target/release/emutrim.exe, README.md, LICENSE, THIRD_PARTY_NOTICES.md -Destination dist
           Compress-Archive -Path dist/emutrim.exe, dist/README.md, dist/LICENSE, dist/THIRD_PARTY_NOTICES.md -DestinationPath "$name.zip"
           $hash = (Get-FileHash "$name.zip" -Algorithm SHA256).Hash.ToLowerInvariant()
-          "$hash  $name.zip" | Set-Content "$name.zip.sha256"
+          [System.IO.File]::WriteAllText("$name.zip.sha256", "$hash  $name.zip`n", [System.Text.Encoding]::ASCII)
       - uses: actions/upload-artifact@v4
         with:
           name: windows-release
@@ -110,7 +110,8 @@ jobs:
           if release_json="$(gh release view "$tag" --json tagName,isDraft,isPrerelease,assets 2>/dev/null)"; then
             verify_release "$release_json"
             gh release upload "$tag" dist/* --clobber
-            echo "Release $tag already exists with expected assets; verified and refreshed from this run."
+            verify_release "$(gh release view "$tag" --json tagName,isDraft,isPrerelease,assets)"
+            echo "Release $tag assets verified and refreshed from this run."
             exit 0
           fi
 
@@ -130,12 +131,15 @@ jobs:
           if gh release create "$tag" dist/* \
             --title "EmuTrim $version" \
             --notes-file "$notes_file"; then
+            verify_release "$(gh release view "$tag" --json tagName,isDraft,isPrerelease,assets)"
             exit 0
           fi
 
           echo "Release creation failed; checking whether a concurrent publisher completed it." >&2
           release_json="$(gh release view "$tag" --json tagName,isDraft,isPrerelease,assets)"
           verify_release "$release_json"
+          gh release upload "$tag" dist/* --clobber
+          verify_release "$(gh release view "$tag" --json tagName,isDraft,isPrerelease,assets)"
 
   npm-package:
     name: Assemble and optionally publish npm package
@@ -171,27 +175,7 @@ jobs:
           npm_version="$(node -p "require('./npm/package.json').version")"
           test "$version" = "$cargo_version" && test "$version" = "$npm_version"
 
-          win="emutrim-v${version}-windows-x86_64.zip"
-          mac="emutrim-v${version}-macos-arm64.tar.gz"
-          test "$(find "$ARTIFACTS" -maxdepth 1 -type f | wc -l)" -eq 4
-          for archive in "$win" "$mac"; do
-            test -f "$ARTIFACTS/$archive"
-            test -f "$ARTIFACTS/$archive.sha256"
-            read -r expected_sum sidecar_name < "$ARTIFACTS/$archive.sha256"
-            [[ "$expected_sum" =~ ^[[:xdigit:]]{64}$ ]]
-            test "$sidecar_name" = "$archive"
-            (cd "$ARTIFACTS" && sha256sum --check "$archive.sha256")
-          done
-
-          win_entries="$(unzip -Z1 "$ARTIFACTS/$win" | sort)"
-          test "$win_entries" = $'LICENSE\nREADME.md\nTHIRD_PARTY_NOTICES.md\nemutrim.exe'
-          mac_entries="$(tar -tzf "$ARTIFACTS/$mac" | sort)"
-          test "$mac_entries" = $'LICENSE\nREADME.md\nTHIRD_PARTY_NOTICES.md\nemutrim'
-          mkdir -p "$RUNNER_TEMP/npm-stage"
-          unzip -p "$ARTIFACTS/$win" emutrim.exe > "$RUNNER_TEMP/npm-stage/emutrim.exe"
-          tar -xOzf "$ARTIFACTS/$mac" emutrim > "$RUNNER_TEMP/npm-stage/emutrim"
-          install -m 755 "$RUNNER_TEMP/npm-stage/emutrim" npm/vendor/emutrim
-          install -m 755 "$RUNNER_TEMP/npm-stage/emutrim.exe" npm/vendor/emutrim.exe
+          bash .github/scripts/stage-npm-release-artifacts.sh "$ARTIFACTS" "$version" npm/vendor "$RUNNER_TEMP/npm-stage"
       - name: Test and pack verified package
         run: |
           npm --prefix npm test

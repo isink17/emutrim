@@ -2,15 +2,19 @@ name: npm package
 
 on:
   pull_request:
-    branches: [master]
+    branches:
+      - master
+      - 'release/**'
     paths:
       - 'npm/**'
       - '.github/workflows/npm-package.yml'
+      - '.github/scripts/**'
   push:
     branches: [master]
     paths:
       - 'npm/**'
       - '.github/workflows/npm-package.yml'
+      - '.github/scripts/**'
 
 permissions:
   contents: read
@@ -28,6 +32,9 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 22
+      - name: Test release artifact verification
+        if: runner.os == 'Linux'
+        run: bash .github/scripts/test-stage-npm-release-artifacts.sh
       - name: Validate package version
         run: node npm/test/check-version.js
       - name: Test platform launcher
