@@ -25,7 +25,6 @@ const FILE_SHARE_READ: u32 = 1;
 const FILE_SHARE_WRITE: u32 = 2;
 const FILE_SHARE_DELETE: u32 = 4;
 const OPEN_EXISTING: u32 = 3;
-const FILE_FLAG_OVERLAPPED: u32 = 0x4000_0000;
 const GENERIC_READ: u32 = 0x8000_0000;
 const GENERIC_WRITE: u32 = 0x4000_0000;
 const WRITE_DAC: u32 = 0x0004_0000;
@@ -631,7 +630,7 @@ fn reservation_file(path: &Path) -> io::Result<File> {
             FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
             ptr::null_mut(),
             OPEN_EXISTING,
-            FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_OVERLAPPED,
+            FILE_FLAG_OPEN_REPARSE_POINT,
             ptr::null_mut(),
         )
     };
@@ -827,11 +826,16 @@ fn local_app_data_parent_invariant(file: &File, current: &NativeUser) -> io::Res
         return Err(os_error(error));
     }
     let result = (|| {
-        if owner.is_null()
-            || unsafe { IsValidSid(owner) } == 0
-            || unsafe { EqualSid(owner, current.sid.as_ptr().cast_mut().cast()) } == 0
-        {
-            return Err(invalid("LocalAppData owner is not the current token user"));
+        if owner.is_null() || unsafe { IsValidSid(owner) } == 0 {
+            return Err(invalid("LocalAppData has an invalid owner SID"));
+        }
+        const BUILTIN_ADMINS_SID: [u8; 16] = [1, 2, 0, 0, 0, 0, 0, 5, 32, 0, 0, 0, 0x20, 2, 0, 0];
+        let owner_is_user = unsafe { EqualSid(owner, current.sid.as_ptr().cast_mut().cast()) } != 0;
+        let owner_is_admins = unsafe { GetLengthSid(owner) } as usize == BUILTIN_ADMINS_SID.len()
+            && unsafe { std::slice::from_raw_parts(owner.cast::<u8>(), BUILTIN_ADMINS_SID.len()) }
+                == BUILTIN_ADMINS_SID;
+        if !owner_is_user && !owner_is_admins {
+            return Err(invalid("LocalAppData owner is not a trusted principal"));
         }
         if dacl.is_null() {
             return Err(invalid("LocalAppData has a null DACL"));
@@ -864,7 +868,6 @@ fn local_app_data_parent_invariant(file: &File, current: &NativeUser) -> io::Res
             | 0x0001_0000 // DELETE
             | 0x0004_0000 // WRITE_DAC
             | 0x0008_0000; // WRITE_OWNER
-        const BUILTIN_ADMINS_SID: [u8; 16] = [1, 2, 0, 0, 0, 0, 0, 5, 32, 0, 0, 0, 0x20, 2, 0, 0];
         const LOCAL_SYSTEM_SID: [u8; 12] = [1, 1, 0, 0, 0, 0, 0, 5, 18, 0, 0, 0];
         for index in 0..info.ace_count {
             let mut ace = ptr::null_mut();
@@ -1094,8 +1097,10 @@ impl Namespace {
         }
         self.check_namespace()?;
         let path = self.root.join(format!("{port}.lock"));
-        let mut file = reservation_file(&path)?;
-        security_invariant(&file, &self.user)?;
+        let mut file =
+            reservation_file(&path).map_err(|error| context(error, "open pair lock file"))?;
+        security_invariant(&file, &self.user)
+            .map_err(|error| context(error, "validate pair lock security"))?;
         let identity = self.manifest.pairs[usize::from((port - FIRST_CONSOLE_PORT) / 2)];
         if file_id(&file)? != identity {
             return Err(invalid("registered reservation file was replaced"));
@@ -1126,10 +1131,14 @@ impl Namespace {
                     "port pair reserved by cooperating process",
                 ))
             } else {
-                Err(error)
+                Err(context(error, "LockFileEx pair lock"))
             };
         }
-        let previous = Record::parse(&bounded_read(&mut file, 16 * 1024)?, port)?;
+        let previous = Record::parse(
+            &bounded_read(&mut file, 16 * 1024)
+                .map_err(|error| context(error, "read pair record after lock"))?,
+            port,
+        )?;
         let mut reservation = Reservation {
             namespace: self,
             file,
