@@ -1,13 +1,10 @@
-use super::{
-    native_namespace_path, security_invariant, set_private_dacl, Namespace, NativeUser,
-    SE_DACL_PROTECTED,
-};
+use super::{native_namespace_path, security_invariant, Namespace, NativeUser, SE_DACL_PROTECTED};
 use crate::reservation_schema::{
     AvdIdentity, Record, State, CONSOLE_PORT_COUNT, FIRST_CONSOLE_PORT,
 };
 use std::fs;
-use std::fs::OpenOptions;
 use std::io::{BufRead, BufReader, Write};
+use std::os::windows::io::FromRawHandle;
 use std::path::PathBuf;
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -53,20 +50,38 @@ fn private_dacl_is_protected_for_directories_and_files() {
     let fixture = Fixture::new();
     let user = NativeUser::current().unwrap();
     let dir = fixture.0.join("secured");
-    fs::create_dir(&dir).unwrap();
+    let mut security = super::PrivateSecurity::new(&user, true).unwrap();
+    let wide: Vec<u16> = std::os::windows::ffi::OsStrExt::encode_wide(dir.as_os_str())
+        .chain(Some(0))
+        .collect();
+    assert_ne!(
+        unsafe { super::CreateDirectoryW(wide.as_ptr(), security.attributes()) },
+        0
+    );
+    drop(security);
     let directory = super::open_directory(&dir, true).unwrap();
-    set_private_dacl(&directory, &user).unwrap();
     assert_descriptor_protected(&directory, &user);
     drop(directory);
 
     let path = fixture.0.join("secured.lock");
-    let file = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create_new(true)
-        .open(path)
-        .unwrap();
-    set_private_dacl(&file, &user).unwrap();
+    let mut security = super::PrivateSecurity::new(&user, false).unwrap();
+    let wide: Vec<u16> = std::os::windows::ffi::OsStrExt::encode_wide(path.as_os_str())
+        .chain(Some(0))
+        .collect();
+    let handle = unsafe {
+        super::CreateFileW(
+            wide.as_ptr(),
+            super::GENERIC_READ | super::GENERIC_WRITE | super::WRITE_DAC,
+            super::FILE_SHARE_READ | super::FILE_SHARE_WRITE | super::FILE_SHARE_DELETE,
+            security.attributes().cast(),
+            1,
+            super::FILE_FLAG_OPEN_REPARSE_POINT,
+            std::ptr::null_mut(),
+        )
+    };
+    assert_ne!(handle, -1isize as super::Handle);
+    drop(security);
+    let file = unsafe { std::fs::File::from_raw_handle(handle.cast()) };
     assert_descriptor_protected(&file, &user);
 }
 

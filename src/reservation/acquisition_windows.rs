@@ -149,6 +149,14 @@ unsafe extern "system" {
         dacl: *mut c_void,
         sacl: *mut c_void,
     ) -> u32;
+    fn InitializeSecurityDescriptor(descriptor: *mut c_void, revision: u32) -> i32;
+    fn SetSecurityDescriptorDacl(
+        descriptor: *mut c_void,
+        present: i32,
+        dacl: *mut c_void,
+        defaulted: i32,
+    ) -> i32;
+    fn SetSecurityDescriptorControl(descriptor: *mut c_void, control: u16, set: u16) -> i32;
     fn EqualSid(first: Sid, second: Sid) -> i32;
     fn GetAclInformation(acl: *mut c_void, info: *mut c_void, size: u32, class: u32) -> i32;
     fn GetSecurityDescriptorControl(
@@ -205,6 +213,147 @@ unsafe extern "system" {
         flags: u32,
         template: Handle,
     ) -> Handle;
+    fn CreateDirectoryW(path: *const u16, security: *mut SecurityAttributes) -> i32;
+}
+
+#[repr(C)]
+struct SecurityAttributes {
+    length: u32,
+    descriptor: *mut c_void,
+    inherit_handle: i32,
+}
+
+#[repr(C)]
+struct AbsoluteSecurityDescriptor {
+    revision: u8,
+    sbz1: u8,
+    control: u16,
+    owner: Sid,
+    group: Sid,
+    sacl: *mut c_void,
+    dacl: *mut c_void,
+}
+
+struct PrivateSecurity {
+    acl: Vec<u64>,
+    descriptor: AbsoluteSecurityDescriptor,
+    attributes: SecurityAttributes,
+}
+
+impl PrivateSecurity {
+    fn new(user: &NativeUser, directory: bool) -> io::Result<Self> {
+        const ACL_REVISION: u8 = 2;
+        #[repr(C)]
+        struct AceHeader {
+            kind: u8,
+            flags: u8,
+            size: u16,
+        }
+        #[repr(C)]
+        struct AllowedAce {
+            header: AceHeader,
+            mask: u32,
+            sid_start: u32,
+        }
+        #[repr(C)]
+        struct AclHeader {
+            revision: u8,
+            sbz1: u8,
+            size: u16,
+            ace_count: u16,
+            sbz2: u16,
+        }
+        #[link(name = "advapi32")]
+        unsafe extern "system" {
+            fn InitializeAcl(acl: *mut c_void, length: u32, revision: u32) -> i32;
+            fn AddAccessAllowedAceEx(
+                acl: *mut c_void,
+                revision: u32,
+                flags: u32,
+                access: u32,
+                sid: Sid,
+            ) -> i32;
+        }
+        let ace_size = size_of::<AllowedAce>() - size_of::<u32>() + user.sid.len();
+        let acl_size = size_of::<AclHeader>() + ace_size;
+        if acl_size > u16::MAX as usize {
+            return Err(invalid("user SID ACL is too large"));
+        }
+        let mut acl = vec![0u64; acl_size.div_ceil(size_of::<u64>())];
+        let acl_ptr = acl.as_mut_ptr().cast::<c_void>();
+        if unsafe { InitializeAcl(acl_ptr, acl_size as u32, ACL_REVISION as u32) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let flags = if directory {
+            (OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE) as u32
+        } else {
+            0
+        };
+        if unsafe {
+            AddAccessAllowedAceEx(
+                acl_ptr,
+                ACL_REVISION as u32,
+                flags,
+                FILE_ALL_ACCESS,
+                user.sid.as_ptr().cast_mut().cast(),
+            )
+        } == 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        let mut descriptor = AbsoluteSecurityDescriptor {
+            revision: 0,
+            sbz1: 0,
+            control: 0,
+            owner: ptr::null_mut(),
+            group: ptr::null_mut(),
+            sacl: ptr::null_mut(),
+            dacl: ptr::null_mut(),
+        };
+        if unsafe {
+            InitializeSecurityDescriptor(
+                (&mut descriptor as *mut AbsoluteSecurityDescriptor).cast(),
+                1,
+            )
+        } == 0
+            || unsafe {
+                SetSecurityDescriptorDacl(
+                    (&mut descriptor as *mut AbsoluteSecurityDescriptor).cast(),
+                    1,
+                    acl_ptr,
+                    0,
+                )
+            } == 0
+            || unsafe {
+                SetSecurityDescriptorControl(
+                    (&mut descriptor as *mut AbsoluteSecurityDescriptor).cast(),
+                    SE_DACL_PROTECTED,
+                    SE_DACL_PROTECTED,
+                )
+            } == 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        let attributes = SecurityAttributes {
+            length: size_of::<SecurityAttributes>() as u32,
+            descriptor: (&mut descriptor as *mut AbsoluteSecurityDescriptor).cast(),
+            inherit_handle: 0,
+        };
+        // Keep the descriptor's DACL allocation alive with this value. Moving the struct
+        // does not move either heap allocation, and callers create synchronously.
+        Ok(Self {
+            acl,
+            descriptor,
+            attributes,
+        })
+    }
+
+    fn attributes(&mut self) -> *mut SecurityAttributes {
+        self.attributes.descriptor =
+            (&mut self.descriptor as *mut AbsoluteSecurityDescriptor).cast();
+        self.descriptor.dacl = self.acl.as_mut_ptr().cast();
+        &mut self.attributes
+    }
 }
 
 fn os_error(code: u32) -> io::Error {
