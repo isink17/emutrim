@@ -75,13 +75,28 @@ explicit fail-closed error. Windows remains on its existing allocation path;
 ET-22 still owns Windows qualification.
 
 Implementation status: integration is implemented and lifecycle/acquisition
-synthetic checks pass (234 tests total). A disposable managed macOS AVD reached
+synthetic checks pass (236 tests total after stop-diagnostic coverage). A disposable managed macOS AVD reached
 `VERIFIED_ACTIVE`; subsequent launches quarantined prior pairs. The authenticated
 stop command timed out after 30 seconds, although follow-up checks found the
 exact ADB transport and managed QEMU process absent. Its reservation remains
 `VERIFIED_ACTIVE`. Record this stop result for review; it does not enable
 retirement. ET-12 remains open and ET-13 remains blocked pending acceptance of
 runtime evidence. No automatic retirement or reuse is implemented.
+
+Stop-timeout follow-up (2026-10-06): the prior implementation's timeout text
+reported only `original process still alive/exited`, conflating the authenticated
+console owner with its captured immediate parent and any captured shutdown
+helpers. The previous runtime evidence did not preserve the PIDs or a stop
+timeline, so it cannot establish which process condition remained unsatisfied.
+The process-watch model now records console-owner, captured-parent, and
+shutdown-helper roles and reports each PID/state separately, alongside current
+helper enumeration, console listener, and exact ADB state. A synthetic fixture
+confirms the suspected owner-exited/parent-alive shape is diagnosed and still
+times out. No completion-policy change is justified without runtime evidence.
+The acceptance AVD remains provisioned, but a new run was not attempted because
+the shared ADB server also has the unrelated Android Studio `Pixel_7` attached;
+the lifecycle API has no isolated ADB server option. No stop signal was sent to
+that instance. Stop completion remains distinct from reservation retirement.
 
 ## Deferred boundary: retirement and reconciliation
 
