@@ -142,9 +142,10 @@ fn post_intent_record_is_never_reclaimed_after_lock_release() {
 fn reparse_root_is_rejected_when_symlink_creation_is_available() {
     let fixture = Fixture::new();
     let target = Fixture::new();
-    fs::create_dir(&target.0).unwrap();
-    if std::os::windows::fs::symlink_dir(&target.0, &fixture.0).is_ok() {
-        assert!(Namespace::open(&fixture.0).is_err());
+    let link = fixture.0.with_extension("junction");
+    if std::os::windows::fs::symlink_dir(&target.0, &link).is_ok() {
+        assert!(Namespace::open(&link).is_err());
+        let _ = fs::remove_dir(&link);
     }
 }
 

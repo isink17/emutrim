@@ -533,7 +533,7 @@ fn security_invariant(file: &File, current: &NativeUser) -> io::Result<()> {
         if unsafe { GetSecurityDescriptorControl(descriptor, &mut control, &mut revision) } == 0 {
             return Err(io::Error::last_os_error());
         }
-        if control & 0x1000 == 0 {
+        if control & 0x1000 != 0 {
             return Err(invalid(&format!(
                 "reservation DACL is not protected from inheritance (control={control:#06x})"
             )));
