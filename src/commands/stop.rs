@@ -4,8 +4,6 @@ use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::thread;
 use std::time::{Duration, Instant};
 
-const FIRST_PORT: u16 = 5554;
-const LAST_PORT: u16 = 5682;
 const STOP_TIMEOUT: Duration = Duration::from_secs(30);
 
 trait ProcessLiveness {
@@ -151,7 +149,10 @@ fn stop_target(target: &str, ops: &impl StopOps, timeout: Duration) -> io::Resul
         vec![(port, owner, name)]
     } else {
         let mut matches = Vec::new();
-        for port in (FIRST_PORT..=LAST_PORT).step_by(2) {
+        for port in (crate::reservation_schema::FIRST_CONSOLE_PORT
+            ..=crate::reservation_schema::LAST_CONSOLE_PORT)
+            .step_by(2)
+        {
             let Some(owner) = ops.console_owner_pid(port)? else {
                 continue;
             };
