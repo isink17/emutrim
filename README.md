@@ -183,6 +183,24 @@ CI runs formatting, tests, Clippy, and release builds on Windows, macOS, and Lin
 
 Measured Windows idle results did **not** show RAM savings. They showed a modest lower idle CPU signal in the tested setup. A small single-host startup comparison does not establish a general version advantage. These measurements make no general performance claim, and no macOS benchmark is claimed. See [benchmark methodology and results](docs/BENCHMARKS.md).
 
+## AI coding agents
+
+EmuTrim skills use the open [Agent Skills format](https://agentskills.io/specification). Current clients with documented support include Codex, Cursor, Kimi Code, and GitHub Copilot. Claude Code supports Agent Skills too, but uses `.claude/skills/` for project skills.
+
+When working on EmuTrim, the repository's `.agents/skills/` directory contains five development skills for contributors. Codex, Cursor, Kimi Code, and GitHub Copilot discover them directly after cloning. For Claude Code, use the compatible installer to target its directory:
+
+```sh
+npx skills add isink17/emutrim --skill emutrim-core --agent claude-code
+```
+
+When using EmuTrim in an Android project, install the separate `emutrim-cli` consumer skill:
+
+```sh
+npx skills add isink17/emutrim --skill emutrim-cli
+```
+
+The installer selects a supported agent interactively; use `--global` for user-level installation. Review a skill before installing it globally because agent instructions can influence commands run with your permissions.
+
 ## Build and test
 
 ```sh
