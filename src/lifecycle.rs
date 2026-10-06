@@ -1,28 +1,19 @@
 #[cfg(any(
     windows,
     all(target_os = "macos", target_arch = "aarch64"),
-    all(
-        test,
-        not(any(windows, all(target_os = "macos", target_arch = "aarch64")))
-    )
+    not(any(windows, all(target_os = "macos", target_arch = "aarch64")))
 ))]
 use crate::adb::protocol::remaining_until;
 #[cfg(any(
     windows,
     all(target_os = "macos", target_arch = "aarch64"),
-    all(
-        test,
-        not(any(windows, all(target_os = "macos", target_arch = "aarch64")))
-    )
+    not(any(windows, all(target_os = "macos", target_arch = "aarch64")))
 ))]
 use crate::adb::shell::shell_v2_with_timeout;
 #[cfg(any(
     windows,
     all(target_os = "macos", target_arch = "aarch64"),
-    all(
-        test,
-        not(any(windows, all(target_os = "macos", target_arch = "aarch64")))
-    )
+    not(any(windows, all(target_os = "macos", target_arch = "aarch64")))
 ))]
 use crate::{adb, slim};
 use crate::{avd, platform};
@@ -377,10 +368,7 @@ impl OwnedLaunch for Child {
 
 #[cfg(any(
     all(target_os = "macos", target_arch = "aarch64"),
-    all(
-        test,
-        not(any(windows, all(target_os = "macos", target_arch = "aarch64")))
-    )
+    not(any(windows, all(target_os = "macos", target_arch = "aarch64")))
 ))]
 trait LaunchProcess {
     fn id(&self) -> u32;
@@ -389,10 +377,7 @@ trait LaunchProcess {
 
 #[cfg(any(
     all(target_os = "macos", target_arch = "aarch64"),
-    all(
-        test,
-        not(any(windows, all(target_os = "macos", target_arch = "aarch64")))
-    )
+    not(any(windows, all(target_os = "macos", target_arch = "aarch64")))
 ))]
 impl LaunchProcess for Child {
     fn id(&self) -> u32 {
