@@ -1,6 +1,10 @@
+#[cfg(any(windows, all(target_os = "macos", target_arch = "aarch64")))]
 use crate::adb::protocol::remaining_until;
+#[cfg(any(windows, all(target_os = "macos", target_arch = "aarch64")))]
 use crate::adb::shell::shell_v2_with_timeout;
-use crate::{adb, avd, platform, slim};
+#[cfg(any(windows, all(target_os = "macos", target_arch = "aarch64")))]
+use crate::{adb, slim};
+use crate::{avd, platform};
 use std::io;
 use std::process::Child;
 use std::thread;
@@ -79,7 +83,14 @@ pub(crate) fn launch_and_wait(
     }
 }
 
-#[cfg(any(windows, all(target_os = "macos", target_arch = "aarch64")))]
+#[cfg(any(
+    windows,
+    all(target_os = "macos", target_arch = "aarch64"),
+    all(
+        test,
+        not(any(windows, all(target_os = "macos", target_arch = "aarch64")))
+    )
+))]
 fn run_reserved_launch(
     prepared: avd::PreparedLaunch,
     name: &str,
