@@ -68,11 +68,25 @@ struct FileIdInfo {
     id: [u8; 16],
 }
 
-#[repr(C, align(8))]
+#[repr(C)]
+union OverlappedOffset {
+    parts: OffsetParts,
+    position: u64,
+    pointer: *mut c_void,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct OffsetParts {
+    low: u32,
+    high: u32,
+}
+
+#[repr(C)]
 struct Overlapped {
     internal: usize,
     internal_high: usize,
-    offset: u64,
+    offset: OverlappedOffset,
     event: Handle,
 }
 
@@ -845,7 +859,9 @@ impl Namespace {
         let mut overlapped = Overlapped {
             internal: 0,
             internal_high: 0,
-            offset: 0,
+            offset: OverlappedOffset {
+                parts: OffsetParts { low: 0, high: 0 },
+            },
             event: ptr::null_mut(),
         };
         if unsafe {

@@ -13,7 +13,7 @@ struct Fixture(PathBuf);
 impl Fixture {
     fn new() -> Self {
         static NEXT: AtomicUsize = AtomicUsize::new(0);
-        Self(std::env::temp_dir().join(format!(
+        let path = std::env::temp_dir().join(format!(
             "emutrim-et22-{}-{}-{}",
             std::process::id(),
             NEXT.fetch_add(1, Ordering::Relaxed),
@@ -21,7 +21,9 @@ impl Fixture {
                 .duration_since(std::time::UNIX_EPOCH)
                 .unwrap()
                 .as_nanos()
-        )))
+        ));
+        fs::create_dir(&path).unwrap();
+        Self(path)
     }
     fn open(&self) -> Namespace {
         Namespace::open(&self.0).unwrap_or_else(|error| {
