@@ -75,35 +75,57 @@ explicit fail-closed error. Windows remains on its existing allocation path;
 ET-22 still owns Windows qualification.
 
 Implementation status: integration is implemented and lifecycle/acquisition
-synthetic checks pass (237 tests total after stop-diagnostic and spawn-error coverage). A disposable managed macOS AVD reached
-`VERIFIED_ACTIVE`; subsequent launches quarantined prior pairs. The authenticated
-stop command timed out after 30 seconds, although follow-up checks found the
-exact ADB transport and managed QEMU process absent. Its reservation remains
-`VERIFIED_ACTIVE`. Record this stop result for review; it does not enable
-retirement. ET-12 remains open and ET-13 remains blocked pending acceptance of
-runtime evidence. No automatic retirement or reuse is implemented.
+synthetic checks pass (239 tests total after stop-diagnostic and spawn-error coverage). A disposable managed macOS AVD reached
+`VERIFIED_ACTIVE`; subsequent launches quarantined prior pairs. An earlier
+authenticated stop attempt on `emulator-5560` timed out after 30 seconds even
+though follow-up checks found its exact ADB transport and managed QEMU process
+absent. The later controlled reproduction and fix are recorded below. ET-12
+remains open pending review/acceptance. No automatic retirement or reuse is
+implemented.
 
 Stop-timeout follow-up (2026-10-06): the prior implementation's timeout text
 reported only `original process still alive/exited`, conflating the authenticated
 console owner with its captured immediate parent and any captured shutdown
-helpers. The previous runtime evidence did not preserve the PIDs or a stop
-timeline, so it cannot establish which process condition remained unsatisfied.
+helpers. A measured reproduction on `emulator-5564` identified the unsatisfied
+condition: QEMU/console-owner PID 62660, listener 5564, exact ADB transport, and
+shutdown helper PID 62790 had exited/disappeared by the first sample (about one
+second after stop began); the captured immediate parent was PID 1, present
+through T+32 seconds. Stop failed with `console-owner PID 62660 exited,
+captured-parent PID 1 alive, shutdown-helper PID 62790 exited; console listener
+absent; exact ADB transport absent; helper enumeration clear; current shutdown
+helper PIDs none`. The recorded launch PID and console-owner/QEMU PID were both
+62660; its immediate parent was EmuTrim CLI PID 62659 at launch, then PID 1
+(launchd) after that CLI returned. PID 1 is not per-instance completion
+evidence.
+
 The process-watch model now records console-owner, captured-parent, and
 shutdown-helper roles and reports each PID/state separately, alongside current
-helper enumeration, console listener, and exact ADB state. A synthetic fixture
-confirms the suspected owner-exited/parent-alive shape is diagnosed and still
-times out. No completion-policy change is justified without runtime evidence.
-The acceptance AVD remains provisioned, but a new run was not attempted because
-the shared ADB server also has the unrelated Android Studio `Pixel_7` attached;
-the lifecycle API has no isolated ADB server option. No stop signal was sent to
-that instance. Stop completion remains distinct from reservation retirement.
+helper enumeration, console listener, and exact ADB state. macOS stop completion
+does not wait for captured parent PID 1, nor for the current EmuTrim caller when
+integrated reset invokes stop in that process. Other captured parents, console
+owner, and helpers remain required; listener and exact ADB absence plus the
+one-second stable absence window remain required. Windows behavior is unchanged.
+This establishes authenticated stop completion only; the reservation remains
+`VERIFIED_ACTIVE` and is never automatically retired or reused.
+
+Three consecutive corrected runtime launch/stop cycles passed on the disposable
+managed AVD with `--no-slim --headless`: `emulator-5566` (QEMU 65744),
+`emulator-5568` (QEMU 69727), and `emulator-5570` (QEMU 71516). Each reached
+exact managed AVD/QEMU/ADB/boot verification, then authenticated stop returned
+success. For 5566, owner/listener/ADB were absent by the first one-second sample;
+the stop command returned within the following sample window. Follow-up checks
+for 5568 and 5570 found their QEMU processes, listeners, and exact transports
+absent. All returned within the existing 30-second bound; finer stop timing was
+not instrumented on those two cycles. Each reservation remains
+`VERIFIED_ACTIVE`. Pixel_7 on 5554 was not stopped or signalled. A separate
+initial launch on 5562 reached boot but its process disappeared before a stop
+attempt; it is not counted as stop proof.
 
 The first exact-head carrier run exposed a strict Clippy failure on Windows and
 Linux: intent/spawn error payloads were only matched with wildcards in the
-shared state-order test, so those platform test builds reported them as unread.
-The intent test now reads and asserts the persisted-intent error, and a focused
-test reads and asserts the spawn error; this preserves both original errors
-without lint allowances.
+shared state-order test. The intent test now reads and asserts the persistence
+error, and a focused test reads and asserts the spawn error, without lint
+allowances.
 
 ## Deferred boundary: retirement and reconciliation
 
