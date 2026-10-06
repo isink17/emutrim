@@ -29,6 +29,19 @@ const FILE_FLAG_OVERLAPPED: u32 = 0x4000_0000;
 const GENERIC_READ: u32 = 0x8000_0000;
 const GENERIC_WRITE: u32 = 0x4000_0000;
 const WRITE_DAC: u32 = 0x0004_0000;
+const SE_DACL_PROTECTED: u16 = 0x1000;
+const OWNER_SECURITY_INFORMATION: u32 = 0x0000_0001;
+const DACL_SECURITY_INFORMATION: u32 = 0x0000_0004;
+const PROTECTED_DACL_SECURITY_INFORMATION: u32 = 0x8000_0000;
+const SE_FILE_OBJECT: u32 = 1;
+const ACL_SIZE_INFORMATION: u32 = 2;
+const ACCESS_ALLOWED_ACE_TYPE: u8 = 0;
+const ACCESS_DENIED_ACE_TYPE: u8 = 1;
+const OBJECT_INHERIT_ACE: u8 = 0x01;
+const CONTAINER_INHERIT_ACE: u8 = 0x02;
+const INHERITED_ACE: u8 = 0x10;
+const GENERIC_ACCESS_MASK: u32 = 0xF000_0000;
+const FILE_ALL_ACCESS: u32 = 0x001F_01FF;
 const LOCKFILE_FAIL_IMMEDIATELY: u32 = 1;
 const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
 const INVALID_FILE_ATTRIBUTES: u32 = u32::MAX;
@@ -482,12 +495,6 @@ fn reservation_file(path: &Path) -> io::Result<File> {
 fn security_invariant(file: &File, current: &NativeUser) -> io::Result<()> {
     // Protected DACL allows only the current token SID. Owner may also be the
     // Administrators group when the process token creates objects elevated.
-    const SE_FILE_OBJECT: u32 = 1;
-    const OWNER_SECURITY_INFORMATION: u32 = 1;
-    const DACL_SECURITY_INFORMATION: u32 = 4;
-    const ACL_SIZE_INFORMATION: u32 = 2;
-    const ACCESS_ALLOWED_ACE_TYPE: u8 = 0;
-    const ACCESS_DENIED_ACE_TYPE: u8 = 1;
     let mut object_attributes = FileAttributeTagInfo {
         attributes: 0,
         tag: 0,
@@ -511,7 +518,7 @@ fn security_invariant(file: &File, current: &NativeUser) -> io::Result<()> {
         GetSecurityInfo(
             file.as_raw_handle().cast(),
             SE_FILE_OBJECT,
-            OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION | 0x8000_0000, // Include protected-DACL control state in returned descriptor.
+            OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
             &mut owner,
             ptr::null_mut(),
             &mut dacl,
@@ -549,7 +556,7 @@ fn security_invariant(file: &File, current: &NativeUser) -> io::Result<()> {
         if unsafe { GetSecurityDescriptorControl(descriptor, &mut control, &mut revision) } == 0 {
             return Err(io::Error::last_os_error());
         }
-        if control & 0x1000 == 0 {
+        if control & SE_DACL_PROTECTED == 0 {
             return Err(invalid(&format!(
                 "reservation DACL is not protected from inheritance (control={control:#06x})"
             )));
@@ -575,32 +582,53 @@ fn security_invariant(file: &File, current: &NativeUser) -> io::Result<()> {
             if unsafe { GetAce(dacl, index, &mut ace) } == 0 {
                 return Err(io::Error::last_os_error());
             }
-            let kind = unsafe { *(ace.cast::<u8>()) };
+            // ACE_HEADER is { BYTE AceType, BYTE AceFlags, WORD AceSize }.
+            let kind = unsafe { *ace.cast::<u8>() };
             if !matches!(kind, ACCESS_ALLOWED_ACE_TYPE | ACCESS_DENIED_ACE_TYPE) {
                 return Err(invalid("unsupported reservation ACE type"));
             }
-            if kind == ACCESS_ALLOWED_ACE_TYPE {
-                // ACE_HEADER(4), ACCESS_MASK(4), SID follows. Generic or inherited
-                // grants are not accepted; only an explicit owner grant is supported.
-                let flags = unsafe { *ace.cast::<u8>().add(1) };
-                let mask = unsafe { *ace.cast::<u8>().add(4).cast::<u32>() };
-                if flags & 0x10 != 0
-                    || (!is_directory && flags & 0x10 != 0)
-                    || mask & 0xF000_0000 != 0
-                {
-                    return Err(invalid(&format!(
+            // Both supported ACE forms carry a mask then SID after the four-byte header.
+            let bytes = ace.cast::<u8>();
+            let flags = unsafe { *bytes.add(1) };
+            let ace_size = unsafe { *bytes.add(2).cast::<u16>() } as usize;
+            if ace_size < 8 + 8 || ace_size > info.bytes_in_use as usize {
+                return Err(invalid("malformed reservation ACE size"));
+            }
+            if kind == ACCESS_DENIED_ACE_TYPE {
+                // Denies can only reduce the current user's authority; the allow policy
+                // below remains the sole source of granted authority.
+                continue;
+            }
+            // Generic or inherited grants are not accepted; only an explicit owner grant is supported.
+            let mask = unsafe { *bytes.add(4).cast::<u32>() };
+            if flags & INHERITED_ACE != 0 || mask & GENERIC_ACCESS_MASK != 0 {
+                return Err(invalid(&format!(
                         "unsupported reservation allow ACE flags={flags:#04x} mask={mask:#010x} directory={is_directory}"
                     )));
-                }
-                let sid_ptr = unsafe { ace.cast::<u8>().add(8).cast::<c_void>() };
-                if unsafe { IsValidSid(sid_ptr) } == 0
-                    || unsafe { EqualSid(current.sid.as_ptr().cast_mut().cast(), sid_ptr) } == 0
-                {
-                    return Err(invalid("reservation DACL grants another local principal"));
-                }
-                if mask & 0x001F_01FF != 0x001F_01FF {
-                    return Err(invalid("reservation owner ACE lacks required access"));
-                }
+            }
+            if is_directory
+                && flags & (OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE)
+                    != (OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE)
+            {
+                return Err(invalid("reservation directory ACE lacks child inheritance"));
+            }
+            if !is_directory && flags & (OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE) != 0 {
+                return Err(invalid("reservation file ACE unexpectedly inherits"));
+            }
+            let sid_ptr = unsafe { bytes.add(8).cast::<c_void>() };
+            let sid_len = if unsafe { IsValidSid(sid_ptr) } != 0 {
+                (unsafe { GetLengthSid(sid_ptr) }) as usize
+            } else {
+                0
+            };
+            if sid_len == 0
+                || sid_len > ace_size - 8
+                || unsafe { EqualSid(current.sid.as_ptr().cast_mut().cast(), sid_ptr) } == 0
+            {
+                return Err(invalid("reservation DACL grants another local principal"));
+            }
+            if mask & FILE_ALL_ACCESS != FILE_ALL_ACCESS {
+                return Err(invalid("reservation owner ACE lacks required access"));
             }
         }
         Ok(())
@@ -614,11 +642,7 @@ fn security_invariant(file: &File, current: &NativeUser) -> io::Result<()> {
 }
 
 fn set_private_dacl(file: &File, user: &NativeUser) -> io::Result<()> {
-    const SE_FILE_OBJECT: u32 = 1;
-    const DACL_SECURITY_INFORMATION: u32 = 4;
-    const PROTECTED_DACL_SECURITY_INFORMATION: u32 = 0x8000_0000;
     const ACL_REVISION: u8 = 2;
-    const FILE_ALL_ACCESS: u32 = 0x001F_01FF;
     #[repr(C)]
     struct AceHeader {
         kind: u8,
@@ -677,7 +701,7 @@ fn set_private_dacl(file: &File, user: &NativeUser) -> io::Result<()> {
     }
     // Container directories pass the same restricted authority to child files.
     let flags = if attributes.attributes & 0x10 != 0 {
-        0x03
+        (OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE) as u32
     } else {
         0
     };
@@ -697,24 +721,10 @@ fn set_private_dacl(file: &File, user: &NativeUser) -> io::Result<()> {
         SetSecurityInfo(
             file.as_raw_handle().cast(),
             SE_FILE_OBJECT,
-            DACL_SECURITY_INFORMATION,
+            DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
             ptr::null_mut(),
             ptr::null_mut(),
             acl,
-            ptr::null_mut(),
-        )
-    };
-    if error != 0 {
-        return Err(os_error(error));
-    }
-    let error = unsafe {
-        SetSecurityInfo(
-            file.as_raw_handle().cast(),
-            SE_FILE_OBJECT,
-            PROTECTED_DACL_SECURITY_INFORMATION,
-            ptr::null_mut(),
-            ptr::null_mut(),
-            ptr::null_mut(),
             ptr::null_mut(),
         )
     };

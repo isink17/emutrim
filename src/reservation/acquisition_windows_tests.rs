@@ -1,8 +1,12 @@
-use super::{native_namespace_path, Namespace, NativeUser};
+use super::{
+    native_namespace_path, security_invariant, set_private_dacl, Namespace, NativeUser,
+    SE_DACL_PROTECTED,
+};
 use crate::reservation_schema::{
     AvdIdentity, Record, State, CONSOLE_PORT_COUNT, FIRST_CONSOLE_PORT,
 };
 use std::fs;
+use std::fs::OpenOptions;
 use std::io::{BufRead, BufReader, Write};
 use std::path::PathBuf;
 use std::process::{Child, ChildStdin, Command, Stdio};
@@ -42,6 +46,58 @@ impl Drop for Fixture {
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.0);
     }
+}
+
+#[test]
+fn private_dacl_is_protected_for_directories_and_files() {
+    let fixture = Fixture::new();
+    let user = NativeUser::current().unwrap();
+    let dir = fixture.0.join("secured");
+    fs::create_dir(&dir).unwrap();
+    let directory = super::open_directory(&dir, true).unwrap();
+    set_private_dacl(&directory, &user).unwrap();
+    assert_descriptor_protected(&directory, &user);
+    drop(directory);
+
+    let path = fixture.0.join("secured.lock");
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create_new(true)
+        .open(path)
+        .unwrap();
+    set_private_dacl(&file, &user).unwrap();
+    assert_descriptor_protected(&file, &user);
+}
+
+fn assert_descriptor_protected(file: &fs::File, user: &NativeUser) {
+    use std::os::windows::io::AsRawHandle;
+    let mut owner = std::ptr::null_mut();
+    let mut dacl = std::ptr::null_mut();
+    let mut descriptor = std::ptr::null_mut();
+    let status = unsafe {
+        super::GetSecurityInfo(
+            file.as_raw_handle().cast(),
+            super::SE_FILE_OBJECT,
+            super::OWNER_SECURITY_INFORMATION | super::DACL_SECURITY_INFORMATION,
+            &mut owner,
+            std::ptr::null_mut(),
+            &mut dacl,
+            std::ptr::null_mut(),
+            &mut descriptor,
+        )
+    };
+    assert_eq!(status, 0);
+    assert!(!dacl.is_null());
+    let mut control = 0u16;
+    let mut revision = 0u32;
+    assert_ne!(
+        unsafe { super::GetSecurityDescriptorControl(descriptor, &mut control, &mut revision) },
+        0
+    );
+    assert_ne!(control & SE_DACL_PROTECTED, 0, "control={control:#06x}");
+    unsafe { super::LocalFree(descriptor) };
+    security_invariant(file, user).unwrap();
 }
 
 #[test]
