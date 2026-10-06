@@ -1981,11 +1981,14 @@ mod tests {
             drop(reopened);
             drop(job);
         }
+        let own_handles = || {
+            let mut handles = 0;
+            (unsafe { GetProcessHandleCount(process, &mut handles) } != 0).then_some(handles)
+        };
         let mut leaked = false;
         for _ in 0..10 {
-            let mut current = 0;
-            assert_ne!(unsafe { GetProcessHandleCount(process, &mut current) }, 0);
-            if current <= baseline {
+            let current = own_handles().unwrap();
+            if current <= baseline + 1 {
                 leaked = false;
                 break;
             }

@@ -335,7 +335,6 @@ fn append_error(primary: io::Error, secondary: Option<io::Error>) -> io::Error {
 #[cfg(any(
     windows,
     all(target_os = "macos", target_arch = "aarch64"),
-    all(test, windows),
     all(
         test,
         not(any(windows, all(target_os = "macos", target_arch = "aarch64")))
@@ -588,7 +587,7 @@ fn wait_for_launch<P: LaunchProcess>(
             }
             ready
         },
-        || Ok(child.is_running()?),
+        || child.is_running(),
         |remaining| thread::sleep(remaining.min(Duration::from_millis(500))),
         || {},
     )?;
