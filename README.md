@@ -190,16 +190,16 @@ EmuTrim skills use the open [Agent Skills format](https://agentskills.io/specifi
 When working on EmuTrim, the repository's `.agents/skills/` directory contains five development skills for contributors. Codex, Cursor, Kimi Code, and GitHub Copilot discover them directly after cloning. For Claude Code, use the compatible installer to target its directory:
 
 ```sh
-npx skills add isink17/emutrim --skill emutrim-core --agent claude-code
+npm exec --yes --package=skills@1.7.0 -- skills add isink17/emutrim --skill emutrim-core --agent claude-code
 ```
 
 When using EmuTrim in an Android project, install the separate `emutrim-cli` consumer skill:
 
 ```sh
-npx skills add isink17/emutrim --skill emutrim-cli
+npm exec --yes --package=skills@1.7.0 -- skills add isink17/emutrim --skill emutrim-cli
 ```
 
-The installer selects a supported agent interactively; use `--global` for user-level installation. Review a skill before installing it globally because agent instructions can influence commands run with your permissions.
+Here `npm exec` runs the Agent Skills installer; it does not install EmuTrim. Installing EmuTrim from npm is a separate distribution path. The installer selects a supported agent interactively; use `--global` for user-level installation. Review a skill before installing it globally because agent instructions can influence commands run with your permissions.
 
 ## Build and test
 
