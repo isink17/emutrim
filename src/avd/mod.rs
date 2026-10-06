@@ -2,6 +2,7 @@ use std::collections::BTreeMap;
 use std::env;
 use std::fs;
 use std::io;
+#[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
 use std::net::{Ipv4Addr, SocketAddrV4, TcpListener};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -414,6 +415,7 @@ pub(crate) fn repair_managed_ram_config(path: &Path) -> io::Result<bool> {
     Ok(true)
 }
 
+#[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
 pub fn available_console_port() -> io::Result<u16> {
     find_console_port(|port| {
         let console = TcpListener::bind(SocketAddrV4::new(Ipv4Addr::LOCALHOST, port));
@@ -427,8 +429,12 @@ pub fn available_console_port() -> io::Result<u16> {
     })
 }
 
+#[cfg(any(test, not(all(target_os = "macos", target_arch = "aarch64"))))]
 fn find_console_port(mut pair_available: impl FnMut(u16) -> bool) -> io::Result<u16> {
-    for port in (5554..=5682).step_by(2) {
+    for port in (crate::reservation_schema::FIRST_CONSOLE_PORT
+        ..=crate::reservation_schema::LAST_CONSOLE_PORT)
+        .step_by(2)
+    {
         if pair_available(port) {
             return Ok(port);
         }
@@ -441,7 +447,7 @@ fn find_console_port(mut pair_available: impl FnMut(u16) -> bool) -> io::Result<
 
 pub fn console_port(serial: &str) -> Option<u16> {
     let port = serial.strip_prefix("emulator-")?.parse::<u16>().ok()?;
-    ((5554..=5682).contains(&port) && port % 2 == 0).then_some(port)
+    crate::reservation_schema::valid_port(port).then_some(port)
 }
 pub fn tune_mode(name: &str, ram: Option<u32>, managed: bool) -> io::Result<()> {
     tune_file(&config_path_mode(name, managed)?, ram)
@@ -506,6 +512,7 @@ fn tune_file(path: &PathBuf, requested_ram: Option<u32>) -> io::Result<()> {
     }
     fs::write(path, out)
 }
+#[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
 pub fn start_mode(
     name: &str,
     ram: u32,
@@ -514,6 +521,28 @@ pub fn start_mode(
     headless: bool,
     managed: bool,
 ) -> io::Result<Child> {
+    prepare_start_mode(name, ram, snapshot, headless, managed)?.spawn(port)
+}
+
+/// A launch whose filesystem, SDK, Emulator and managed-home preparation has completed.
+/// Port-specific command arguments are finalized before launch intent is persisted.
+pub(crate) struct PreparedLaunch {
+    emulator: PathBuf,
+    name: String,
+    ram: u32,
+    snapshot: SnapshotMode,
+    headless: bool,
+    managed_layout: Option<crate::managed::Layout>,
+    lowram_eligible: bool,
+}
+
+pub(crate) fn prepare_start_mode(
+    name: &str,
+    ram: u32,
+    snapshot: SnapshotMode,
+    headless: bool,
+    managed: bool,
+) -> io::Result<PreparedLaunch> {
     let info = inspect_mode(name, managed)?;
     validate_ram(&info, ram)?;
     if !info.image.is_dir() {
@@ -533,38 +562,68 @@ pub fn start_mode(
             format!("Emulator binary not found: {}", emulator.display()),
         ));
     }
-    let mut command = Command::new(emulator);
     let layout = if managed {
         Some(crate::managed::Layout::resolve()?)
     } else {
         None
     };
-    let datadir = layout
-        .as_ref()
-        .map(|layout| layout.avd.join(format!("{name}.avd")));
     let lowram_eligible =
         minimum_ram_mb(&info.api, info.is_16k).is_some_and(|minimum| minimum < 4096);
-    command.args(launch_args(
-        name,
-        port,
-        datadir.as_deref(),
+    if let Some(layout) = &layout {
+        crate::managed::ensure_emulator_home(layout)?;
+    }
+    Ok(PreparedLaunch {
+        emulator,
+        name: name.into(),
         ram,
         snapshot,
         headless,
+        managed_layout: layout,
         lowram_eligible,
-    ));
-    if let Some(layout) = layout {
-        crate::managed::ensure_emulator_home(&layout)?;
-        command
-            .env("ANDROID_HOME", &sdk)
-            .env("ANDROID_SDK_ROOT", &sdk)
-            .env("ANDROID_AVD_HOME", &layout.avd)
-            .env("ANDROID_USER_HOME", layout.tmp.join("android-user"))
-            .env("ANDROID_EMULATOR_HOME", layout.tmp.join("emulator-home"))
-            .env("TMPDIR", &layout.tmp);
+    })
+}
+
+impl PreparedLaunch {
+    pub(crate) fn command(self, port: u16) -> PreparedCommand {
+        let mut command = Command::new(&self.emulator);
+        let datadir = self
+            .managed_layout
+            .as_ref()
+            .map(|layout| layout.avd.join(format!("{}.avd", self.name)));
+        command.args(launch_args(
+            &self.name,
+            port,
+            datadir.as_deref(),
+            self.ram,
+            self.snapshot,
+            self.headless,
+            self.lowram_eligible,
+        ));
+        if let Some(layout) = &self.managed_layout {
+            command
+                .env("ANDROID_HOME", &layout.sdk)
+                .env("ANDROID_SDK_ROOT", &layout.sdk)
+                .env("ANDROID_AVD_HOME", &layout.avd)
+                .env("ANDROID_USER_HOME", layout.tmp.join("android-user"))
+                .env("ANDROID_EMULATOR_HOME", layout.tmp.join("emulator-home"))
+                .env("TMPDIR", &layout.tmp);
+        }
+        command.stdout(Stdio::null()).stderr(Stdio::null());
+        PreparedCommand(command)
     }
-    command.stdout(Stdio::null()).stderr(Stdio::null());
-    command.spawn()
+
+    #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+    pub(crate) fn spawn(self, port: u16) -> io::Result<Child> {
+        self.command(port).spawn()
+    }
+}
+
+pub(crate) struct PreparedCommand(Command);
+
+impl PreparedCommand {
+    pub(crate) fn spawn(mut self) -> io::Result<Child> {
+        self.0.spawn()
+    }
 }
 
 fn launch_args(
@@ -763,6 +822,90 @@ mod tests {
         assert!(!args.contains(&"-no-snapshot".into()));
         assert!(!args.contains(&"-no-window".into()));
         assert!(!args.contains(&"-lowram".into()));
+    }
+
+    #[test]
+    fn prepared_command_keeps_port_snapshot_and_headless_arguments() {
+        let prepared = PreparedLaunch {
+            emulator: PathBuf::from("sdk/emulator/emulator"),
+            name: "Alpha".into(),
+            ram: 2048,
+            snapshot: SnapshotMode::ColdBoot,
+            headless: true,
+            managed_layout: None,
+            lowram_eligible: true,
+        };
+        let command = prepared.command(5554);
+        let args: Vec<_> = command
+            .0
+            .get_args()
+            .map(|arg| arg.to_string_lossy())
+            .collect();
+        assert_eq!(
+            args,
+            [
+                "-avd",
+                "Alpha",
+                "-port",
+                "5554",
+                "-gpu",
+                "host",
+                "-memory",
+                "2048",
+                "-no-snapshot",
+                "-no-window",
+                "-lowram"
+            ]
+        );
+    }
+
+    #[test]
+    fn prepared_managed_command_preserves_isolated_environment() {
+        let layout = crate::managed::Layout {
+            root: PathBuf::from("/managed-root"),
+            managed: PathBuf::from("/managed-root/managed"),
+            sdk: PathBuf::from("/managed-root/managed/sdk"),
+            avd: PathBuf::from("/managed-root/managed/avd"),
+            tmp: PathBuf::from("/managed-root/managed/tmp"),
+            manifest: PathBuf::from("/managed-root/managed/manifest.json"),
+        };
+        let prepared = PreparedLaunch {
+            emulator: PathBuf::from("/managed-root/managed/sdk/emulator/emulator"),
+            name: "Alpha".into(),
+            ram: 4096,
+            snapshot: SnapshotMode::Reset,
+            headless: false,
+            managed_layout: Some(layout.clone()),
+            lowram_eligible: false,
+        };
+        let command = prepared.command(5682);
+        let env: BTreeMap<_, _> = command
+            .0
+            .get_envs()
+            .filter_map(|(key, value)| {
+                value.map(|value| (key.to_string_lossy(), value.to_string_lossy()))
+            })
+            .collect();
+        for (key, value) in [
+            ("ANDROID_HOME", layout.sdk.clone()),
+            ("ANDROID_SDK_ROOT", layout.sdk.clone()),
+            ("ANDROID_AVD_HOME", layout.avd.clone()),
+            ("ANDROID_USER_HOME", layout.tmp.join("android-user")),
+            ("ANDROID_EMULATOR_HOME", layout.tmp.join("emulator-home")),
+            ("TMPDIR", layout.tmp.clone()),
+        ] {
+            assert_eq!(
+                env.get(key).map(|value| value.as_ref()),
+                Some(value.to_string_lossy().as_ref())
+            );
+        }
+        let args: Vec<_> = command
+            .0
+            .get_args()
+            .map(|arg| arg.to_string_lossy())
+            .collect();
+        assert!(args.contains(&"-wipe-data".into()));
+        assert!(args.contains(&"-no-snapshot-load".into()));
     }
 
     #[test]
