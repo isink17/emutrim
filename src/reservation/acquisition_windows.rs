@@ -17,6 +17,7 @@ type Handle = *mut c_void;
 type Sid = *mut c_void;
 
 const TOKEN_QUERY: u32 = 0x0008;
+const TOKEN_IMPERSONATE: u32 = 0x0004;
 const TOKEN_USER: u32 = 1;
 const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
 const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
@@ -285,9 +286,20 @@ fn context(error: io::Error, stage: &str) -> io::Error {
 
 pub(crate) fn native_namespace_path() -> io::Result<PathBuf> {
     let _user = NativeUser::current()?;
+    let mut token = ptr::null_mut();
+    if unsafe {
+        OpenProcessToken(
+            GetCurrentProcess(),
+            TOKEN_QUERY | TOKEN_IMPERSONATE,
+            &mut token,
+        )
+    } == 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    let token = OwnedHandle(token);
     let mut path = ptr::null_mut();
-    let status =
-        unsafe { SHGetKnownFolderPath(&FOLDERID_LOCAL_APP_DATA, 0, ptr::null_mut(), &mut path) };
+    let status = unsafe { SHGetKnownFolderPath(&FOLDERID_LOCAL_APP_DATA, 0, token.0, &mut path) };
     if status < 0 || path.is_null() {
         return Err(os_error(status as u32));
     }
@@ -482,9 +494,9 @@ fn security_invariant(file: &File, current: &NativeUser) -> io::Result<()> {
             return Err(io::Error::last_os_error());
         }
         if control & 0x1000 == 0 {
-            return Err(invalid(
-                "reservation DACL is not protected from inheritance",
-            ));
+            return Err(invalid(&format!(
+                "reservation DACL is not protected from inheritance (control={control:#06x})"
+            )));
         }
         let mut info = AclSizeInformation {
             ace_count: 0,

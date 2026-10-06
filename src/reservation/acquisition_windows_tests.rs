@@ -118,7 +118,7 @@ fn malformed_manifest_and_replaced_registered_file_fail_closed() {
         .unwrap(),
     )
     .unwrap();
-    assert!(other.open().acquire(5554, other.avd()).is_err());
+    assert!(Namespace::open(&other.0).is_err());
 }
 
 #[test]
@@ -214,7 +214,9 @@ fn lock_helper() {
     };
     let port: u16 = std::env::var("ET22_HELPER_PORT").unwrap().parse().unwrap();
     let mode = std::env::var("ET22_HELPER_MODE").unwrap();
-    let namespace = Namespace::open(PathBuf::from(root).as_path()).unwrap();
+    let root = PathBuf::from(root);
+    let namespace = Namespace::open(&root)
+        .unwrap_or_else(|error| panic!("helper opening namespace {}: {error}", root.display()));
     let avd = AvdIdentity {
         name: "TestAvd".into(),
         path: PathBuf::from("C:\\TestAvd.avd"),
