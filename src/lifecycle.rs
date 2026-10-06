@@ -485,10 +485,7 @@ fn cleanup_owned_launch(launch: &mut impl OwnedLaunch) -> io::Result<()> {
 
 #[cfg(any(
     all(target_os = "macos", target_arch = "aarch64"),
-    all(
-        test,
-        not(any(windows, all(target_os = "macos", target_arch = "aarch64")))
-    )
+    not(any(windows, all(target_os = "macos", target_arch = "aarch64")))
 ))]
 fn wait_for_launch<P: LaunchProcess>(
     child: &mut P,
