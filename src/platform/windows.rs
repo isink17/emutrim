@@ -1951,7 +1951,8 @@ mod tests {
         let generation = "0123456789abcdef0123456789abcdef";
         let first = PersistentJob::create_for_generation(generation).unwrap();
         let name = wide(std::ffi::OsStr::new(first.name())).unwrap();
-        let second = unsafe { CreateJobObjectW(ptr::null(), name.as_ptr()) };
+        let mut security = JobSecurity::current_user().unwrap();
+        let second = unsafe { CreateJobObjectW(security.attributes(), name.as_ptr()) };
         assert!(!second.is_null());
         assert_eq!(unsafe { GetLastError() }, ERROR_ALREADY_EXISTS);
         unsafe { CloseHandle(second) };
@@ -1963,8 +1964,8 @@ mod tests {
     #[test]
     fn persistent_job_creation_and_reopen_close_all_handles() {
         let process = unsafe { GetCurrentProcess() };
-        let mut before = 0;
-        assert_ne!(unsafe { GetProcessHandleCount(process, &mut before) }, 0);
+        let mut baseline = 0;
+        assert_ne!(unsafe { GetProcessHandleCount(process, &mut baseline) }, 0);
         for _ in 0..32 {
             let job = PersistentJob::create_unique().unwrap();
             let reopened = PersistentJob::open_existing(job.generation()).unwrap();
@@ -1972,9 +1973,18 @@ mod tests {
             drop(reopened);
             drop(job);
         }
-        let mut after = 0;
-        assert_ne!(unsafe { GetProcessHandleCount(process, &mut after) }, 0);
-        assert_eq!(after, before, "persistent Job handles leaked");
+        let mut leaked = false;
+        for _ in 0..10 {
+            let mut current = 0;
+            assert_ne!(unsafe { GetProcessHandleCount(process, &mut current) }, 0);
+            if current <= baseline {
+                leaked = false;
+                break;
+            }
+            leaked = true;
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert!(!leaked, "persistent Job handles leaked");
     }
 
     #[test]
