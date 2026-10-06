@@ -488,6 +488,22 @@ fn security_invariant(file: &File, current: &NativeUser) -> io::Result<()> {
     const ACL_SIZE_INFORMATION: u32 = 2;
     const ACCESS_ALLOWED_ACE_TYPE: u8 = 0;
     const ACCESS_DENIED_ACE_TYPE: u8 = 1;
+    let mut object_attributes = FileAttributeTagInfo {
+        attributes: 0,
+        tag: 0,
+    };
+    if unsafe {
+        GetFileInformationByHandleEx(
+            file.as_raw_handle().cast(),
+            9,
+            (&mut object_attributes as *mut FileAttributeTagInfo).cast(),
+            size_of::<FileAttributeTagInfo>() as u32,
+        )
+    } == 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    let is_directory = object_attributes.attributes & 0x10 != 0;
     let mut owner = ptr::null_mut();
     let mut dacl = ptr::null_mut();
     let mut descriptor = ptr::null_mut();
@@ -568,7 +584,10 @@ fn security_invariant(file: &File, current: &NativeUser) -> io::Result<()> {
                 // grants are not accepted; only an explicit owner grant is supported.
                 let flags = unsafe { *ace.cast::<u8>().add(1) };
                 let mask = unsafe { *ace.cast::<u8>().add(4).cast::<u32>() };
-                if flags & 0x10 != 0 || mask & 0xF000_0000 != 0 {
+                if flags & 0x10 != 0
+                    || (!is_directory && flags & 0x03 != 0)
+                    || mask & 0xF000_0000 != 0
+                {
                     return Err(invalid(
                         "inherited or generic reservation allow ACE is unsupported",
                     ));
