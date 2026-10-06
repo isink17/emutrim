@@ -26,6 +26,7 @@ const FILE_SHARE_DELETE: u32 = 4;
 const OPEN_EXISTING: u32 = 3;
 const GENERIC_READ: u32 = 0x8000_0000;
 const GENERIC_WRITE: u32 = 0x4000_0000;
+const WRITE_DAC: u32 = 0x0004_0000;
 const LOCKFILE_FAIL_IMMEDIATELY: u32 = 1;
 const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
 const INVALID_FILE_ATTRIBUTES: u32 = u32::MAX;
@@ -348,7 +349,7 @@ fn open_directory(path: &Path, write: bool) -> io::Result<File> {
     let handle = unsafe {
         CreateFileW(
             wide.as_ptr(),
-            GENERIC_READ | if write { GENERIC_WRITE } else { 0 },
+            GENERIC_READ | if write { GENERIC_WRITE | WRITE_DAC } else { 0 },
             FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
             ptr::null_mut(),
             OPEN_EXISTING,
@@ -393,6 +394,7 @@ fn private_file(path: &Path, write: bool) -> io::Result<File> {
     options
         .read(true)
         .write(write)
+        .access_mode(GENERIC_READ | if write { GENERIC_WRITE | WRITE_DAC } else { 0 })
         .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
         .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
     let file = options.open(path)?;
@@ -679,6 +681,7 @@ impl Namespace {
                 let mut file = OpenOptions::new()
                     .read(true)
                     .write(true)
+                    .access_mode(GENERIC_READ | GENERIC_WRITE | WRITE_DAC)
                     .create_new(true)
                     .open(&path)?;
                 set_private_dacl(&file, &user)
@@ -705,6 +708,7 @@ impl Namespace {
             let bytes = serde_json::to_vec(&manifest)?;
             let mut file = OpenOptions::new()
                 .write(true)
+                .access_mode(GENERIC_WRITE | WRITE_DAC)
                 .create_new(true)
                 .open(&manifest_path)?;
             set_private_dacl(&file, &user)
