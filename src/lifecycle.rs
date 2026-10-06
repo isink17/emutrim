@@ -463,8 +463,25 @@ mod tests {
                 Ok(())
             },
         );
-        assert!(matches!(result, Err(IntentSpawnError::Intent(_))));
+        match result {
+            Err(IntentSpawnError::Intent(error)) => {
+                assert_eq!(error.to_string(), "read-back failed");
+            }
+            _ => panic!("unexpected intent result"),
+        }
         assert!(!*spawned.borrow());
+    }
+
+    #[test]
+    fn spawn_failure_is_preserved_after_durable_intent() {
+        let result: Result<(), IntentSpawnError> =
+            persist_intent_then_spawn(|| Ok(()), || Err(io::Error::other("spawn failed")));
+        match result {
+            Err(IntentSpawnError::Spawn(error)) => {
+                assert_eq!(error.to_string(), "spawn failed");
+            }
+            _ => panic!("unexpected spawn result"),
+        }
     }
 
     #[derive(Default)]
