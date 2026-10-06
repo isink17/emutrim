@@ -568,7 +568,7 @@ fn security_invariant(file: &File, current: &NativeUser) -> io::Result<()> {
                 // grants are not accepted; only an explicit owner grant is supported.
                 let flags = unsafe { *ace.cast::<u8>().add(1) };
                 let mask = unsafe { *ace.cast::<u8>().add(4).cast::<u32>() };
-                if flags & 0x1F != 0 || mask & 0xF000_0000 != 0 {
+                if flags & 0x10 != 0 || mask & 0xF000_0000 != 0 {
                     return Err(invalid(
                         "inherited or generic reservation allow ACE is unsupported",
                     ));
@@ -623,7 +623,13 @@ fn set_private_dacl(file: &File, user: &NativeUser) -> io::Result<()> {
     #[link(name = "advapi32")]
     unsafe extern "system" {
         fn InitializeAcl(acl: *mut c_void, length: u32, revision: u32) -> i32;
-        fn AddAccessAllowedAce(acl: *mut c_void, revision: u32, access: u32, sid: Sid) -> i32;
+        fn AddAccessAllowedAceEx(
+            acl: *mut c_void,
+            revision: u32,
+            flags: u32,
+            access: u32,
+            sid: Sid,
+        ) -> i32;
     }
     let ace_size = size_of::<AllowedAce>() - size_of::<u32>() + user.sid.len();
     let acl_size = size_of::<AclHeader>() + ace_size;
@@ -635,10 +641,32 @@ fn set_private_dacl(file: &File, user: &NativeUser) -> io::Result<()> {
     if unsafe { InitializeAcl(acl, acl_size as u32, ACL_REVISION as u32) } == 0 {
         return Err(io::Error::last_os_error());
     }
+    let mut attributes = FileAttributeTagInfo {
+        attributes: 0,
+        tag: 0,
+    };
     if unsafe {
-        AddAccessAllowedAce(
+        GetFileInformationByHandleEx(
+            file.as_raw_handle().cast(),
+            9,
+            (&mut attributes as *mut FileAttributeTagInfo).cast(),
+            size_of::<FileAttributeTagInfo>() as u32,
+        )
+    } == 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    // Container directories pass the same restricted authority to child files.
+    let flags = if attributes.attributes & 0x10 != 0 {
+        0x03
+    } else {
+        0
+    };
+    if unsafe {
+        AddAccessAllowedAceEx(
             acl,
             ACL_REVISION as u32,
+            flags,
             FILE_ALL_ACCESS,
             user.sid.as_ptr().cast_mut().cast(),
         )
