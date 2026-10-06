@@ -588,9 +588,9 @@ fn security_invariant(file: &File, current: &NativeUser) -> io::Result<()> {
                     || (!is_directory && flags & 0x03 != 0)
                     || mask & 0xF000_0000 != 0
                 {
-                    return Err(invalid(
-                        "inherited or generic reservation allow ACE is unsupported",
-                    ));
+                    return Err(invalid(&format!(
+                        "unsupported reservation allow ACE flags={flags:#04x} mask={mask:#010x} directory={is_directory}"
+                    )));
                 }
                 let sid_ptr = unsafe { ace.cast::<u8>().add(8).cast::<c_void>() };
                 if unsafe { IsValidSid(sid_ptr) } == 0
