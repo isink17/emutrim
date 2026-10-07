@@ -108,6 +108,152 @@ function Save-Evidence {
     Set-Content -LiteralPath (Join-Path $evidenceRoot 'et22-runtime-evidence.md') -Value $lines -Encoding utf8
 }
 
+function Get-MsvcTool {
+    param([string] $Name)
+    return Get-Command -Name $Name -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+}
+
+function Get-BoundedDiagnostic {
+    param([object[]] $Output, [int] $Limit = 512)
+    $text = (($Output | ForEach-Object { [string]$_ }) -join ' ').Trim()
+    $text = $text -replace '\s+', ' '
+    if ($text.Length -gt $Limit) { return $text.Substring(0, $Limit) }
+    return $text
+}
+
+function Initialize-MsvcEnvironment {
+    $installation = $env:VSINSTALLDIR
+    $devShell = $null
+    $vcvars64 = $null
+    $devShellDiagnostic = $null
+    $mode = $null
+
+    $cl = Get-MsvcTool 'cl.exe'
+    $link = Get-MsvcTool 'link.exe'
+    if ($cl -and $link) {
+        $mode = 'existing-environment'
+    } else {
+        $programFilesX86 = [Environment]::GetEnvironmentVariable('ProgramFiles(x86)')
+        $vswhere = Join-Path $programFilesX86 'Microsoft Visual Studio\Installer\vswhere.exe'
+        if (-not (Test-Path -LiteralPath $vswhere)) {
+            throw "Visual Studio installation discovery failed: vswhere.exe missing at $vswhere; cl.exe/link.exe are not both available in the existing environment."
+        }
+        $vsOutput = @(& $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath 2>&1)
+        $vsExitCode = $LASTEXITCODE
+        if ($vsExitCode -ne 0) {
+            throw "Visual Studio installation discovery failed: vswhere.exe returned exit code $vsExitCode."
+        }
+        $installation = (($vsOutput | ForEach-Object { [string]$_ }) | Select-Object -First 1).Trim()
+        if (-not $installation) {
+            throw 'Visual Studio Build Tools missing: vswhere found no x64 C++ tool installation.'
+        }
+
+        $devShell = Join-Path $installation 'Common7\Tools\Launch-VsDevShell.ps1'
+        $vcvars64 = Join-Path $installation 'VC\Auxiliary\Build\vcvars64.bat'
+        if (Test-Path -LiteralPath $devShell) {
+            try {
+                $devShellOutput = @(& $devShell -Arch amd64 -HostArch amd64 -SkipAutomaticLocation 2>&1)
+                $cl = Get-MsvcTool 'cl.exe'
+                $link = Get-MsvcTool 'link.exe'
+                if ($cl -and $link) {
+                    $mode = 'Launch-VsDevShell'
+                } else {
+                    $devShellDiagnostic = Get-BoundedDiagnostic $devShellOutput
+                    if (-not $devShellDiagnostic) { $devShellDiagnostic = 'Developer Shell returned without resolving both cl.exe and link.exe.' }
+                }
+            } catch {
+                $devShellDiagnostic = Get-BoundedDiagnostic @($_.Exception.Message)
+            }
+        } else {
+            $devShellDiagnostic = "Developer Shell script missing at $devShell."
+        }
+
+        if (-not $mode) {
+            if (-not (Test-Path -LiteralPath $vcvars64)) {
+                throw "Developer Shell failed ($devShellDiagnostic); vcvars64.bat missing at $vcvars64."
+            }
+
+            $wrapperPath = Join-Path ([IO.Path]::GetTempPath()) "emutrim-et22-vcvars-$([guid]::NewGuid().ToString('N')).cmd"
+            $vcvarsKey = "EMUTRIM_ET22_VCVARS_$([guid]::NewGuid().ToString('N'))"
+            $wrapper = '@echo off' + [Environment]::NewLine +
+                ('call "%' + $vcvarsKey + '%" >nul') + [Environment]::NewLine +
+                'if errorlevel 1 exit /b %errorlevel%' + [Environment]::NewLine +
+                'set' + [Environment]::NewLine
+            $vcvarsOutput = @()
+            $vcvarsExitCode = $null
+            try {
+                [IO.File]::WriteAllText($wrapperPath, $wrapper, [Text.Encoding]::ASCII)
+                [Environment]::SetEnvironmentVariable($vcvarsKey, $vcvars64, 'Process')
+                $cmdArgument = '"' + $wrapperPath + '"'
+                $vcvarsOutput = @(& $env:ComSpec /d /c $cmdArgument 2>&1)
+                $vcvarsExitCode = $LASTEXITCODE
+            } catch {
+                $devShellDiagnostic = Get-BoundedDiagnostic @($devShellDiagnostic, $_.Exception.Message)
+            } finally {
+                [Environment]::SetEnvironmentVariable($vcvarsKey, $null, 'Process')
+                if (Test-Path -LiteralPath $wrapperPath) { Remove-Item -LiteralPath $wrapperPath -Force -ErrorAction SilentlyContinue }
+            }
+
+            if ($null -eq $vcvarsExitCode) {
+                throw "Developer Shell failed ($devShellDiagnostic); vcvars64 wrapper could not run."
+            }
+            if ($vcvarsExitCode -ne 0) {
+                throw "Developer Shell failed ($devShellDiagnostic); vcvars64.bat returned exit code $vcvarsExitCode."
+            }
+
+            foreach ($line in $vcvarsOutput) {
+                $entry = [string]$line
+                if (-not $entry -or $entry.StartsWith('=')) { continue }
+                $separator = $entry.IndexOf('=')
+                if ($separator -le 0) { continue }
+                $name = $entry.Substring(0, $separator)
+                if ($name -ieq $vcvarsKey -or $name -match '[\x00-\x1F=]') { continue }
+                [Environment]::SetEnvironmentVariable($name, $entry.Substring($separator + 1), 'Process')
+            }
+
+            $cl = Get-MsvcTool 'cl.exe'
+            $link = Get-MsvcTool 'link.exe'
+            if (-not $cl -or -not $link) {
+                throw "Developer Shell failed ($devShellDiagnostic); vcvars64.bat completed but cl.exe/link.exe remain unresolved."
+            }
+            $mode = 'vcvars64'
+        }
+    }
+
+    if (-not $cl -or -not $link) {
+        throw "MSVC initialization mode $mode did not resolve both cl.exe and link.exe."
+    }
+    if (-not $installation -and $env:VSINSTALLDIR) { $installation = $env:VSINSTALLDIR }
+    if (-not $installation) {
+        $programFilesX86 = [Environment]::GetEnvironmentVariable('ProgramFiles(x86)')
+        $vswhere = Join-Path $programFilesX86 'Microsoft Visual Studio\Installer\vswhere.exe'
+        if (Test-Path -LiteralPath $vswhere) {
+            $vsOutput = @(& $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath 2>&1)
+            if ($LASTEXITCODE -eq 0) { $installation = (($vsOutput | ForEach-Object { [string]$_ }) | Select-Object -First 1).Trim() }
+        }
+    }
+    if ($installation) {
+        if (-not $devShell) { $devShell = Join-Path $installation 'Common7\Tools\Launch-VsDevShell.ps1' }
+        if (-not $vcvars64) {
+            $candidate = Join-Path $installation 'VC\Auxiliary\Build\vcvars64.bat'
+            if (Test-Path -LiteralPath $candidate) { $vcvars64 = $candidate }
+        }
+    }
+
+    return [ordered]@{
+        installation = $installation
+        initialization_mode = $mode
+        developer_shell = $devShell
+        developer_shell_diagnostic = $devShellDiagnostic
+        vcvars64 = $vcvars64
+        link = $link.Source
+        link_file_version = (Get-Item -LiteralPath $link.Source).VersionInfo.FileVersion
+        compiler = $cl.Source
+        compiler_file_version = (Get-Item -LiteralPath $cl.Source).VersionInfo.FileVersion
+        vscmd_ver = $env:VSCMD_VER
+    }
+}
+
 try {
     if ($PreflightOnly -and $RunRuntime) { throw 'Choose either -PreflightOnly or -RunRuntime, not both.' }
     if (-not [Environment]::Is64BitOperatingSystem -or $env:PROCESSOR_ARCHITECTURE -ne 'AMD64') {
@@ -131,27 +277,7 @@ try {
         }
         if ($branch -ne 'feature/et-22-windows-launch-integration') { throw "Unexpected branch: $branch" }
 
-        $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
-        if (-not (Test-Path -LiteralPath $vswhere)) { throw 'vswhere.exe not found; MSVC environment cannot be established.' }
-        $vs = (& $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath | Select-Object -First 1).Trim()
-        if (-not $vs) { throw 'Visual Studio x64 C++ build tools not found.' }
-        $devShell = Join-Path $vs 'Common7\Tools\Launch-VsDevShell.ps1'
-        if (-not (Test-Path -LiteralPath $devShell)) { throw "Developer shell missing: $devShell" }
-        . $devShell -Arch amd64 -HostArch amd64 | Out-Host
-        if (-not (Get-Command link.exe -ErrorAction SilentlyContinue) -or -not (Get-Command cl.exe -ErrorAction SilentlyContinue)) {
-            throw 'MSVC developer environment did not expose link.exe and cl.exe.'
-        }
-        $linkPath = (Get-Command link.exe).Source
-        $clPath = (Get-Command cl.exe).Source
-        $report.msvc = [ordered]@{
-            installation = $vs
-            developer_shell = $devShell
-            link = $linkPath
-            link_file_version = (Get-Item -LiteralPath $linkPath).VersionInfo.FileVersion
-            compiler = $clPath
-            compiler_file_version = (Get-Item -LiteralPath $clPath).VersionInfo.FileVersion
-            environment = 'initialized by Launch-VsDevShell.ps1 -Arch amd64 -HostArch amd64'
-        }
+        $report.msvc = Initialize-MsvcEnvironment
 
         $env:EMUTRIM_HOME = $ManagedRoot
         $checks = @(
