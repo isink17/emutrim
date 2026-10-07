@@ -1,16 +1,17 @@
 use super::ProcessStats;
 use std::collections::HashMap;
 use std::ffi::c_void;
-use std::fs::{self, OpenOptions};
+use std::fs::{self, File, OpenOptions};
 use std::io;
 use std::mem::{size_of, zeroed};
 use std::net::Ipv4Addr;
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
-use std::os::windows::io::AsRawHandle;
+use std::os::windows::io::{AsRawHandle, FromRawHandle};
 use std::path::PathBuf;
 use std::process::Command;
 use std::ptr;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -39,6 +40,10 @@ const JOB_ACCESS: u32 =
 const JOB_OBSERVE_AND_TERMINATE: u32 = JOB_OBJECT_QUERY | JOB_OBJECT_TERMINATE;
 const ERROR_ALREADY_EXISTS: u32 = 183;
 const ERROR_ACCESS_DENIED: i32 = 5;
+const ERROR_BROKEN_PIPE: u32 = 109;
+const HANDLE_FLAG_INHERIT: u32 = 1;
+const DIAGNOSTIC_TAIL_CAPACITY: usize = 64 * 1024;
+const DIAGNOSTIC_RENDER_LIMIT: usize = 12 * 1024;
 #[cfg(test)]
 const ERROR_FILE_NOT_FOUND: u32 = 2;
 const TOKEN_QUERY: u32 = 0x0008;
@@ -97,6 +102,13 @@ struct StartupInfo {
     stdin: Handle,
     stdout: Handle,
     stderr: Handle,
+}
+
+#[repr(C)]
+struct SecurityAttributes {
+    length: u32,
+    descriptor: *mut c_void,
+    inherit: i32,
 }
 
 #[repr(C)]
@@ -173,6 +185,20 @@ extern "system" {
     fn GetExitCodeProcess(process: Handle, code: *mut u32) -> i32;
     fn GetSystemDirectoryW(buffer: *mut u16, size: u32) -> u32;
     fn IsProcessInJob(process: Handle, job: Handle, result: *mut i32) -> i32;
+    fn CreatePipe(
+        read_pipe: *mut Handle,
+        write_pipe: *mut Handle,
+        attributes: *mut SecurityAttributes,
+        size: u32,
+    ) -> i32;
+    fn SetHandleInformation(handle: Handle, mask: u32, flags: u32) -> i32;
+    fn ReadFile(
+        file: Handle,
+        buffer: *mut c_void,
+        bytes_to_read: u32,
+        bytes_read: *mut u32,
+        overlapped: *mut c_void,
+    ) -> i32;
 }
 
 #[link(name = "bcrypt")]
@@ -565,6 +591,70 @@ pub(crate) struct OwnedProcess {
     job: PersistentJob,
     pid: u32,
     creation_ticks: u64,
+    diagnostics: Option<Arc<Mutex<DiagnosticTail>>>,
+}
+
+struct DiagnosticTail {
+    bytes: Vec<u8>,
+    read_error: Option<u32>,
+    reader_finished: bool,
+}
+
+impl DiagnosticTail {
+    fn new() -> Self {
+        Self {
+            bytes: Vec::with_capacity(DIAGNOSTIC_TAIL_CAPACITY),
+            read_error: None,
+            reader_finished: false,
+        }
+    }
+
+    fn set_read_error(&mut self, error: u32) {
+        self.read_error = Some(error);
+    }
+
+    fn push(&mut self, mut bytes: &[u8]) {
+        if bytes.len() >= DIAGNOSTIC_TAIL_CAPACITY {
+            self.bytes.clear();
+            bytes = &bytes[bytes.len() - DIAGNOSTIC_TAIL_CAPACITY..];
+        } else {
+            let excess = self
+                .bytes
+                .len()
+                .saturating_add(bytes.len())
+                .saturating_sub(DIAGNOSTIC_TAIL_CAPACITY);
+            self.bytes.drain(..excess);
+        }
+        self.bytes.extend_from_slice(bytes);
+    }
+
+    fn render(&self) -> Option<String> {
+        if self.bytes.is_empty() {
+            return None;
+        }
+        let start = self.bytes.len().saturating_sub(DIAGNOSTIC_RENDER_LIMIT);
+        let decoded = String::from_utf8_lossy(&self.bytes[start..]);
+        let mut rendered = String::with_capacity(decoded.len());
+        for character in decoded.chars() {
+            let character = if character == '\n' || character == '\r' || character == '\t' {
+                character
+            } else if character.is_control() {
+                '\u{fffd}'
+            } else {
+                character
+            };
+            rendered.push(character);
+        }
+        if rendered.len() > DIAGNOSTIC_RENDER_LIMIT {
+            let excess = rendered.len() - DIAGNOSTIC_RENDER_LIMIT;
+            let start = rendered
+                .char_indices()
+                .find_map(|(index, _)| (index >= excess).then_some(index))
+                .unwrap_or(rendered.len());
+            rendered.drain(..start);
+        }
+        Some(rendered)
+    }
 }
 
 pub(crate) struct JobProcessIdentity {
@@ -585,6 +675,22 @@ impl OwnedProcess {
     }
     pub(crate) fn creation_ticks(&self) -> u64 {
         self.creation_ticks
+    }
+
+    pub(crate) fn diagnostic_tail(&self) -> Option<String> {
+        let diagnostics = self.diagnostics.as_ref()?;
+        diagnostics
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .render()
+    }
+
+    pub(crate) fn diagnostic_read_error(&self) -> Option<u32> {
+        let diagnostics = self.diagnostics.as_ref()?;
+        diagnostics
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .read_error
     }
 
     pub(crate) fn listener_identity(&self, port: u16) -> io::Result<Option<JobProcessIdentity>> {
@@ -644,7 +750,11 @@ impl OwnedProcess {
     }
 }
 
-pub(crate) fn spawn_in_job(command: Command, job: &PersistentJob) -> io::Result<OwnedProcess> {
+pub(crate) fn spawn_in_job(
+    command: Command,
+    job: &PersistentJob,
+    capture_output: bool,
+) -> io::Result<OwnedProcess> {
     let executable = wide(command.get_program())?;
     let mut command_line = Vec::new();
     quote_helper_arg(command.get_program(), &mut command_line)?;
@@ -672,17 +782,30 @@ pub(crate) fn spawn_in_job(command: Command, job: &PersistentJob) -> io::Result<
     } else {
         standard_input
     };
-    let inherited_input = inherit_helper_handle(standard_input)?;
-    let stdout = OpenOptions::new().write(true).open("NUL")?;
-    let stderr = OpenOptions::new().write(true).open("NUL")?;
-    let inherited = [
-        inherited_input,
-        inherit_helper_handle(stdout.as_raw_handle().cast())?,
-        inherit_helper_handle(stderr.as_raw_handle().cast())?,
-        job.inheritable_handle()?,
-    ];
+    let mut inherited = vec![inherit_helper_handle(standard_input)?];
+    let (diagnostics, stdout, stderr) = if capture_output {
+        let (reader, writer) = create_diagnostic_pipe()?;
+        let tail = Arc::new(Mutex::new(DiagnosticTail::new()));
+        let thread_tail = Arc::clone(&tail);
+        thread::Builder::new()
+            .name("emutrim-launch-output".into())
+            .spawn(move || drain_diagnostic_pipe(reader, thread_tail))?;
+        let output = writer.0;
+        inherited.push(writer);
+        (Some(tail), output, output)
+    } else {
+        let stdout = OpenOptions::new().write(true).open("NUL")?;
+        let stderr = OpenOptions::new().write(true).open("NUL")?;
+        let stdout = inherit_helper_handle(stdout.as_raw_handle().cast())?;
+        let stderr = inherit_helper_handle(stderr.as_raw_handle().cast())?;
+        let stdout_handle = stdout.0;
+        let stderr_handle = stderr.0;
+        inherited.extend([stdout, stderr]);
+        (None, stdout_handle, stderr_handle)
+    };
+    inherited.push(job.inheritable_handle()?);
     let environment = environment_block(&command)?;
-    let mut handles = inherited.each_ref().map(|handle| handle.0);
+    let mut handles: Vec<_> = inherited.iter().map(|handle| handle.0).collect();
     let mut jobs = [job.handle.0];
     let mut attributes = HelperAttributes::new()?;
     attributes.set(0x0002_000d, &mut jobs)?;
@@ -691,8 +814,8 @@ pub(crate) fn spawn_in_job(command: Command, job: &PersistentJob) -> io::Result<
     startup.basic.size = size_of::<StartupInfoEx>() as u32;
     startup.basic.flags = 0x100;
     startup.basic.stdin = handles[0];
-    startup.basic.stdout = handles[1];
-    startup.basic.stderr = handles[2];
+    startup.basic.stdout = stdout;
+    startup.basic.stderr = stderr;
     startup.attributes = attributes.0.as_mut_ptr().cast();
     let mut info: ProcessInformation = unsafe { zeroed() };
     if unsafe {
@@ -716,6 +839,7 @@ pub(crate) fn spawn_in_job(command: Command, job: &PersistentJob) -> io::Result<
             format!("CreateProcessW in persistent Job {}: {error}", job.name()),
         ));
     }
+    drop(inherited);
     let process = OwnedHandle(info.process);
     let _thread = OwnedHandle(info.thread);
     let creation_ticks = match process_creation_ticks(&process) {
@@ -737,7 +861,77 @@ pub(crate) fn spawn_in_job(command: Command, job: &PersistentJob) -> io::Result<
         job: owned_job,
         pid: info.pid,
         creation_ticks,
+        diagnostics,
     })
+}
+
+fn create_diagnostic_pipe() -> io::Result<(File, OwnedHandle)> {
+    let mut read = ptr::null_mut();
+    let mut write = ptr::null_mut();
+    let mut security = SecurityAttributes {
+        length: size_of::<SecurityAttributes>() as u32,
+        descriptor: ptr::null_mut(),
+        inherit: 1,
+    };
+    if unsafe { CreatePipe(&mut read, &mut write, &mut security, 0) } == 0 {
+        let error = io::Error::last_os_error();
+        if !read.is_null() {
+            unsafe { CloseHandle(read) };
+        }
+        if !write.is_null() {
+            unsafe { CloseHandle(write) };
+        }
+        return Err(error);
+    }
+    let reader = unsafe { File::from_raw_handle(read) };
+    let writer = OwnedHandle(write);
+    if unsafe { SetHandleInformation(reader.as_raw_handle().cast(), HANDLE_FLAG_INHERIT, 0) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok((reader, writer))
+}
+
+fn drain_diagnostic_pipe(reader: File, tail: Arc<Mutex<DiagnosticTail>>) {
+    struct Finished(Arc<Mutex<DiagnosticTail>>);
+    impl Drop for Finished {
+        fn drop(&mut self) {
+            self.0
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .reader_finished = true;
+        }
+    }
+    let _finished = Finished(Arc::clone(&tail));
+    let mut buffer = [0u8; 8192];
+    loop {
+        let mut bytes_read = 0;
+        if unsafe {
+            ReadFile(
+                reader.as_raw_handle().cast(),
+                buffer.as_mut_ptr().cast(),
+                buffer.len() as u32,
+                &mut bytes_read,
+                ptr::null_mut(),
+            )
+        } == 0
+        {
+            let error = unsafe { GetLastError() };
+            if error != ERROR_BROKEN_PIPE {
+                let mut retained = tail
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                retained.set_read_error(error);
+            }
+            break;
+        }
+        if bytes_read == 0 {
+            break;
+        }
+        let mut retained = tail
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        retained.push(&buffer[..bytes_read as usize]);
+    }
 }
 
 fn environment_block(command: &Command) -> io::Result<Vec<u16>> {
@@ -2116,6 +2310,163 @@ mod tests {
         std::env::temp_dir().join(format!("{unique}.pid"))
     }
 
+    fn wait_for_owned_process(child: &OwnedProcess) -> u32 {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            if let Some(exit_code) = child.try_wait().unwrap() {
+                return exit_code;
+            }
+            assert!(Instant::now() < deadline, "test process did not exit");
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    #[test]
+    fn diagnostic_tail_retains_small_content_exactly() {
+        let mut tail = DiagnosticTail::new();
+        tail.push(b"small output\n");
+        assert_eq!(tail.render().as_deref(), Some("small output\n"));
+    }
+
+    #[test]
+    fn diagnostic_tail_discards_oldest_bytes_at_capacity() {
+        let mut tail = DiagnosticTail::new();
+        tail.push(&vec![b'a'; DIAGNOSTIC_TAIL_CAPACITY]);
+        tail.push(b"newest");
+        assert_eq!(tail.bytes.len(), DIAGNOSTIC_TAIL_CAPACITY);
+        assert_eq!(&tail.bytes[tail.bytes.len() - 6..], b"newest");
+        assert_eq!(tail.bytes[0], b'a');
+    }
+
+    #[test]
+    fn diagnostic_tail_render_is_smaller_than_retained_ring() {
+        let mut tail = DiagnosticTail::new();
+        tail.push(&vec![b'x'; DIAGNOSTIC_TAIL_CAPACITY]);
+        let rendered = tail.render().unwrap();
+        assert_eq!(rendered.len(), DIAGNOSTIC_RENDER_LIMIT);
+        assert!(rendered.bytes().all(|byte| byte == b'x'));
+    }
+
+    #[test]
+    fn diagnostic_tail_sanitizes_controls_and_invalid_utf8() {
+        let mut tail = DiagnosticTail::new();
+        tail.push(b"bad\xff\x1b\nline\tend");
+        assert_eq!(
+            tail.render().as_deref(),
+            Some("bad\u{fffd}\u{fffd}\nline\tend")
+        );
+    }
+
+    #[test]
+    fn persistent_job_diagnostics_capture_both_streams_and_exact_exit() {
+        let job = PersistentJob::create_unique().unwrap();
+        let mut command = Command::new(std::env::current_exe().unwrap());
+        command
+            .args([
+                "--exact",
+                "platform::windows::tests::persistent_job_diagnostic_child",
+                "--nocapture",
+            ])
+            .env("ET22_DIAGNOSTIC_CHILD", "1");
+        let child = spawn_in_job(command, &job, true).unwrap();
+        assert!(job.contains_open_process(&child.process).unwrap());
+        let exit_code = wait_for_owned_process(&child);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let tail = loop {
+            if let Some(tail) = child.diagnostic_tail() {
+                if tail.contains("ET22_STDOUT_SENTINEL") && tail.contains("ET22_STDERR_SENTINEL") {
+                    break tail;
+                }
+            }
+            assert!(
+                Instant::now() < deadline,
+                "diagnostic output was not drained"
+            );
+            thread::sleep(Duration::from_millis(10));
+        };
+        assert_eq!(exit_code, 7, "captured output: {tail}");
+        assert!(tail.contains("ET22_STDOUT_SENTINEL"));
+        assert!(tail.contains("ET22_STDERR_SENTINEL"));
+        assert!(tail.len() <= DIAGNOSTIC_RENDER_LIMIT);
+    }
+
+    #[test]
+    fn persistent_job_diagnostic_child() {
+        if std::env::var_os("ET22_DIAGNOSTIC_CHILD").is_none() {
+            return;
+        }
+        use std::io::Write;
+        let mut stdout = std::io::stdout().lock();
+        for _ in 0..20_000 {
+            stdout.write_all(b"ET22_DIAGNOSTIC_FILL\n").unwrap();
+        }
+        stdout.write_all(b"ET22_STDOUT_SENTINEL\n").unwrap();
+        drop(stdout);
+        let mut stderr = std::io::stderr().lock();
+        stderr.write_all(b"ET22_STDERR_SENTINEL\n").unwrap();
+        stderr.flush().unwrap();
+        std::process::exit(7);
+    }
+
+    #[test]
+    fn persistent_job_without_diagnostics_keeps_null_stdio() {
+        let job = PersistentJob::create_unique().unwrap();
+        let mut command = Command::new(std::env::current_exe().unwrap());
+        command
+            .args([
+                "--exact",
+                "platform::windows::tests::persistent_job_diagnostic_child",
+                "--nocapture",
+            ])
+            .env("ET22_DIAGNOSTIC_CHILD", "1");
+        let child = spawn_in_job(command, &job, false).unwrap();
+        assert!(job.contains_open_process(&child.process).unwrap());
+        assert_eq!(wait_for_owned_process(&child), 7);
+        assert_eq!(child.diagnostic_tail(), None);
+    }
+
+    #[test]
+    fn persistent_job_diagnostic_drain_finishes_after_job_cleanup() {
+        let job = PersistentJob::create_unique().unwrap();
+        let mut command = Command::new(std::env::current_exe().unwrap());
+        command
+            .args([
+                "--exact",
+                "platform::windows::tests::persistent_job_diagnostic_sleep_child",
+                "--nocapture",
+            ])
+            .env("ET22_DIAGNOSTIC_SLEEP_CHILD", "1");
+        let child = spawn_in_job(command, &job, true).unwrap();
+        assert!(job.contains_open_process(&child.process).unwrap());
+        child.terminate_job().unwrap();
+        let _ = wait_for_owned_process(&child);
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let diagnostics = child.diagnostics.as_ref().unwrap();
+            if diagnostics
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .reader_finished
+            {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "diagnostic reader did not reach EOF"
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(child.active_job_processes().unwrap(), 0);
+    }
+
+    #[test]
+    fn persistent_job_diagnostic_sleep_child() {
+        if std::env::var_os("ET22_DIAGNOSTIC_SLEEP_CHILD").is_some() {
+            thread::sleep(Duration::from_secs(30));
+        }
+    }
+
     #[test]
     fn persistent_job_owner_helper() {
         if std::env::var_os("ET22_JOB_OWNER").is_none() {
@@ -2137,7 +2488,7 @@ mod tests {
                 "ET22_JOB_SLEEP_MS",
                 std::env::var("ET22_JOB_SLEEP_MS").unwrap(),
             );
-        let member = spawn_in_job(command, &job).unwrap();
+        let member = spawn_in_job(command, &job, false).unwrap();
         println!("JOB_GENERATION={}", job.generation());
         println!("MEMBER_PID={}", member.id());
         // Closing the creating handle and this helper process must not lose Job identity.

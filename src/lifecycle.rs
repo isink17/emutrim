@@ -153,7 +153,7 @@ fn run_reserved_launch(
                     return run_reserved_job_transaction(
                         &mut reservation,
                         &job,
-                        || command.spawn_in_job(&job),
+                        || command.spawn_in_job(&job, timings),
                         |child| wait_for_job_launch(child, name, serial, port, &job, timings),
                     );
                 }
@@ -620,7 +620,14 @@ fn wait_for_job_launch(
         },
         |remaining| thread::sleep(remaining.min(Duration::from_millis(500))),
         &mut timing,
-    )?;
+    )
+    .map_err(|error| {
+        with_job_diagnostic_tail(
+            error,
+            child.diagnostic_tail(),
+            child.diagnostic_read_error(),
+        )
+    })?;
     if timing.console.is_none() {
         return Err(io::Error::new(
             io::ErrorKind::TimedOut,
@@ -685,7 +692,14 @@ fn wait_for_job_launch(
         || child.try_wait(),
         |remaining| thread::sleep(remaining.min(Duration::from_millis(500))),
         || {},
-    )?;
+    )
+    .map_err(|error| {
+        with_job_diagnostic_tail(
+            error,
+            child.diagnostic_tail(),
+            child.diagnostic_read_error(),
+        )
+    })?;
     match boot {
         crate::BootWait::Ready => {}
         crate::BootWait::TimedOut => {
@@ -800,6 +814,31 @@ fn job_boot_exit_error(serial: &str, exit_code: u32) -> io::Error {
             "{serial}: emulator process exited before Android boot completed (exit code 0x{exit_code:08x} / {exit_code})"
         ),
     )
+}
+
+#[cfg(any(windows, test))]
+fn with_job_diagnostic_tail(
+    error: io::Error,
+    tail: Option<String>,
+    read_error: Option<u32>,
+) -> io::Error {
+    let message = error.to_string();
+    if !message.contains("emulator process exited") {
+        return error;
+    }
+    let mut diagnostic = String::new();
+    if let Some(tail) = tail {
+        diagnostic.push_str(&format!("; Emulator launch output tail:\n---\n{tail}\n---"));
+    }
+    if let Some(read_error) = read_error {
+        diagnostic.push_str(&format!(
+            "; Emulator launch output capture failed (Win32 {read_error})"
+        ));
+    }
+    if diagnostic.is_empty() {
+        return error;
+    }
+    io::Error::new(error.kind(), format!("{message}{diagnostic}"))
 }
 
 #[cfg(test)]
@@ -921,6 +960,42 @@ mod tests {
         .unwrap();
         assert_eq!(result, crate::BootWait::Ready);
         assert!(*ready_called.borrow());
+    }
+
+    #[test]
+    fn job_launch_exit_diagnostic_keeps_status_and_appends_tail() {
+        let error = with_job_diagnostic_tail(
+            job_launch_exit_error("emulator-5566", 1),
+            Some("Emulator initialization failed".into()),
+            None,
+        );
+        assert_eq!(
+            error.to_string(),
+            "emulator-5566: emulator process exited before ADB transport became ready (exit code 0x00000001 / 1); Emulator launch output tail:\n---\nEmulator initialization failed\n---"
+        );
+    }
+
+    #[test]
+    fn job_boot_exit_diagnostic_keeps_status_and_appends_tail() {
+        let error = with_job_diagnostic_tail(
+            job_boot_exit_error("emulator-5566", 0xc000_0005),
+            Some("Emulator boot failure".into()),
+            None,
+        );
+        assert_eq!(
+            error.to_string(),
+            "emulator-5566: emulator process exited before Android boot completed (exit code 0xc0000005 / 3221225477); Emulator launch output tail:\n---\nEmulator boot failure\n---"
+        );
+    }
+
+    #[test]
+    fn job_launch_exit_reports_diagnostic_reader_failure() {
+        let error =
+            with_job_diagnostic_tail(job_launch_exit_error("emulator-5566", 1), None, Some(5));
+        assert_eq!(
+            error.to_string(),
+            "emulator-5566: emulator process exited before ADB transport became ready (exit code 0x00000001 / 1); Emulator launch output capture failed (Win32 5)"
+        );
     }
 
     #[test]

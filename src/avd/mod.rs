@@ -627,8 +627,9 @@ impl PreparedCommand {
     pub(crate) fn spawn_in_job(
         self,
         job: &crate::platform::PersistentJob,
+        capture_output: bool,
     ) -> io::Result<crate::platform::OwnedProcess> {
-        crate::platform::spawn_in_job(self.0, job)
+        crate::platform::spawn_in_job(self.0, job, capture_output)
     }
 
     #[cfg(not(windows))]
