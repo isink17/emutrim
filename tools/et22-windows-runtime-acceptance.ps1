@@ -41,8 +41,10 @@ $report = [ordered]@{
     reservation_inventory = $null
     reservation = $null
     launch_process = $null
+    job_active_processes = $null
     process_topology = @()
     console_owner_pid = $null
+    console_owner_creation_ticks = $null
     qemu_pid = $null
     status_output = $null
     stop_output = $null
@@ -523,11 +525,24 @@ using System;
 using System.Runtime.InteropServices;
 public static class Et22JobProbe {
   [StructLayout(LayoutKind.Sequential)] public struct Accounting { public long TotalUserTime; public long TotalKernelTime; public long ThisPeriodTotalUserTime; public long ThisPeriodTotalKernelTime; public uint TotalPageFaultCount; public uint TotalProcesses; public uint ActiveProcesses; public uint TotalTerminatedProcesses; }
+  [StructLayout(LayoutKind.Sequential)] public struct FileTime { public uint Low; public uint High; }
   [DllImport("kernel32.dll", CharSet=CharSet.Unicode, SetLastError=true)] public static extern IntPtr OpenJobObject(uint access, bool inherit, string name);
   [DllImport("kernel32.dll", SetLastError=true)] public static extern bool IsProcessInJob(IntPtr process, IntPtr job, out bool result);
   [DllImport("kernel32.dll", SetLastError=true)] public static extern bool QueryInformationJobObject(IntPtr job, int infoClass, out Accounting info, uint length, IntPtr returned);
-  [DllImport("kernel32.dll")] public static extern IntPtr OpenProcess(uint access, bool inherit, uint pid);
+  [DllImport("kernel32.dll", SetLastError=true)] public static extern IntPtr OpenProcess(uint access, bool inherit, uint pid);
+  [DllImport("kernel32.dll", SetLastError=true)] private static extern bool GetProcessTimes(IntPtr process, out FileTime creation, out FileTime exit, out FileTime kernel, out FileTime user);
   [DllImport("kernel32.dll")] public static extern bool CloseHandle(IntPtr handle);
+  public static bool TryGetCreationTicks(IntPtr process, out ulong ticks, out int error) {
+    ticks = 0;
+    error = 0;
+    FileTime creation, exit, kernel, user;
+    if (!GetProcessTimes(process, out creation, out exit, out kernel, out user)) {
+      error = Marshal.GetLastWin32Error();
+      return false;
+    }
+    ticks = ((ulong)creation.High << 32) | creation.Low;
+    return true;
+  }
 }
 '@
         Add-Type -TypeDefinition $jobSource -ErrorAction Stop
@@ -537,17 +552,54 @@ public static class Et22JobProbe {
         try {
             $account = [Et22JobProbe+Accounting]::new()
             if (-not [Et22JobProbe]::QueryInformationJobObject($job, 1, [ref]$account, [Runtime.InteropServices.Marshal]::SizeOf($account), [IntPtr]::Zero)) { throw 'Exact Job accounting query failed.' }
+            $report.job_active_processes = [uint32]$account.ActiveProcesses
+            if ($account.ActiveProcesses -eq 0) { throw 'Exact Job has no active members immediately after start.' }
             $pids = @(Get-CimInstance Win32_Process | Select-Object ProcessId,ParentProcessId,Name,ExecutablePath,CommandLine,CreationDate)
-            $launcherProcess = $pids | Where-Object ProcessId -eq $record.windows_job.process_id | Select-Object -First 1
-            if ($launcherProcess) {
-                $actualCreationTicks = ([datetime]$launcherProcess.CreationDate).ToFileTimeUtc()
-                if ($actualCreationTicks -ne [long]$record.windows_job.process_creation_ticks) { throw 'Recorded launcher PID was reused by a different live process.' }
-                $report.launch_process = [ordered]@{ state='live'; pid=$record.windows_job.process_id; creation_ticks=$actualCreationTicks }
-            } else {
+            $recordedLauncherPid = [uint32]$record.windows_job.process_id
+            $launcherHandle = [Et22JobProbe]::OpenProcess(0x1000, $false, $recordedLauncherPid)
+            if ($launcherHandle -eq [IntPtr]::Zero) {
+                $openError = [Runtime.InteropServices.Marshal]::GetLastWin32Error()
+                if ($openError -ne 87) { throw "Could not open recorded launcher PID $recordedLauncherPid (Win32 $openError)." }
                 $report.launch_process = [ordered]@{ state='exited'; pid=$record.windows_job.process_id; creation_ticks=$record.windows_job.process_creation_ticks }
+                $launcherProcess = $null
+            } else {
+                try {
+                    $actualCreationTicks = [uint64]0
+                    $timeError = 0
+                    if (-not [Et22JobProbe]::TryGetCreationTicks($launcherHandle, [ref]$actualCreationTicks, [ref]$timeError)) { throw "GetProcessTimes failed for recorded launcher PID $recordedLauncherPid (Win32 $timeError)." }
+                    if ($actualCreationTicks -ne [uint64]$record.windows_job.process_creation_ticks) {
+                        $launcherProcess = $pids | Where-Object ProcessId -eq $recordedLauncherPid | Select-Object -First 1
+                        $currentMember = $false
+                        if (-not [Et22JobProbe]::IsProcessInJob($launcherHandle, $job, [ref]$currentMember)) { throw "Job membership query failed for reused launcher PID $recordedLauncherPid." }
+                        $launcherImage = $null
+                        $launcherExecutable = $null
+                        $launcherCommandLine = $null
+                        $launcherCimCreation = $null
+                        if ($launcherProcess) {
+                            $launcherImage = $launcherProcess.Name
+                            $launcherExecutable = $launcherProcess.ExecutablePath
+                            $launcherCommandLine = $launcherProcess.CommandLine
+                            $launcherCimCreation = [string]$launcherProcess.CreationDate
+                        }
+                        $report.launch_process = [ordered]@{
+                            state = 'pid_reused'
+                            pid = $recordedLauncherPid
+                            expected_creation_ticks = [uint64]$record.windows_job.process_creation_ticks
+                            actual_creation_ticks = $actualCreationTicks
+                            image = $launcherImage
+                            executable = $launcherExecutable
+                            command_line = $launcherCommandLine
+                            cim_creation = $launcherCimCreation
+                            exact_job_member = $currentMember
+                        }
+                        throw 'Recorded launcher PID is live with different Win32 GetProcessTimes creation ticks.'
+                    }
+                    $report.launch_process = [ordered]@{ state='live'; pid=$recordedLauncherPid; creation_ticks=$actualCreationTicks }
+                    $launcherProcess = $pids | Where-Object ProcessId -eq $recordedLauncherPid | Select-Object -First 1
+                } finally { [void][Et22JobProbe]::CloseHandle($launcherHandle) }
             }
             $relatedIds = [System.Collections.Generic.HashSet[int]]::new()
-            [void]$relatedIds.Add([int]$record.windows_job.process_id)
+            if ($launcherProcess) { [void]$relatedIds.Add([int]$record.windows_job.process_id) }
             foreach ($proc in $pids) {
                 if ($proc.Name -match '(?i)qemu' -and $proc.CommandLine -match [regex]::Escape($AvdName)) {
                     [void]$relatedIds.Add([int]$proc.ProcessId)
@@ -566,22 +618,29 @@ public static class Et22JobProbe {
             $related = @($pids | Where-Object { $relatedIds.Contains([int]$_.ProcessId) })
             $topology = foreach ($proc in $related) {
                 $handle = [Et22JobProbe]::OpenProcess(0x1000, $false, [uint32]$proc.ProcessId)
-                $member = $false
-                if ($handle -ne [IntPtr]::Zero) {
-                    try { $ok = [Et22JobProbe]::IsProcessInJob($handle, $job, [ref]$member); if (-not $ok) { throw "Job membership query failed for PID $($proc.ProcessId)." } }
-                    finally { [void][Et22JobProbe]::CloseHandle($handle) }
+                if ($handle -eq [IntPtr]::Zero) {
+                    $openError = [Runtime.InteropServices.Marshal]::GetLastWin32Error()
+                    throw "Could not open related process PID $($proc.ProcessId) for identity/topology (Win32 $openError)."
                 }
-                [pscustomobject]@{ pid=$proc.ProcessId; parent_pid=$proc.ParentProcessId; image=$proc.Name; executable=$proc.ExecutablePath; creation=$proc.CreationDate; creation_ticks=([datetime]$proc.CreationDate).ToFileTimeUtc(); exact_job_member=$member }
+                try {
+                    $creationTicks = [uint64]0
+                    $timeError = 0
+                    if (-not [Et22JobProbe]::TryGetCreationTicks($handle, [ref]$creationTicks, [ref]$timeError)) { throw "GetProcessTimes failed for related process PID $($proc.ProcessId) (Win32 $timeError)." }
+                    $member = $false
+                    if (-not [Et22JobProbe]::IsProcessInJob($handle, $job, [ref]$member)) { throw "Job membership query failed for PID $($proc.ProcessId)." }
+                    [pscustomobject]@{ pid=$proc.ProcessId; parent_pid=$proc.ParentProcessId; image=$proc.Name; executable=$proc.ExecutablePath; command_line=$proc.CommandLine; creation=$proc.CreationDate; creation_ticks=$creationTicks; exact_job_member=$member }
+                } finally { [void][Et22JobProbe]::CloseHandle($handle) }
             }
             $report.process_topology = @($topology)
-            if ($account.ActiveProcesses -eq 0) { throw 'Exact Job has no active members immediately after start.' }
             $launchIdentity = $topology | Where-Object pid -eq $record.windows_job.process_id | Select-Object -First 1
             $consoleIdentity = $topology | Where-Object pid -eq $listener[0] | Select-Object -First 1
+            if ($launcherProcess -and (-not $launchIdentity -or [uint64]$launchIdentity.creation_ticks -ne [uint64]$record.windows_job.process_creation_ticks)) { throw 'Recorded launcher identity changed during topology capture.' }
             if ($launcherProcess -and (-not $launchIdentity -or -not $launchIdentity.exact_job_member)) { throw 'Live recorded launcher is not a member of exact Job.' }
             if (-not $consoleIdentity -or -not $consoleIdentity.exact_job_member) { throw 'Console listener owner is not a member of exact Job.' }
             if (-not ($topology | Where-Object { $_.image -match '(?i)qemu' -and $_.exact_job_member })) { throw 'No positively identified QEMU process inside exact Job.' }
             if ($topology | Where-Object { $_.exact_job_member -ne $true }) { throw 'A related launch descendant is outside exact Job.' }
             $report.console_owner_pid = [int]$listener[0]
+            $report.console_owner_creation_ticks = [uint64]$consoleIdentity.creation_ticks
             $report.qemu_pid = [int](($topology | Where-Object { $_.image -match '(?i)qemu' -and $_.exact_job_member } | Select-Object -First 1).pid)
             $self = [Et22JobProbe]::OpenProcess(0x1000, $false, [uint32]$PID)
             if ($self -eq [IntPtr]::Zero) { throw 'Could not open unrelated PowerShell process for negative Job membership control.' }
@@ -599,19 +658,38 @@ public static class Et22JobProbe {
         }
         $listenerAfterAuth = @(Get-NetTCPConnection -State Listen -LocalPort $port -ErrorAction SilentlyContinue | Select-Object -ExpandProperty OwningProcess -Unique)
         if ($listenerAfterAuth.Count -ne 1 -or [int]$listenerAfterAuth[0] -ne $report.console_owner_pid) { throw 'Console listener owner changed during status authentication.' }
+        $listenerHandle = [Et22JobProbe]::OpenProcess(0x1000, $false, [uint32]$listenerAfterAuth[0])
+        if ($listenerHandle -eq [IntPtr]::Zero) { throw "Could not reopen console listener PID $($listenerAfterAuth[0]) after status (Win32 $([Runtime.InteropServices.Marshal]::GetLastWin32Error()))." }
+        try {
+            $listenerTicks = [uint64]0
+            $timeError = 0
+            if (-not [Et22JobProbe]::TryGetCreationTicks($listenerHandle, [ref]$listenerTicks, [ref]$timeError)) { throw "GetProcessTimes failed for console listener after status (Win32 $timeError)." }
+            if ($listenerTicks -ne [uint64]$report.console_owner_creation_ticks) { throw 'Console listener PID was reused during status authentication.' }
+        } finally { [void][Et22JobProbe]::CloseHandle($listenerHandle) }
         $report.stop_output = Invoke-EmuTrim -Arguments @('stop', $serial) -Name 'stop'
         $after = ConvertFrom-EmuTrimJson (Invoke-EmuTrim -Arguments @('devices', '--json') -Name 'post-stop-devices')
         $report.inventory_after = $after
         if (-not $after.adb_available) { throw 'ADB observation unavailable after stop; serial disappearance is unknown.' }
         if ($after.targets | Where-Object serial -eq $serial) { throw 'Exact ADB serial remains after stop.' }
         if (Get-NetTCPConnection -State Listen -LocalPort $port -ErrorAction SilentlyContinue) { throw "Console listener remains on port $port after stop." }
-        $postStopPids = @(Get-CimInstance Win32_Process | Select-Object ProcessId,CreationDate)
-        $stillAlive = @($report.process_topology | Where-Object {
-            $expectedPid = [int]$_.pid
-            $expectedTicks = [long]$_.creation_ticks
-            $postStopPids | Where-Object { [int]$_.ProcessId -eq $expectedPid -and ([datetime]$_.CreationDate).ToFileTimeUtc() -eq $expectedTicks }
-        })
-        if ($stillAlive.Count -gt 0) { throw "Owned process(es) remain after stop: $(($stillAlive.pid -join ', '))." }
+        $stillAlive = @()
+        foreach ($captured in $report.process_topology) {
+            $capturedPid = [uint32]$captured.pid
+            $capturedTicks = [uint64]$captured.creation_ticks
+            $handle = [Et22JobProbe]::OpenProcess(0x1000, $false, $capturedPid)
+            if ($handle -eq [IntPtr]::Zero) {
+                $openError = [Runtime.InteropServices.Marshal]::GetLastWin32Error()
+                if ($openError -eq 87) { continue }
+                throw "Could not observe captured process PID $capturedPid after stop (Win32 $openError)."
+            }
+            try {
+                $actualTicks = [uint64]0
+                $timeError = 0
+                if (-not [Et22JobProbe]::TryGetCreationTicks($handle, [ref]$actualTicks, [ref]$timeError)) { throw "GetProcessTimes failed for captured PID $capturedPid after stop (Win32 $timeError)." }
+                if ($actualTicks -eq $capturedTicks) { $stillAlive += $capturedPid }
+            } finally { [void][Et22JobProbe]::CloseHandle($handle) }
+        }
+        if ($stillAlive.Count -gt 0) { throw "Owned process(es) remain after stop: $($stillAlive -join ', ')." }
         $job = [Et22JobProbe]::OpenJobObject(0x0004, $false, $jobName)
         if ($job -eq [IntPtr]::Zero) {
             $openError = [Runtime.InteropServices.Marshal]::GetLastWin32Error()
