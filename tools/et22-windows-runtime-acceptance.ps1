@@ -475,14 +475,20 @@ try {
         if ($observedReservation.Count -ne 1 -or $observedReservation[0].state -ne 'verified-active') { throw 'Post-start inventory did not show exactly one VERIFIED_ACTIVE reservation.' }
         $report.reservation_inventory = $observedReservation[0]
         $authority = Join-Path $env:LOCALAPPDATA 'EmuTrim\reservations-v1'
-        $records = @(Get-ChildItem -LiteralPath $authority -Filter '*.json' -File | ForEach-Object {
-            try { Get-Content -LiteralPath $_.FullName -Raw | ConvertFrom-Json } catch { $null }
-        } | Where-Object { $_.port -eq $port -and $_.serial -eq $serial -and $_.avd.name -eq $AvdName })
-        if ($records.Count -ne 1) { throw "Expected one exact durable reservation record; found $($records.Count)." }
-        $record = $records[0]
-        if ($record.state -ne 'VERIFIED_ACTIVE' -or -not $record.windows_job.generation -or -not $record.windows_job.process_id -or -not $record.windows_job.process_creation_ticks) {
+        $recordPath = Join-Path $authority ("{0}.lock" -f $port)
+        if (-not (Test-Path -LiteralPath $recordPath -PathType Leaf)) { throw "Exact durable reservation record is missing: $recordPath" }
+        try {
+            $record = Get-Content -LiteralPath $recordPath -Raw | ConvertFrom-Json
+        } catch {
+            throw "Exact durable reservation record is unreadable or malformed: $recordPath"
+        }
+        if ($record.port -ne $port -or $record.serial -cne $serial -or $record.avd.name -cne $AvdName) {
+            throw 'Durable reservation identity does not match selected console port, serial, or AVD name.'
+        }
+        if ($record.state -cne 'VERIFIED_ACTIVE' -or [string]::IsNullOrEmpty([string]$record.windows_job.generation) -or $null -eq $record.windows_job.process_id -or [uint32]$record.windows_job.process_id -eq 0 -or $null -eq $record.windows_job.process_creation_ticks -or [uint64]$record.windows_job.process_creation_ticks -eq 0) {
             throw 'Durable reservation lacks VERIFIED_ACTIVE state or complete Windows Job/process identity.'
         }
+        $report.reservation_record_path = $recordPath
         $expectedAvdPath = [IO.Path]::GetFullPath((Split-Path $selectedAvd.config_path -Parent))
         if ([IO.Path]::GetFullPath([string]$record.avd.path) -ine $expectedAvdPath) { throw 'Durable reservation AVD path does not match selected managed AVD.' }
         $report.reservation = $record
