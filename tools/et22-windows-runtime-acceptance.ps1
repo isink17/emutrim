@@ -646,7 +646,7 @@ try {
         $stableTopology = $false
         $launcherWasLive = $true
         for ($attempt = 1; $attempt -le $topologyLimit -and -not $stableTopology; $attempt++) {
-            $attemptEvidence = [ordered]@{ attempt=$attempt; result='IN_PROGRESS'; candidate_pids=@(); vanished_pids=@(); newly_appearing_pids=@(); listener_pid=$null; listener_changes=@(); qemu_candidate_pids=@() }
+            $attemptEvidence = [ordered]@{ attempt=$attempt; result='IN_PROGRESS'; candidate_pids=@(); vanished_pids=@(); newly_appearing_pids=@(); listener_pid=$null; listener_changes=@(); listener_probe=$null; qemu_candidate_pids=@() }
             $report.topology_observation_attempts += $attemptEvidence
             $pids = @(Get-CimInstance Win32_Process | Select-Object ProcessId,ParentProcessId,Name,ExecutablePath,CommandLine,CreationDate)
             $launcherProcess = $null
@@ -697,7 +697,8 @@ try {
             $listenerAfter = @(Get-NetTCPConnection -State Listen -LocalPort $port -ErrorAction SilentlyContinue | Select-Object -ExpandProperty OwningProcess -Unique)
             if ($listenerAfter.Count -ne 1 -or [int]$listenerAfter[0] -ne [int]$listener[0]) { $attemptEvidence.result='STALE_LISTENER'; $attemptEvidence.listener_changes=@($listenerAfter); if ($attempt -lt $topologyLimit) { Start-Sleep -Milliseconds 50 }; continue }
             $consoleProbe = Invoke-NativeJobProbe -Arguments @('process', [string]$listener[0])
-            $consoleRow = @($topology | Where-Object pid -eq [int]$listener[0] | Select-Object -First 1)
+            $consoleRow = @($topology | Where-Object { [int]$_.pid -eq [int]$listener[0] } | Select-Object -First 1)
+            $attemptEvidence.listener_probe = [ordered]@{ ok=[bool]$consoleProbe.ok; stage=$consoleProbe.stage; win32_error=$consoleProbe.win32_error; creation_ticks=$consoleProbe.creation_ticks; topology_row_count=$consoleRow.Count; topology_creation_ticks=if ($consoleRow.Count -eq 1) { [uint64]$consoleRow[0].creation_ticks } else { $null } }
             if (-not $consoleProbe.ok -or $consoleRow.Count -ne 1 -or [uint64]$consoleProbe.creation_ticks -ne [uint64]$consoleRow[0].creation_ticks) { $attemptEvidence.result='STALE_LISTENER_IDENTITY'; if ($attempt -lt $topologyLimit) { Start-Sleep -Milliseconds 50 }; continue }
             $secondPids = @(Get-CimInstance Win32_Process | Select-Object ProcessId,ParentProcessId,Name,ExecutablePath,CommandLine,CreationDate)
             $secondLauncher = $null
@@ -715,7 +716,7 @@ try {
             $newIds = @($secondRelated | Where-Object { -not $probedIds.Contains([int]$_.ProcessId) } | ForEach-Object { [int]$_.ProcessId })
             $attemptEvidence.newly_appearing_pids = $newIds
             $listenerFinal = @(Get-NetTCPConnection -State Listen -LocalPort $port -ErrorAction SilentlyContinue | Select-Object -ExpandProperty OwningProcess -Unique)
-            if ($secondQemu.Count -eq 0 -or $listenerFinal.Count -ne 1 -or [int]$listenerFinal[0] -ne [int]$listener[0] -or -not ($secondRelated | Where-Object ProcessId -eq [int]$listener[0]) -or $newIds.Count -gt 0) {
+            if ($secondQemu.Count -eq 0 -or $listenerFinal.Count -ne 1 -or [int]$listenerFinal[0] -ne [int]$listener[0] -or -not ($secondRelated | Where-Object { [int]$_.ProcessId -eq [int]$listener[0] }) -or $newIds.Count -gt 0) {
                 $attemptEvidence.result='STALE_SECOND_SNAPSHOT'
                 if ($listenerFinal.Count -ne 1 -or [int]$listenerFinal[0] -ne [int]$listener[0]) { $attemptEvidence.listener_changes=@($listenerFinal) }
                 if ($attempt -lt $topologyLimit) { Start-Sleep -Milliseconds 50 }; continue
