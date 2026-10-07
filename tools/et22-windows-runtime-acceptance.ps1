@@ -1,0 +1,430 @@
+[CmdletBinding()]
+param(
+    [Parameter(Mandatory = $true)]
+    [ValidatePattern('^[0-9a-f]{40}$')]
+    [string] $ExpectedSha,
+
+    [string] $ManagedRoot = (Join-Path $env:USERPROFILE '.emutrim-testlab'),
+    [string] $AvdName,
+    [switch] $PreflightOnly,
+    [switch] $RunRuntime
+)
+
+$ErrorActionPreference = 'Stop'
+$repo = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
+$binary = Join-Path $repo 'target\release\emutrim.exe'
+$evidenceRoot = Join-Path $ManagedRoot 'evidence'
+$null = New-Item -ItemType Directory -Path $evidenceRoot -Force
+$started = $false
+$report = [ordered]@{
+    schema = 1
+    started_utc = [DateTime]::UtcNow.ToString('o')
+    git_sha = $null
+    binary_sha256 = $null
+    windows = $null
+    msvc = $null
+    local_app_data_security = 'not_checked'
+    managed_root = $ManagedRoot
+    sdk_root = $null
+    initial_inventory = $null
+    avd = $null
+    adb = $null
+    emulator = $null
+    acceleration = $null
+    license_status = 'not checked'
+    managed_setup_status = $null
+    console_authentication = 'not_checked'
+    inventory_before = $null
+    start_output = $null
+    start_cli_exited = $false
+    serial = $null
+    reservation_inventory = $null
+    reservation = $null
+    launch_process = $null
+    process_topology = @()
+    console_owner_pid = $null
+    qemu_pid = $null
+    status_output = $null
+    stop_output = $null
+    inventory_after = $null
+    job_quiescence = 'not_checked'
+    result = 'preflight_incomplete'
+    errors = [System.Collections.Generic.List[string]]::new()
+}
+
+function Invoke-Checked {
+    param([string] $File, [string[]] $Arguments, [string] $LogPath)
+    & $File @Arguments 2>&1 | Tee-Object -FilePath $LogPath
+    if ($LASTEXITCODE -ne 0) { throw "Command failed ($LASTEXITCODE): $File $($Arguments -join ' ')" }
+}
+
+function Invoke-EmuTrim {
+    param([string[]] $Arguments, [string] $Name)
+    $log = Join-Path $evidenceRoot "$Name.log"
+    $output = & $binary @Arguments 2>&1
+    $code = $LASTEXITCODE
+    $output | Set-Content -LiteralPath $log -Encoding utf8
+    if ($code -ne 0) { throw "EmuTrim $($Arguments -join ' ') failed ($code); see $log" }
+    return (($output | ForEach-Object { [string]$_ }) -join "`n")
+}
+
+function ConvertFrom-EmuTrimJson {
+    param([string] $Text)
+    $envelope = $Text | ConvertFrom-Json
+    if ($null -eq $envelope.ok) { throw 'EmuTrim JSON envelope is malformed.' }
+    if (-not $envelope.ok) { throw "EmuTrim JSON command failed: $($envelope.error.message)" }
+    return $envelope.data
+}
+
+function Save-Evidence {
+    $report.finished_utc = [DateTime]::UtcNow.ToString('o')
+    New-Item -ItemType Directory -Path $evidenceRoot -Force | Out-Null
+    $json = $report | ConvertTo-Json -Depth 12
+    Set-Content -LiteralPath (Join-Path $evidenceRoot 'et22-runtime-evidence.json') -Value $json -Encoding utf8
+    $lines = @(
+        '# ET-22 Windows runtime evidence',
+        '',
+        "- Result: $($report.result)",
+        "- Git SHA: $($report.git_sha)",
+        "- Binary SHA-256: $($report.binary_sha256)",
+        "- Windows: $($report.windows)",
+        "- MSVC: $($report.msvc | ConvertTo-Json -Compress)",
+        "- LocalAppData invariant: $($report.local_app_data_security)",
+        "- Managed root: $($report.managed_root)",
+        "- Managed SDK: $($report.sdk_root)",
+        "- AVD: $($report.avd | ConvertTo-Json -Compress)",
+        "- ADB: $($report.adb)",
+        "- Emulator: $($report.emulator)",
+        "- Acceleration: $($report.acceleration)",
+        "- Licenses: $($report.license_status)",
+        "- Console authentication: $($report.console_authentication)",
+        "- Serial: $($report.serial)",
+        "- Reservation: $($report.reservation | ConvertTo-Json -Compress)",
+        "- Job quiescence: $($report.job_quiescence)",
+        '',
+        'Process topology and raw command output are in the JSON report and adjacent logs.',
+        'This script never edits or retires reservation records.'
+    )
+    Set-Content -LiteralPath (Join-Path $evidenceRoot 'et22-runtime-evidence.md') -Value $lines -Encoding utf8
+}
+
+try {
+    if ($PreflightOnly -and $RunRuntime) { throw 'Choose either -PreflightOnly or -RunRuntime, not both.' }
+    if (-not [Environment]::Is64BitOperatingSystem -or $env:PROCESSOR_ARCHITECTURE -ne 'AMD64') {
+        throw 'ET-22 runtime acceptance requires Windows x86_64 / AMD64.'
+    }
+    $os = Get-CimInstance Win32_OperatingSystem
+    $report.windows = "$($os.Caption), version $($os.Version), build $($os.BuildNumber), $env:PROCESSOR_ARCHITECTURE"
+
+    Push-Location $repo
+    try {
+        $branch = (& git rev-parse --abbrev-ref HEAD).Trim()
+        $sha = (& git rev-parse HEAD).Trim()
+        $report.git_sha = $sha
+        if ($sha -ne $ExpectedSha) { throw "Wrong Git SHA: expected $ExpectedSha, found $sha." }
+        & git diff --quiet
+        $worktreeDirty = $LASTEXITCODE -ne 0
+        & git diff --cached --quiet
+        $indexDirty = $LASTEXITCODE -ne 0
+        if ($worktreeDirty -or $indexDirty) {
+            throw 'Tracked worktree/index must be clean. Untracked files are preserved and allowed.'
+        }
+        if ($branch -ne 'feature/et-22-windows-launch-integration') { throw "Unexpected branch: $branch" }
+
+        $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+        if (-not (Test-Path -LiteralPath $vswhere)) { throw 'vswhere.exe not found; MSVC environment cannot be established.' }
+        $vs = (& $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath | Select-Object -First 1).Trim()
+        if (-not $vs) { throw 'Visual Studio x64 C++ build tools not found.' }
+        $devShell = Join-Path $vs 'Common7\Tools\Launch-VsDevShell.ps1'
+        if (-not (Test-Path -LiteralPath $devShell)) { throw "Developer shell missing: $devShell" }
+        . $devShell -Arch amd64 -HostArch amd64 | Out-Host
+        if (-not (Get-Command link.exe -ErrorAction SilentlyContinue) -or -not (Get-Command cl.exe -ErrorAction SilentlyContinue)) {
+            throw 'MSVC developer environment did not expose link.exe and cl.exe.'
+        }
+        $linkPath = (Get-Command link.exe).Source
+        $clPath = (Get-Command cl.exe).Source
+        $report.msvc = [ordered]@{
+            installation = $vs
+            developer_shell = $devShell
+            link = $linkPath
+            link_file_version = (Get-Item -LiteralPath $linkPath).VersionInfo.FileVersion
+            compiler = $clPath
+            compiler_file_version = (Get-Item -LiteralPath $clPath).VersionInfo.FileVersion
+            environment = 'initialized by Launch-VsDevShell.ps1 -Arch amd64 -HostArch amd64'
+        }
+
+        $env:EMUTRIM_HOME = $ManagedRoot
+        $checks = @(
+            ,@('cargo', @('fmt', '--check'))
+            ,@('cargo', @('test', '--locked'))
+            ,@('cargo', @('clippy', '--locked', '--all-targets', '--all-features', '--', '-D', 'warnings'))
+            ,@('cargo', @('build', '--release', '--locked'))
+            ,@('git', @('diff', '--check'))
+        )
+        foreach ($check in $checks) {
+            Invoke-Checked -File $check[0] -Arguments $check[1] -LogPath (Join-Path $evidenceRoot (($check[1][0] -replace '[^a-zA-Z0-9-]', '-') + '.log')) | Out-Null
+        }
+        if (-not (Test-Path -LiteralPath $binary)) { throw "Release binary missing: $binary" }
+        $report.binary_sha256 = (Get-FileHash -LiteralPath $binary -Algorithm SHA256).Hash
+
+        $lab = Invoke-EmuTrim -Arguments @('managed', 'root') -Name 'managed-root'
+        if (-not $lab.Contains($ManagedRoot)) { throw "EmuTrim managed root did not match requested test root: $lab" }
+
+        # Production reservation inspection applies the exact LocalAppData owner/DACL invariant.
+        $inventoryText = Invoke-EmuTrim -Arguments @('devices', '--json') -Name 'preflight-devices'
+        $inventory = ConvertFrom-EmuTrimJson $inventoryText
+        if ($inventory.reservation_error) { throw "LocalAppData/reservation security invariant failed: $($inventory.reservation_error)" }
+        $report.local_app_data_security = 'PASS via production reservation inspection'
+        $preSetup = [ordered]@{
+            managed_status = Invoke-EmuTrim -Arguments @('managed', 'status') -Name 'pre-setup-managed-status'
+            external_avds = ConvertFrom-EmuTrimJson (Invoke-EmuTrim -Arguments @('list-avds', '--json') -Name 'pre-setup-avds')
+            managed_avds = ConvertFrom-EmuTrimJson (Invoke-EmuTrim -Arguments @('list-avds', '--managed', '--json') -Name 'pre-setup-managed-avds')
+            devices = $inventory
+        }
+        $report.initial_inventory = $preSetup
+
+        $sdkCandidates = @()
+        if ($env:ANDROID_SDK_ROOT) { $sdkCandidates += $env:ANDROID_SDK_ROOT }
+        if ($env:ANDROID_HOME) { $sdkCandidates += $env:ANDROID_HOME }
+        $sdkCandidates += (Join-Path $env:LOCALAPPDATA 'Android\Sdk')
+        $sdkCandidates += (Join-Path $ManagedRoot 'managed\sdk')
+        $sdk = $sdkCandidates | Where-Object {
+            (Test-Path -LiteralPath (Join-Path $_ 'cmdline-tools\latest\bin\sdkmanager.bat')) -or
+            (Test-Path -LiteralPath (Join-Path $_ 'cmdline-tools\latest\bin\sdkmanager'))
+        } | Select-Object -First 1
+        if (-not $sdk) { throw 'Android SDK manager unavailable; expected cmdline-tools\latest\bin\sdkmanager.bat or managed SDK bootstrap.' }
+        $report.sdk_root = $sdk
+        $adb = Join-Path $sdk 'platform-tools\adb.exe'
+        if (Test-Path -LiteralPath $adb) { $report.adb = (& $adb version 2>&1 | Out-String).Trim() }
+
+        if ($PreflightOnly -or -not $RunRuntime) {
+            $report.result = 'PREFLIGHT_ONLY_PASS'
+            return
+        }
+
+        $report.managed_setup_status = Invoke-EmuTrim -Arguments @('managed', 'setup') -Name 'managed-setup'
+        $report.license_status = 'setup succeeded; no automated license acceptance used'
+        $statusText = Invoke-EmuTrim -Arguments @('managed', 'status') -Name 'managed-status'
+        $report.sdk_root = Join-Path $ManagedRoot 'managed\sdk'
+        $sdk = $report.sdk_root
+        $emulator = Join-Path $sdk 'emulator\emulator.exe'
+        if (-not (Test-Path -LiteralPath $emulator)) { throw "Managed Emulator missing: $emulator" }
+        $report.emulator = (& $emulator -version 2>&1 | Out-String).Trim()
+        $managedAdb = Join-Path $sdk 'platform-tools\adb.exe'
+        if (-not (Test-Path -LiteralPath $managedAdb)) { throw "Managed ADB missing: $managedAdb" }
+        $report.adb = (& $managedAdb version 2>&1 | Out-String).Trim()
+        $accel = & $emulator -accel-check 2>&1
+        $accelCode = $LASTEXITCODE
+        $report.acceleration = [ordered]@{ output = (($accel | ForEach-Object { [string]$_ }) -join "`n"); exit_code = $accelCode }
+        $accel | Set-Content -LiteralPath (Join-Path $evidenceRoot 'accel-check.log') -Encoding utf8
+        if ($accelCode -ne 0 -or ($report.acceleration.output -notmatch '(?i)(WHPX|Windows Hypervisor Platform).*(usable|installed|available)')) {
+            throw 'Managed Emulator acceleration check did not positively confirm usable WHPX.'
+        }
+
+        $adbServer = [System.Net.Sockets.TcpClient]::new()
+        $adbServerPresent = $false
+        try { $adbServer.Connect('127.0.0.1', 5037); $adbServerPresent = $true } catch { $adbServerPresent = $false }
+        finally { $adbServer.Dispose() }
+        if (-not $adbServerPresent) {
+            $adbStart = & $managedAdb start-server 2>&1
+            $adbStartCode = $LASTEXITCODE
+            $adbStart | Set-Content -LiteralPath (Join-Path $evidenceRoot 'adb-start-server.log') -Encoding utf8
+            if ($adbStartCode -ne 0) { throw "Managed ADB server start failed ($adbStartCode)." }
+        }
+
+        $runtimeInventory = ConvertFrom-EmuTrimJson (Invoke-EmuTrim -Arguments @('devices', '--json') -Name 'runtime-pre-start-inventory')
+        if ($runtimeInventory.reservation_error) { throw "Reservation/security validation failed before launch: $($runtimeInventory.reservation_error)" }
+        if (-not $runtimeInventory.adb_available) { throw 'EmuTrim ADB inventory is unavailable; runtime target state is unknown.' }
+        $managedAvds = @($runtimeInventory.testlab_avds)
+        if (-not $AvdName) {
+            if ($managedAvds.Count -ne 1) { throw 'Pass -AvdName when managed AVD inventory is not exactly one.' }
+            $AvdName = [string]$managedAvds[0].name
+        }
+        $selectedAvd = $managedAvds | Where-Object { $_.name -eq $AvdName -and $_.ownership -eq 'managed' } | Select-Object -First 1
+        if (-not $selectedAvd) { throw "Selected AVD is not EmuTrim-managed: $AvdName" }
+        $external = @(ConvertFrom-EmuTrimJson (Invoke-EmuTrim -Arguments @('list-avds', '--json') -Name 'all-avds'))
+        if ($external.name -contains $AvdName) { throw "AVD name is ambiguous with external inventory: $AvdName" }
+        if ($selectedAvd.state -ne 'stopped') { throw "Selected managed AVD state is not positively stopped: $($selectedAvd.state)" }
+        $imageLine = (Get-Content -LiteralPath $selectedAvd.config_path | Where-Object { $_ -match '^image\.sysdir\.1=' } | Select-Object -First 1)
+        if (-not $imageLine) { throw 'Managed AVD config has no image.sysdir.1; image identity unknown.' }
+        $report.avd = [ordered]@{
+            name = $selectedAvd.name
+            api = $selectedAvd.api
+            abi = ((($imageLine -split '=',2)[1] -replace '\\','/') -split '/')[-1]
+            image = ($imageLine -split '=',2)[1]
+            config_path = $selectedAvd.config_path
+            state = $selectedAvd.state
+        }
+
+        $report.inventory_before = [ordered]@{
+            devices = $inventory
+            external_avds = $external
+            managed_avds = $managedAvds
+            managed_status = $statusText
+            adb_version = $report.adb
+            emulator_version = $report.emulator
+            windows = $report.windows
+        }
+        $report.inventory_before = $runtimeInventory
+        $inventory = $runtimeInventory
+        $physical = @($inventory.targets | Where-Object { $_.identity -eq 'physical' -and $_.state -in @('device','offline','unauthorized') })
+        if ($physical.Count -gt 0) { throw 'Physical ADB target present; runtime mutation refused. Disconnect it before acceptance.' }
+        if ($inventory.targets | Where-Object identity -in @('unknown') ) { throw 'Unknown ADB target present; runtime mutation refused.' }
+        if ($report.avd.state -eq 'running') { throw 'Selected managed AVD is already running; script will not adopt it.' }
+        if (-not (Test-Path -LiteralPath $managedAdb)) { throw "Managed ADB missing: $managedAdb" }
+        if ($report.adb -notmatch 'Android Debug Bridge version') { $report.adb = (& $adb version 2>&1 | Out-String).Trim() }
+        $devices = & $managedAdb devices 2>&1
+        if ($LASTEXITCODE -ne 0) { throw 'Managed ADB server/device query failed.' }
+        if ($devices -match '(?m)^emulator-\d+\s+device\s*$') { throw 'An emulator transport is already online; runtime mutation refused.' }
+
+        $startOutput = Invoke-EmuTrim -Arguments @('start', $AvdName, '--managed', '--headless', '--no-slim', '--timings') -Name 'start'
+        $started = $true
+        $report.start_cli_exited = $true
+        $report.start_output = $startOutput
+        $report.console_authentication = 'PASS via production start verification of exact console identity'
+        $serialMatch = [regex]::Match($startOutput, '(?m)emulator-(\d+)')
+        if (-not $serialMatch.Success) { throw 'Start output did not contain exact emulator serial; refusing further actions.' }
+        $serial = $serialMatch.Value
+        $report.serial = $serial
+
+        $port = [int]$serialMatch.Groups[1].Value
+        $postStartInventory = ConvertFrom-EmuTrimJson (Invoke-EmuTrim -Arguments @('devices', '--json') -Name 'post-start-devices')
+        if ($postStartInventory.reservation_error) { throw "Post-start reservation validation failed: $($postStartInventory.reservation_error)" }
+        $observedReservation = @($postStartInventory.reservations | Where-Object console_port -eq $port)
+        if ($observedReservation.Count -ne 1 -or $observedReservation[0].state -ne 'verified-active') { throw 'Post-start inventory did not show exactly one VERIFIED_ACTIVE reservation.' }
+        $report.reservation_inventory = $observedReservation[0]
+        $authority = Join-Path $env:LOCALAPPDATA 'EmuTrim\reservations-v1'
+        $records = @(Get-ChildItem -LiteralPath $authority -Filter '*.json' -File | ForEach-Object {
+            try { Get-Content -LiteralPath $_.FullName -Raw | ConvertFrom-Json } catch { $null }
+        } | Where-Object { $_.port -eq $port -and $_.serial -eq $serial -and $_.avd.name -eq $AvdName })
+        if ($records.Count -ne 1) { throw "Expected one exact durable reservation record; found $($records.Count)." }
+        $record = $records[0]
+        if ($record.state -ne 'VERIFIED_ACTIVE' -or -not $record.windows_job.generation -or -not $record.windows_job.process_id -or -not $record.windows_job.process_creation_ticks) {
+            throw 'Durable reservation lacks VERIFIED_ACTIVE state or complete Windows Job/process identity.'
+        }
+        $expectedAvdPath = [IO.Path]::GetFullPath((Split-Path $selectedAvd.config_path -Parent))
+        if ([IO.Path]::GetFullPath([string]$record.avd.path) -ine $expectedAvdPath) { throw 'Durable reservation AVD path does not match selected managed AVD.' }
+        $report.reservation = $record
+
+        $jobSource = @'
+using System;
+using System.Runtime.InteropServices;
+public static class Et22JobProbe {
+  [StructLayout(LayoutKind.Sequential)] public struct Accounting { public long TotalUserTime; public long TotalKernelTime; public long ThisPeriodTotalUserTime; public long ThisPeriodTotalKernelTime; public uint TotalPageFaultCount; public uint TotalProcesses; public uint ActiveProcesses; public uint TotalTerminatedProcesses; }
+  [DllImport("kernel32.dll", CharSet=CharSet.Unicode, SetLastError=true)] public static extern IntPtr OpenJobObject(uint access, bool inherit, string name);
+  [DllImport("kernel32.dll", SetLastError=true)] public static extern bool IsProcessInJob(IntPtr process, IntPtr job, out bool result);
+  [DllImport("kernel32.dll", SetLastError=true)] public static extern bool QueryInformationJobObject(IntPtr job, int infoClass, out Accounting info, uint length, IntPtr returned);
+  [DllImport("kernel32.dll")] public static extern IntPtr OpenProcess(uint access, bool inherit, uint pid);
+  [DllImport("kernel32.dll")] public static extern bool CloseHandle(IntPtr handle);
+}
+'@
+        Add-Type -TypeDefinition $jobSource -ErrorAction Stop
+        $jobName = "Local\EmuTrim-v1-$($record.windows_job.generation)"
+        $job = [Et22JobProbe]::OpenJobObject(0x0004, $false, $jobName)
+        if ($job -eq [IntPtr]::Zero) { throw "Exact persistent Job did not reopen (Win32 $([Runtime.InteropServices.Marshal]::GetLastWin32Error()))." }
+        try {
+            $account = [Et22JobProbe+Accounting]::new()
+            if (-not [Et22JobProbe]::QueryInformationJobObject($job, 1, [ref]$account, [Runtime.InteropServices.Marshal]::SizeOf($account), [IntPtr]::Zero)) { throw 'Exact Job accounting query failed.' }
+            $pids = @(Get-CimInstance Win32_Process | Select-Object ProcessId,ParentProcessId,Name,ExecutablePath,CommandLine,CreationDate)
+            $launcherProcess = $pids | Where-Object ProcessId -eq $record.windows_job.process_id | Select-Object -First 1
+            if ($launcherProcess) {
+                $actualCreationTicks = ([datetime]$launcherProcess.CreationDate).ToFileTimeUtc()
+                if ($actualCreationTicks -ne [long]$record.windows_job.process_creation_ticks) { throw 'Recorded launcher PID was reused by a different live process.' }
+                $report.launch_process = [ordered]@{ state='live'; pid=$record.windows_job.process_id; creation_ticks=$actualCreationTicks }
+            } else {
+                $report.launch_process = [ordered]@{ state='exited'; pid=$record.windows_job.process_id; creation_ticks=$record.windows_job.process_creation_ticks }
+            }
+            $relatedIds = [System.Collections.Generic.HashSet[int]]::new()
+            [void]$relatedIds.Add([int]$record.windows_job.process_id)
+            foreach ($proc in $pids) {
+                if ($proc.Name -match '(?i)qemu' -and $proc.CommandLine -match [regex]::Escape($AvdName)) {
+                    [void]$relatedIds.Add([int]$proc.ProcessId)
+                }
+            }
+            $changed = $true
+            while ($changed) {
+                $changed = $false
+                foreach ($proc in $pids) {
+                    if ($relatedIds.Contains([int]$proc.ParentProcessId) -and $relatedIds.Add([int]$proc.ProcessId)) { $changed = $true }
+                }
+            }
+            $listener = @(Get-NetTCPConnection -State Listen -LocalPort $port -ErrorAction SilentlyContinue | Select-Object -ExpandProperty OwningProcess -Unique)
+            if ($listener.Count -ne 1) { throw "Expected exactly one console listener owner for port $port; found $($listener.Count)." }
+            [void]$relatedIds.Add([int]$listener[0])
+            $related = @($pids | Where-Object { $relatedIds.Contains([int]$_.ProcessId) })
+            $topology = foreach ($proc in $related) {
+                $handle = [Et22JobProbe]::OpenProcess(0x1000, $false, [uint32]$proc.ProcessId)
+                $member = $false
+                if ($handle -ne [IntPtr]::Zero) {
+                    try { $ok = [Et22JobProbe]::IsProcessInJob($handle, $job, [ref]$member); if (-not $ok) { throw "Job membership query failed for PID $($proc.ProcessId)." } }
+                    finally { [void][Et22JobProbe]::CloseHandle($handle) }
+                }
+                [pscustomobject]@{ pid=$proc.ProcessId; parent_pid=$proc.ParentProcessId; image=$proc.Name; executable=$proc.ExecutablePath; creation=$proc.CreationDate; creation_ticks=([datetime]$proc.CreationDate).ToFileTimeUtc(); exact_job_member=$member }
+            }
+            $report.process_topology = @($topology)
+            if ($account.ActiveProcesses -eq 0) { throw 'Exact Job has no active members immediately after start.' }
+            $launchIdentity = $topology | Where-Object pid -eq $record.windows_job.process_id | Select-Object -First 1
+            $consoleIdentity = $topology | Where-Object pid -eq $listener[0] | Select-Object -First 1
+            if ($launcherProcess -and (-not $launchIdentity -or -not $launchIdentity.exact_job_member)) { throw 'Live recorded launcher is not a member of exact Job.' }
+            if (-not $consoleIdentity -or -not $consoleIdentity.exact_job_member) { throw 'Console listener owner is not a member of exact Job.' }
+            if (-not ($topology | Where-Object { $_.image -match '(?i)qemu' -and $_.exact_job_member })) { throw 'No positively identified QEMU process inside exact Job.' }
+            if ($topology | Where-Object { $_.exact_job_member -ne $true }) { throw 'A related launch descendant is outside exact Job.' }
+            $report.console_owner_pid = [int]$listener[0]
+            $report.qemu_pid = [int](($topology | Where-Object { $_.image -match '(?i)qemu' -and $_.exact_job_member } | Select-Object -First 1).pid)
+            $self = [Et22JobProbe]::OpenProcess(0x1000, $false, [uint32]$PID)
+            if ($self -eq [IntPtr]::Zero) { throw 'Could not open unrelated PowerShell process for negative Job membership control.' }
+            try {
+                $unrelatedMember = $false
+                if (-not [Et22JobProbe]::IsProcessInJob($self, $job, [ref]$unrelatedMember)) { throw 'Unrelated-process Job membership query failed.' }
+                if ($unrelatedMember) { throw 'Unrelated PowerShell process is a member of launch Job.' }
+            } finally { [void][Et22JobProbe]::CloseHandle($self) }
+        } finally { [void][Et22JobProbe]::CloseHandle($job) }
+
+        $report.status_output = Invoke-EmuTrim -Arguments @('status', $serial, '--json') -Name 'status'
+        $statusData = ConvertFrom-EmuTrimJson $report.status_output
+        if ($statusData.serial -ne $serial -or $statusData.avd_name -ne $AvdName -or $statusData.identity -ne 'emulator' -or $statusData.ownership -ne 'managed' -or $statusData.boot_completed -ne $true) {
+            throw 'Exact serial status did not prove managed AVD identity and boot completion.'
+        }
+        $listenerAfterAuth = @(Get-NetTCPConnection -State Listen -LocalPort $port -ErrorAction SilentlyContinue | Select-Object -ExpandProperty OwningProcess -Unique)
+        if ($listenerAfterAuth.Count -ne 1 -or [int]$listenerAfterAuth[0] -ne $report.console_owner_pid) { throw 'Console listener owner changed during status authentication.' }
+        $report.stop_output = Invoke-EmuTrim -Arguments @('stop', $serial) -Name 'stop'
+        $after = ConvertFrom-EmuTrimJson (Invoke-EmuTrim -Arguments @('devices', '--json') -Name 'post-stop-devices')
+        $report.inventory_after = $after
+        if (-not $after.adb_available) { throw 'ADB observation unavailable after stop; serial disappearance is unknown.' }
+        if ($after.targets | Where-Object serial -eq $serial) { throw 'Exact ADB serial remains after stop.' }
+        if (Get-NetTCPConnection -State Listen -LocalPort $port -ErrorAction SilentlyContinue) { throw "Console listener remains on port $port after stop." }
+        $postStopPids = @(Get-CimInstance Win32_Process | Select-Object ProcessId,CreationDate)
+        $stillAlive = @($report.process_topology | Where-Object {
+            $expectedPid = [int]$_.pid
+            $expectedTicks = [long]$_.creation_ticks
+            $postStopPids | Where-Object { [int]$_.ProcessId -eq $expectedPid -and ([datetime]$_.CreationDate).ToFileTimeUtc() -eq $expectedTicks }
+        })
+        if ($stillAlive.Count -gt 0) { throw "Owned process(es) remain after stop: $(($stillAlive.pid -join ', '))." }
+        $job = [Et22JobProbe]::OpenJobObject(0x0004, $false, $jobName)
+        if ($job -eq [IntPtr]::Zero) {
+            $openError = [Runtime.InteropServices.Marshal]::GetLastWin32Error()
+            if ($openError -ne 2) { throw "Exact Job open failed after stop with Win32 error $openError; quiescence unknown." }
+            $report.job_quiescence = 'exact named Job absent after stop (record retained for review)'
+        } else {
+            try {
+                $account = [Et22JobProbe+Accounting]::new()
+                if (-not [Et22JobProbe]::QueryInformationJobObject($job, 1, [ref]$account, [Runtime.InteropServices.Marshal]::SizeOf($account), [IntPtr]::Zero)) { throw 'Post-stop exact Job accounting query failed.' }
+                $report.job_quiescence = "active_processes=$($account.ActiveProcesses)"
+                if ($account.ActiveProcesses -ne 0) { throw 'Exact Job still has active processes after stop.' }
+            } finally { [void][Et22JobProbe]::CloseHandle($job) }
+        }
+        $report.result = 'RUNTIME_EVIDENCE_CAPTURED_NO_RETIREMENT'
+    } finally { Pop-Location }
+} catch {
+    $report.result = if (-not $RunRuntime) { 'PREFLIGHT_FAILED' } else { 'BLOCKED' }
+    $report.errors.Add($_.Exception.Message)
+    if ($started -and $report.serial -and -not $report.stop_output) {
+        try { $report.stop_output = Invoke-EmuTrim -Arguments @('stop', $report.serial) -Name 'cleanup-stop-after-failure' }
+        catch { $report.errors.Add("Exact-serial cleanup stop failed: $($_.Exception.Message)") }
+    }
+    Write-Host "BLOCKED: $($_.Exception.Message)" -ForegroundColor Red
+} finally {
+    try { Save-Evidence } catch { Write-Warning "Could not save evidence: $($_.Exception.Message)" }
+}
+
+if ($report.result -in @('BLOCKED','PREFLIGHT_FAILED')) { exit 1 }
