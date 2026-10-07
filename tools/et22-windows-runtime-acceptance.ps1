@@ -394,13 +394,34 @@ try {
         $runtimeInventory = ConvertFrom-EmuTrimJson (Invoke-EmuTrim -Arguments @('devices', '--json') -Name 'runtime-pre-start-inventory')
         if ($runtimeInventory.reservation_error) { throw "Reservation/security validation failed before launch: $($runtimeInventory.reservation_error)" }
         if (-not $runtimeInventory.adb_available) { throw 'EmuTrim ADB inventory is unavailable; runtime target state is unknown.' }
-        $managedAvds = @($runtimeInventory.testlab_avds)
+        $testlabAvds = @($runtimeInventory.testlab_avds)
         if (-not $AvdName) {
-            if ($managedAvds.Count -ne 1) { throw 'Pass -AvdName when managed AVD inventory is not exactly one.' }
-            $AvdName = [string]$managedAvds[0].name
+            if ($testlabAvds.Count -ne 1) { throw 'Pass -AvdName when managed testlab AVD inventory is not exactly one.' }
+            $AvdName = [string]$testlabAvds[0].name
         }
-        $selectedAvd = $managedAvds | Where-Object { $_.name -eq $AvdName -and $_.ownership -eq 'managed' } | Select-Object -First 1
-        if (-not $selectedAvd) { throw "Selected AVD is not EmuTrim-managed: $AvdName" }
+        $testlabCandidates = @($testlabAvds | Where-Object { $_.name -eq $AvdName -and $_.ownership -eq 'managed' })
+        if ($testlabCandidates.Count -ne 1) { throw "Expected exactly one managed testlab AVD named $AvdName; found $($testlabCandidates.Count)." }
+        $testlabAvd = $testlabCandidates[0]
+        if ([string]::IsNullOrWhiteSpace([string]$testlabAvd.config_path)) { throw "Managed testlab AVD $AvdName has no config path." }
+        try { $testlabConfigPath = [IO.Path]::GetFullPath([string]$testlabAvd.config_path) }
+        catch { throw "Could not normalize managed testlab AVD config path for ${AvdName}: $($_.Exception.Message)" }
+
+        $stateCandidates = @($runtimeInventory.avds | Where-Object {
+            $_.name -eq $AvdName -and $_.origin -eq 'managed' -and $_.ownership -eq 'managed'
+        })
+        if ($stateCandidates.Count -ne 1) { throw "Expected exactly one managed state-bearing AVD named $AvdName; found $($stateCandidates.Count)." }
+        $selectedAvd = $stateCandidates[0]
+        if ([string]::IsNullOrWhiteSpace([string]$selectedAvd.config_path)) { throw "State-bearing managed AVD $AvdName has no config path." }
+        try { $stateConfigPath = [IO.Path]::GetFullPath([string]$selectedAvd.config_path) }
+        catch { throw "Could not normalize state-bearing AVD config path for ${AvdName}: $($_.Exception.Message)" }
+        if (-not [string]::Equals($testlabConfigPath, $stateConfigPath, [StringComparison]::OrdinalIgnoreCase)) {
+            throw "Managed testlab and state-bearing AVD config paths differ for $AvdName."
+        }
+        if (-not [string]::IsNullOrWhiteSpace([string]$testlabAvd.api) -and
+            -not [string]::IsNullOrWhiteSpace([string]$selectedAvd.api) -and
+            [string]$testlabAvd.api -ne [string]$selectedAvd.api) {
+            throw "Managed testlab and state-bearing AVD API metadata differ for $AvdName."
+        }
         $external = @(ConvertFrom-EmuTrimJson (Invoke-EmuTrim -Arguments @('list-avds', '--json') -Name 'all-avds'))
         if ($external.name -contains $AvdName) { throw "AVD name is ambiguous with external inventory: $AvdName" }
         if ($selectedAvd.state -ne 'stopped') { throw "Selected managed AVD state is not positively stopped: $($selectedAvd.state)" }
@@ -418,7 +439,7 @@ try {
         $report.inventory_before = [ordered]@{
             devices = $inventory
             external_avds = $external
-            managed_avds = $managedAvds
+            managed_avds = $testlabAvds
             managed_status = $statusText
             adb_version = $report.adb
             emulator_version = $report.emulator
