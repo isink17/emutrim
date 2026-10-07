@@ -52,6 +52,9 @@ $report = [ordered]@{
     launch_process = $null
     job_active_processes = $null
     process_topology = @()
+    topology_observation_attempts = @()
+    job_active_processes_after_topology = $null
+    negative_control = $null
     console_owner_pid = $null
     console_owner_creation_ticks = $null
     qemu_pid = $null
@@ -638,49 +641,107 @@ try {
         if (-not $jobObservation.ok) { throw "Exact Job query failed at $($jobObservation.stage) (Win32 $($jobObservation.win32_error))." }
         $report.job_active_processes = [uint32]$jobObservation.active_processes
         if ($report.job_active_processes -eq 0) { throw 'Exact Job has no active members immediately after start.' }
-        $pids = @(Get-CimInstance Win32_Process | Select-Object ProcessId,ParentProcessId,Name,ExecutablePath,CommandLine,CreationDate)
         $recordedLauncherPid = [uint32]$record.windows_job.process_id
-        $launcherObservation = Invoke-NativeJobProbe -Arguments @('job-process', $generation, [string]$recordedLauncherPid)
-        $launcherProcess = $pids | Where-Object ProcessId -eq $recordedLauncherPid | Select-Object -First 1
-        if (-not $launcherObservation.ok) {
-            if ($launcherObservation.stage -ne 'OpenProcess' -or [uint32]$launcherObservation.win32_error -ne 87) { throw "Recorded launcher probe failed at $($launcherObservation.stage) (Win32 $($launcherObservation.win32_error))." }
-            $report.launch_process = [ordered]@{ state='exited'; pid=$recordedLauncherPid; creation_ticks=[uint64]$record.windows_job.process_creation_ticks }
+        $topologyLimit = 3
+        $stableTopology = $false
+        $launcherWasLive = $true
+        for ($attempt = 1; $attempt -le $topologyLimit -and -not $stableTopology; $attempt++) {
+            $attemptEvidence = [ordered]@{ attempt=$attempt; result='IN_PROGRESS'; candidate_pids=@(); vanished_pids=@(); newly_appearing_pids=@(); listener_pid=$null; listener_changes=@(); qemu_candidate_pids=@() }
+            $report.topology_observation_attempts += $attemptEvidence
+            $pids = @(Get-CimInstance Win32_Process | Select-Object ProcessId,ParentProcessId,Name,ExecutablePath,CommandLine,CreationDate)
             $launcherProcess = $null
-        } else {
-            $actualCreationTicks = [uint64]$launcherObservation.creation_ticks
-            if ($actualCreationTicks -ne [uint64]$record.windows_job.process_creation_ticks) {
-                $report.launch_process = [ordered]@{ state='pid_reused'; pid=$recordedLauncherPid; expected_creation_ticks=[uint64]$record.windows_job.process_creation_ticks; actual_creation_ticks=$actualCreationTicks; exact_job_member=[bool]$launcherObservation.job_member; image=$launcherProcess.Name; executable=$launcherProcess.ExecutablePath; command_line=$launcherProcess.CommandLine; cim_creation=[string]$launcherProcess.CreationDate }
-                throw 'Recorded launcher PID is live with different Win32 GetProcessTimes creation ticks.'
+            if ($launcherWasLive) {
+                $launcherObservation = Invoke-NativeJobProbe -Arguments @('job-process', $generation, [string]$recordedLauncherPid)
+                if (-not $launcherObservation.ok) {
+                    if ($launcherObservation.stage -ne 'OpenProcess' -or [uint32]$launcherObservation.win32_error -ne 87) { throw "Recorded launcher probe failed at $($launcherObservation.stage) (Win32 $($launcherObservation.win32_error))." }
+                    $launcherWasLive = $false
+                    $report.launch_process = [ordered]@{ state='exited'; pid=$recordedLauncherPid; creation_ticks=[uint64]$record.windows_job.process_creation_ticks }
+                    $attemptEvidence.vanished_pids += [int]$recordedLauncherPid
+                    $attemptEvidence.result='STALE_LAUNCHER_SNAPSHOT'
+                    if ($attempt -lt $topologyLimit) { Start-Sleep -Milliseconds 50 }
+                    continue
+                } else {
+                    $actualCreationTicks = [uint64]$launcherObservation.creation_ticks
+                    if ($actualCreationTicks -ne [uint64]$record.windows_job.process_creation_ticks) { throw 'Recorded launcher PID is live with different Win32 GetProcessTimes creation ticks.' }
+                    if (-not $launcherObservation.job_member) { throw 'Live recorded launcher is not a member of exact Job.' }
+                    $launcherProcess = $pids | Where-Object ProcessId -eq $recordedLauncherPid | Select-Object -First 1
+                    $report.launch_process = [ordered]@{ state='live'; pid=$recordedLauncherPid; creation_ticks=$actualCreationTicks }
+                }
             }
-            $report.launch_process = [ordered]@{ state='live'; pid=$recordedLauncherPid; creation_ticks=$actualCreationTicks }
-            if (-not $launcherObservation.job_member) { throw 'Live recorded launcher is not a member of exact Job.' }
+            $qemuCandidates = @($pids | Where-Object { $_.Name -match '(?i)qemu' -and $_.CommandLine -match [regex]::Escape($AvdName) })
+            $attemptEvidence.qemu_candidate_pids = @($qemuCandidates | ForEach-Object { [int]$_.ProcessId })
+            if ($qemuCandidates.Count -eq 0) { $attemptEvidence.result='NO_QEMU_CANDIDATE'; continue }
+            $listener = @(Get-NetTCPConnection -State Listen -LocalPort $port -ErrorAction SilentlyContinue | Select-Object -ExpandProperty OwningProcess -Unique)
+            if ($listener.Count -ne 1) { $attemptEvidence.result='LISTENER_NOT_UNIQUE'; $attemptEvidence.listener_pid=@($listener); continue }
+            $attemptEvidence.listener_pid = [int]$listener[0]
+            $relatedIds = [System.Collections.Generic.HashSet[int]]::new()
+            if ($launcherProcess) { [void]$relatedIds.Add([int]$recordedLauncherPid) }
+            foreach ($proc in $qemuCandidates) { [void]$relatedIds.Add([int]$proc.ProcessId) }
+            $changed = $true
+            while ($changed) { $changed = $false; foreach ($proc in $pids) { if ($relatedIds.Contains([int]$proc.ParentProcessId) -and $relatedIds.Add([int]$proc.ProcessId)) { $changed = $true } } }
+            [void]$relatedIds.Add([int]$listener[0])
+            $related = @($pids | Where-Object { $relatedIds.Contains([int]$_.ProcessId) })
+            $attemptEvidence.candidate_pids = @($related | ForEach-Object { [int]$_.ProcessId })
+            $topology = [System.Collections.Generic.List[object]]::new()
+            $stale = $false
+            foreach ($proc in $related) {
+                $observation = Invoke-NativeJobProbe -Arguments @('job-process', $generation, [string]$proc.ProcessId)
+                if (-not $observation.ok) {
+                    if ($observation.stage -eq 'OpenProcess' -and [uint32]$observation.win32_error -eq 87) { $attemptEvidence.vanished_pids += [int]$proc.ProcessId; $stale=$true; break }
+                    throw "Related PID $($proc.ProcessId) probe failed at $($observation.stage) (Win32 $($observation.win32_error)); containment is unproven."
+                }
+                if (-not $observation.job_member) { throw "Related live PID $($proc.ProcessId) is outside exact Job; containment failure." }
+                $topology.Add([pscustomobject]@{ pid=[int]$proc.ProcessId; parent_pid=[int]$proc.ParentProcessId; image=$proc.Name; executable=$proc.ExecutablePath; command_line=$proc.CommandLine; creation=$proc.CreationDate; creation_ticks=[uint64]$observation.creation_ticks; exact_job_member=$true })
+            }
+            if ($stale) { $attemptEvidence.result='STALE_PROCESS_SNAPSHOT'; if ($attempt -lt $topologyLimit) { Start-Sleep -Milliseconds 50 }; continue }
+            $listenerAfter = @(Get-NetTCPConnection -State Listen -LocalPort $port -ErrorAction SilentlyContinue | Select-Object -ExpandProperty OwningProcess -Unique)
+            if ($listenerAfter.Count -ne 1 -or [int]$listenerAfter[0] -ne [int]$listener[0]) { $attemptEvidence.result='STALE_LISTENER'; $attemptEvidence.listener_changes=@($listenerAfter); if ($attempt -lt $topologyLimit) { Start-Sleep -Milliseconds 50 }; continue }
+            $consoleProbe = Invoke-NativeJobProbe -Arguments @('process', [string]$listener[0])
+            $consoleRow = @($topology | Where-Object pid -eq [int]$listener[0] | Select-Object -First 1)
+            if (-not $consoleProbe.ok -or $consoleRow.Count -ne 1 -or [uint64]$consoleProbe.creation_ticks -ne [uint64]$consoleRow[0].creation_ticks) { $attemptEvidence.result='STALE_LISTENER_IDENTITY'; if ($attempt -lt $topologyLimit) { Start-Sleep -Milliseconds 50 }; continue }
+            $secondPids = @(Get-CimInstance Win32_Process | Select-Object ProcessId,ParentProcessId,Name,ExecutablePath,CommandLine,CreationDate)
+            $secondLauncher = $null
+            if ($launcherWasLive) { $secondLauncher = $secondPids | Where-Object ProcessId -eq $recordedLauncherPid | Select-Object -First 1 }
+            $secondQemu = @($secondPids | Where-Object { $_.Name -match '(?i)qemu' -and $_.CommandLine -match [regex]::Escape($AvdName) })
+            $secondIds = [System.Collections.Generic.HashSet[int]]::new()
+            if ($secondLauncher) { [void]$secondIds.Add([int]$recordedLauncherPid) }
+            foreach ($proc in $secondQemu) { [void]$secondIds.Add([int]$proc.ProcessId) }
+            $changed = $true
+            while ($changed) { $changed=$false; foreach ($proc in $secondPids) { if ($secondIds.Contains([int]$proc.ParentProcessId) -and $secondIds.Add([int]$proc.ProcessId)) { $changed=$true } } }
+            [void]$secondIds.Add([int]$listener[0])
+            $secondRelated = @($secondPids | Where-Object { $secondIds.Contains([int]$_.ProcessId) })
+            $probedIds = [System.Collections.Generic.HashSet[int]]::new()
+            foreach ($row in $topology) { [void]$probedIds.Add([int]$row.pid) }
+            $newIds = @($secondRelated | Where-Object { -not $probedIds.Contains([int]$_.ProcessId) } | ForEach-Object { [int]$_.ProcessId })
+            $attemptEvidence.newly_appearing_pids = $newIds
+            $listenerFinal = @(Get-NetTCPConnection -State Listen -LocalPort $port -ErrorAction SilentlyContinue | Select-Object -ExpandProperty OwningProcess -Unique)
+            if ($secondQemu.Count -eq 0 -or $listenerFinal.Count -ne 1 -or [int]$listenerFinal[0] -ne [int]$listener[0] -or -not ($secondRelated | Where-Object ProcessId -eq [int]$listener[0]) -or $newIds.Count -gt 0) {
+                $attemptEvidence.result='STALE_SECOND_SNAPSHOT'
+                if ($listenerFinal.Count -ne 1 -or [int]$listenerFinal[0] -ne [int]$listener[0]) { $attemptEvidence.listener_changes=@($listenerFinal) }
+                if ($attempt -lt $topologyLimit) { Start-Sleep -Milliseconds 50 }; continue
+            }
+            if ($launcherWasLive -and -not $secondLauncher) { $attemptEvidence.result='STALE_LAUNCHER_SNAPSHOT'; if ($attempt -lt $topologyLimit) { Start-Sleep -Milliseconds 50 }; continue }
+            $attemptEvidence.result='STABLE'
+            $report.process_topology = @($topology)
+            $stableTopology = $true
         }
-        $relatedIds = [System.Collections.Generic.HashSet[int]]::new()
-        if ($launcherProcess) { [void]$relatedIds.Add([int]$recordedLauncherPid) }
-        foreach ($proc in $pids) { if ($proc.Name -match '(?i)qemu' -and $proc.CommandLine -match [regex]::Escape($AvdName)) { [void]$relatedIds.Add([int]$proc.ProcessId) } }
-        $changed = $true
-        while ($changed) { $changed = $false; foreach ($proc in $pids) { if ($relatedIds.Contains([int]$proc.ParentProcessId) -and $relatedIds.Add([int]$proc.ProcessId)) { $changed = $true } } }
-        $listener = @(Get-NetTCPConnection -State Listen -LocalPort $port -ErrorAction SilentlyContinue | Select-Object -ExpandProperty OwningProcess -Unique)
-        if ($listener.Count -ne 1) { throw "Expected exactly one console listener owner for port $port; found $($listener.Count)." }
-        [void]$relatedIds.Add([int]$listener[0])
-        $related = @($pids | Where-Object { $relatedIds.Contains([int]$_.ProcessId) })
-        $topology = foreach ($proc in $related) {
-            $observation = Invoke-NativeJobProbe -Arguments @('job-process', $generation, [string]$proc.ProcessId)
-            if (-not $observation.ok) { throw "Related PID $($proc.ProcessId) probe failed at $($observation.stage) (Win32 $($observation.win32_error)); containment is unproven." }
-            [pscustomobject]@{ pid=$proc.ProcessId; parent_pid=$proc.ParentProcessId; image=$proc.Name; executable=$proc.ExecutablePath; command_line=$proc.CommandLine; creation=$proc.CreationDate; creation_ticks=[uint64]$observation.creation_ticks; exact_job_member=[bool]$observation.job_member }
-        }
-        $report.process_topology = @($topology)
+        if (-not $stableTopology) { $report.result='TOPOLOGY_OBSERVATION_UNSTABLE'; throw "Could not obtain a stable process topology after $topologyLimit bounded observations; containment remains unproven." }
+        $topology = @($report.process_topology)
+        $listener = @([int]$report.topology_observation_attempts[-1].listener_pid)
         $launchIdentity = $topology | Where-Object pid -eq $recordedLauncherPid | Select-Object -First 1
         $consoleIdentity = $topology | Where-Object pid -eq $listener[0] | Select-Object -First 1
-        if ($launcherProcess -and (-not $launchIdentity -or [uint64]$launchIdentity.creation_ticks -ne [uint64]$record.windows_job.process_creation_ticks -or -not $launchIdentity.exact_job_member)) { throw 'Live launcher identity or Job membership changed during topology capture.' }
+        if ($launcherWasLive -and (-not $launchIdentity -or [uint64]$launchIdentity.creation_ticks -ne [uint64]$record.windows_job.process_creation_ticks -or -not $launchIdentity.exact_job_member)) { throw 'Live launcher identity or Job membership changed during topology capture.' }
         if (-not $consoleIdentity -or -not $consoleIdentity.exact_job_member) { throw 'Console listener owner is not a member of exact Job.' }
         if (-not ($topology | Where-Object { $_.image -match '(?i)qemu' -and $_.exact_job_member })) { throw 'No positively identified QEMU process inside exact Job.' }
-        if ($topology | Where-Object { $_.exact_job_member -ne $true }) { throw 'A related launch descendant is outside exact Job.' }
         $report.console_owner_pid = [int]$listener[0]
         $report.console_owner_creation_ticks = [uint64]$consoleIdentity.creation_ticks
         $report.qemu_pid = [int](($topology | Where-Object { $_.image -match '(?i)qemu' -and $_.exact_job_member } | Select-Object -First 1).pid)
+        $jobAfterTopology = Invoke-NativeJobProbe -Arguments @('job', $generation)
+        if (-not $jobAfterTopology.ok -or [uint32]$jobAfterTopology.active_processes -eq 0) { throw 'Exact Job has no positively observed active processes after stable topology capture.' }
+        $report.job_active_processes_after_topology = [uint32]$jobAfterTopology.active_processes
         $self = Invoke-NativeJobProbe -Arguments @('job-process', $generation, [string]$PID)
         if (-not $self.ok -or [uint32]$self.pid -ne [uint32]$PID -or [uint64]$self.creation_ticks -eq 0 -or [bool]$self.job_member) { throw 'Unrelated PowerShell negative Job membership control failed.' }
+        $report.negative_control = $self
 
         $report.status_output = Invoke-EmuTrim -Arguments @('status', $serial, '--json') -Name 'status'
         $statusData = ConvertFrom-EmuTrimJson $report.status_output
@@ -718,7 +779,7 @@ try {
         $report.result = 'RUNTIME_EVIDENCE_CAPTURED_NO_RETIREMENT'
     } finally { Pop-Location }
 } catch {
-    $report.result = if (-not $RunRuntime) { 'PREFLIGHT_FAILED' } else { 'BLOCKED' }
+    if ($report.result -ne 'TOPOLOGY_OBSERVATION_UNSTABLE') { $report.result = if (-not $RunRuntime) { 'PREFLIGHT_FAILED' } else { 'BLOCKED' } }
     $report.errors.Add($_.Exception.Message)
     if ($started -and $report.serial -and -not $report.stop_output) {
         try { $report.stop_output = Invoke-EmuTrim -Arguments @('stop', $report.serial) -Name 'cleanup-stop-after-failure' }
