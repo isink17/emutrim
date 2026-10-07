@@ -245,6 +245,23 @@ fn namespace_initializes_exact_pair_set_and_reopens() {
 }
 
 #[test]
+fn retirement_namespace_open_never_initializes_missing_paths() {
+    let fixture = Fixture::new();
+    assert!(!fixture.0.exists());
+    assert!(Namespace::open_existing(&fixture.0).is_err());
+    assert!(!fixture.0.exists());
+}
+
+#[test]
+fn retirement_authority_does_not_rewrite_non_verified_record() {
+    let fixture = Fixture::new();
+    let namespace = fixture.open();
+    let before = fs::read(fixture.0.join("5554.lock")).unwrap();
+    assert!(namespace.open_verified_active_for_retirement(5554).is_err());
+    assert_eq!(fs::read(fixture.0.join("5554.lock")).unwrap(), before);
+}
+
+#[test]
 fn malformed_manifest_and_replaced_registered_file_fail_closed() {
     let fixture = Fixture::new();
     drop(fixture.open());
@@ -280,6 +297,252 @@ fn post_intent_record_is_never_reclaimed_after_lock_release() {
     reservation.launch_intent().unwrap();
     drop(reservation);
     assert!(namespace.acquire(5554, fixture.avd()).is_err());
+}
+
+fn write_pair_record(root: &std::path::Path, record: &Record) {
+    let mut file = super::private_file(&root.join(format!("{}.lock", record.port)), true).unwrap();
+    file.set_len(0).unwrap();
+    file.write_all(&serde_json::to_vec(record).unwrap())
+        .unwrap();
+    file.sync_all().unwrap();
+}
+
+fn free_test_pair() -> u16 {
+    use std::net::{Ipv4Addr, SocketAddrV4, TcpListener};
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+    let start = NEXT.fetch_add(2, Ordering::Relaxed) % CONSOLE_PORT_COUNT;
+    for offset in 0..CONSOLE_PORT_COUNT {
+        let port = FIRST_CONSOLE_PORT + (((start + offset) % CONSOLE_PORT_COUNT) as u16) * 2;
+        if let (Ok(console), Ok(adb)) = (
+            TcpListener::bind(SocketAddrV4::new(Ipv4Addr::LOCALHOST, port)),
+            TcpListener::bind(SocketAddrV4::new(Ipv4Addr::LOCALHOST, port + 1)),
+        ) {
+            drop((console, adb));
+            return port;
+        }
+    }
+    panic!("no free ET-22 test port pair")
+}
+
+#[test]
+fn retired_pair_reacquisition_clears_old_job_and_keeps_new_avd() {
+    let fixture = Fixture::new();
+    drop(fixture.open());
+    let port = 5668;
+    write_pair_record(
+        &fixture.0,
+        &Record {
+            schema_version: 1,
+            port,
+            serial: format!("emulator-{port}"),
+            avd: Some(fixture.avd()),
+            state: State::Retired,
+            windows_job: Some(crate::reservation_schema::WindowsJobIdentity {
+                generation: "0123456789abcdef0123456789abcdef".into(),
+                process_id: Some(12345),
+                process_creation_ticks: Some(67890),
+            }),
+        },
+    );
+    let namespace = fixture.open();
+    let reservation = namespace
+        .acquire(
+            port,
+            AvdIdentity {
+                name: "NewAvd".into(),
+                path: fixture.0.join("NewAvd.avd"),
+            },
+        )
+        .unwrap();
+    assert_eq!(reservation.record.state, State::Reserved);
+    assert_eq!(reservation.record.avd.as_ref().unwrap().name, "NewAvd");
+    assert!(reservation.record.windows_job.is_none());
+    let persisted = Record::parse(
+        &fs::read(fixture.0.join(format!("{port}.lock"))).unwrap(),
+        port,
+    )
+    .unwrap();
+    assert_eq!(persisted.state, State::Reserved);
+    assert!(persisted.windows_job.is_none());
+    assert_eq!(persisted.avd.unwrap().name, "NewAvd");
+}
+
+#[test]
+fn other_post_intent_states_remain_unavailable() {
+    let fixture = Fixture::new();
+    drop(fixture.open());
+    for state in [
+        State::LaunchIntent,
+        State::SpawnedUnverified,
+        State::VerifiedActive,
+        State::Quarantined,
+    ] {
+        let port = 5668;
+        let windows_job = Some(crate::reservation_schema::WindowsJobIdentity {
+            generation: "0123456789abcdef0123456789abcdef".into(),
+            process_id: (state != State::LaunchIntent).then_some(12345),
+            process_creation_ticks: (state != State::LaunchIntent).then_some(67890),
+        });
+        write_pair_record(
+            &fixture.0,
+            &Record {
+                schema_version: 1,
+                port,
+                serial: format!("emulator-{port}"),
+                avd: Some(fixture.avd()),
+                state,
+                windows_job,
+            },
+        );
+        assert!(
+            fixture.open().acquire(port, fixture.avd()).is_err(),
+            "{state:?}"
+        );
+    }
+}
+
+#[test]
+fn retirement_authority_holds_pair_lock_and_persists_retired_with_identity() {
+    use crate::platform::PersistentJob;
+    let fixture = Fixture::new();
+    drop(fixture.open());
+    let port = free_test_pair();
+    let job = PersistentJob::create_unique().unwrap();
+    let generation = job.generation().to_owned();
+    write_pair_record(
+        &fixture.0,
+        &Record {
+            schema_version: 1,
+            port,
+            serial: format!("emulator-{port}"),
+            avd: Some(fixture.avd()),
+            state: State::VerifiedActive,
+            windows_job: Some(crate::reservation_schema::WindowsJobIdentity {
+                generation,
+                process_id: Some(12345),
+                process_creation_ticks: Some(67890),
+            }),
+        },
+    );
+    let mut retirement = fixture
+        .open()
+        .open_verified_active_for_retirement(port)
+        .unwrap();
+    assert_eq!(retirement.record().state, State::VerifiedActive);
+    assert!(fixture.open().acquire(port, fixture.avd()).is_err());
+    let old_job = retirement.record().windows_job.clone();
+    retirement.retire_with_socket_proof(&job).unwrap();
+    drop(retirement);
+    let persisted = Record::parse(
+        &fs::read(fixture.0.join(format!("{port}.lock"))).unwrap(),
+        port,
+    )
+    .unwrap();
+    assert_eq!(persisted.state, State::Retired);
+    assert_eq!(persisted.windows_job, old_job);
+    assert!(fixture.open().acquire(port, fixture.avd()).is_ok());
+}
+
+#[test]
+fn retirement_refuses_occupied_console_or_adb_socket() {
+    use crate::platform::PersistentJob;
+    use std::net::{Ipv4Addr, SocketAddrV4, TcpListener};
+    for occupied_offset in [0, 1] {
+        let fixture = Fixture::new();
+        drop(fixture.open());
+        let port = free_test_pair();
+        let job = PersistentJob::create_unique().unwrap();
+        let generation = job.generation().to_owned();
+        write_pair_record(
+            &fixture.0,
+            &Record {
+                schema_version: 1,
+                port,
+                serial: format!("emulator-{port}"),
+                avd: Some(fixture.avd()),
+                state: State::VerifiedActive,
+                windows_job: Some(crate::reservation_schema::WindowsJobIdentity {
+                    generation,
+                    process_id: Some(12345),
+                    process_creation_ticks: Some(67890),
+                }),
+            },
+        );
+        let mut retirement = fixture
+            .open()
+            .open_verified_active_for_retirement(port)
+            .unwrap();
+        let _occupied = TcpListener::bind(SocketAddrV4::new(
+            Ipv4Addr::LOCALHOST,
+            port + occupied_offset,
+        ))
+        .unwrap();
+        assert!(retirement.retire_with_socket_proof(&job).is_err());
+        drop(retirement);
+        let persisted = Record::parse(
+            &fs::read(fixture.0.join(format!("{port}.lock"))).unwrap(),
+            port,
+        )
+        .unwrap();
+        assert_eq!(persisted.state, State::VerifiedActive);
+    }
+}
+
+#[test]
+fn active_synthetic_job_member_prevents_retirement() {
+    use crate::platform::{spawn_in_job, PersistentJob};
+    use std::process::Command;
+    use std::thread;
+    use std::time::{Duration, Instant};
+    let fixture = Fixture::new();
+    drop(fixture.open());
+    let port = free_test_pair();
+    let job = PersistentJob::create_unique().unwrap();
+    write_pair_record(
+        &fixture.0,
+        &Record {
+            schema_version: 1,
+            port,
+            serial: format!("emulator-{port}"),
+            avd: Some(fixture.avd()),
+            state: State::VerifiedActive,
+            windows_job: Some(crate::reservation_schema::WindowsJobIdentity {
+                generation: job.generation().into(),
+                process_id: Some(12345),
+                process_creation_ticks: Some(67890),
+            }),
+        },
+    );
+    let mut command = Command::new(std::env::current_exe().unwrap());
+    command
+        .args([
+            "--exact",
+            "platform::windows::tests::persistent_job_diagnostic_sleep_child",
+            "--nocapture",
+        ])
+        .env("ET22_DIAGNOSTIC_SLEEP_CHILD", "1");
+    let member = spawn_in_job(command, &job, false).unwrap();
+    let mut retirement = fixture
+        .open()
+        .open_verified_active_for_retirement(port)
+        .unwrap();
+    let result = retirement.retire_with_socket_proof(&job);
+    member.terminate_job().unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while member.try_wait().unwrap().is_none() {
+        assert!(
+            Instant::now() < deadline,
+            "synthetic Job member did not exit"
+        );
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert!(result.is_err());
+    let persisted = Record::parse(
+        &fs::read(fixture.0.join(format!("{port}.lock"))).unwrap(),
+        port,
+    )
+    .unwrap();
+    assert_eq!(persisted.state, State::VerifiedActive);
 }
 
 #[test]

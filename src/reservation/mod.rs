@@ -61,6 +61,7 @@ pub(crate) fn inventory_items(records: Vec<ReservationInfo>) -> Vec<InventoryIte
                         (State::SpawnedUnverified, _) => "spawned-unverified",
                         (State::VerifiedActive, _) => "verified-active",
                         (State::SafeAbort, false) => "safe-abort",
+                        (State::Retired, _) => "retired",
                         (State::Quarantined, _) => "quarantined",
                     }
                     .into(),

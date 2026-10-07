@@ -1,6 +1,11 @@
 use super::{AvdIdentity, Record, State};
 
 pub(super) fn record(state: State) -> Record {
+    let windows_job = (state == State::Retired).then(|| super::WindowsJobIdentity {
+        generation: "0123456789abcdef0123456789abcdef".into(),
+        process_id: Some(42),
+        process_creation_ticks: Some(1234),
+    });
     Record {
         schema_version: 1,
         port: 5554,
@@ -10,7 +15,7 @@ pub(super) fn record(state: State) -> Record {
             path: std::env::current_dir().unwrap().join("Alpha.avd"),
         }),
         state,
-        windows_job: None,
+        windows_job,
     }
 }
 
@@ -23,6 +28,7 @@ fn record_validation_rejects_unknown_duplicate_and_ambiguous_fields() {
         State::SpawnedUnverified,
         State::VerifiedActive,
         State::SafeAbort,
+        State::Retired,
         State::Quarantined,
     ] {
         let expected = record(state);
@@ -87,6 +93,50 @@ fn windows_job_metadata_is_optional_strict_and_state_bound() {
     let mut spawned = launch;
     spawned["state"] = serde_json::json!("SPAWNED_UNVERIFIED");
     assert!(Record::parse(&serde_json::to_vec(&spawned).unwrap(), 5554).is_err());
+}
+
+#[test]
+fn retired_requires_auditable_avd_and_complete_windows_job_identity() {
+    use super::WindowsJobIdentity;
+    let mut valid = record(State::Retired);
+    valid.windows_job = Some(WindowsJobIdentity {
+        generation: "0123456789abcdef0123456789abcdef".into(),
+        process_id: Some(42),
+        process_creation_ticks: Some(1234),
+    });
+    assert_eq!(
+        Record::parse(&serde_json::to_vec(&valid).unwrap(), 5554).unwrap(),
+        valid
+    );
+    assert_eq!(
+        serde_json::to_value(State::Retired).unwrap(),
+        serde_json::Value::String("RETIRED".into())
+    );
+
+    let mut no_avd = valid.clone();
+    no_avd.avd = None;
+    assert!(Record::parse(&serde_json::to_vec(&no_avd).unwrap(), 5554).is_err());
+    let mut no_job = valid.clone();
+    no_job.windows_job = None;
+    assert!(Record::parse(&serde_json::to_vec(&no_job).unwrap(), 5554).is_err());
+    for (process_id, process_creation_ticks) in [(None, None), (Some(42), None), (None, Some(1234))]
+    {
+        let mut incomplete = valid.clone();
+        incomplete.windows_job.as_mut().unwrap().process_id = process_id;
+        incomplete
+            .windows_job
+            .as_mut()
+            .unwrap()
+            .process_creation_ticks = process_creation_ticks;
+        assert!(Record::parse(&serde_json::to_vec(&incomplete).unwrap(), 5554).is_err());
+    }
+}
+
+#[test]
+fn safe_abort_still_has_no_post_intent_job_identity() {
+    let mut safe_abort = record(State::SafeAbort);
+    safe_abort.windows_job = None;
+    assert!(Record::parse(&serde_json::to_vec(&safe_abort).unwrap(), 5554).is_ok());
 }
 
 #[test]

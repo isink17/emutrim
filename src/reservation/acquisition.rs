@@ -8,7 +8,8 @@ pub(crate) use macos::{native_namespace_path, Namespace, Reservation};
 mod windows;
 #[cfg(windows)]
 pub(crate) use windows::{
-    inspect as inspect_windows, native_namespace_path, Namespace, Reservation,
+    inspect as inspect_windows, native_namespace_path, open_retirement_authority, Namespace,
+    Reservation, WindowsRetirementAuthority,
 };
 #[cfg(not(any(windows, all(target_os = "macos", target_arch = "aarch64"))))]
 #[allow(dead_code)]

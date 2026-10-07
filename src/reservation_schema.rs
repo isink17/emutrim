@@ -17,6 +17,7 @@ pub(crate) enum State {
     SpawnedUnverified,
     VerifiedActive,
     SafeAbort,
+    Retired,
     Quarantined,
 }
 
@@ -104,6 +105,7 @@ impl Record {
                     record.state,
                     State::SpawnedUnverified | State::VerifiedActive
                 ) && job.process_id.is_none())
+                || (record.state == State::Retired && job.process_id.is_none())
                 || matches!(
                     record.state,
                     State::Reserved | State::SocketsConfirmed | State::SafeAbort
@@ -111,6 +113,9 @@ impl Record {
             {
                 return Err(invalid("invalid Windows Job ownership metadata"));
             }
+        }
+        if record.state == State::Retired && record.windows_job.is_none() {
+            return Err(invalid("retired record lacks Windows Job identity"));
         }
         Ok(record)
     }

@@ -525,6 +525,18 @@ impl PersistentJob {
         &self.generation
     }
 
+    pub(crate) fn process_identity(&self, pid: u32) -> io::Result<Option<JobProcessIdentity>> {
+        let Some(process) = open_process(pid, PROCESS_QUERY_LIMITED_INFORMATION)? else {
+            return Ok(None);
+        };
+        let creation_ticks = process_creation_ticks(&process)?;
+        Ok(Some(JobProcessIdentity {
+            process,
+            pid,
+            creation_ticks,
+        }))
+    }
+
     #[cfg(test)]
     pub(crate) fn contains_process(&self, pid: u32) -> io::Result<bool> {
         let Some(process) = open_process(pid, PROCESS_QUERY_LIMITED_INFORMATION)? else {
@@ -556,6 +568,43 @@ impl PersistentJob {
             return Err(io::Error::last_os_error());
         }
         Ok(info.active_processes)
+    }
+
+    pub(crate) fn listener_identity(&self, port: u16) -> io::Result<Option<JobProcessIdentity>> {
+        let Some(pid) = listener_owner_pid(port)? else {
+            return Ok(None);
+        };
+        let Some(process) = open_process(pid, PROCESS_QUERY_LIMITED_INFORMATION)? else {
+            return Ok(None);
+        };
+        let creation_ticks = process_creation_ticks(&process)?;
+        Ok(Some(JobProcessIdentity {
+            process,
+            pid,
+            creation_ticks,
+        }))
+    }
+
+    pub(crate) fn listener_still_owned(
+        &self,
+        port: u16,
+        identity: &JobProcessIdentity,
+    ) -> io::Result<bool> {
+        let Some(pid) = listener_owner_pid(port)? else {
+            return Ok(false);
+        };
+        if pid != identity.pid {
+            return Ok(false);
+        }
+        let Some(process) = open_process(pid, PROCESS_QUERY_LIMITED_INFORMATION)? else {
+            return Ok(false);
+        };
+        Ok(process_identity_matches(
+            identity.pid,
+            identity.creation_ticks,
+            pid,
+            process_creation_ticks(&process)?,
+        ))
     }
 
     pub(crate) fn terminate(&self, exit_code: u32) -> io::Result<()> {
@@ -664,6 +713,13 @@ pub(crate) struct JobProcessIdentity {
 }
 
 impl JobProcessIdentity {
+    pub(crate) fn pid(&self) -> u32 {
+        self.pid
+    }
+    pub(crate) fn creation_ticks(&self) -> u64 {
+        self.creation_ticks
+    }
+
     pub(crate) fn belongs_to(&self, job: &PersistentJob) -> io::Result<bool> {
         job.contains_open_process(&self.process)
     }
