@@ -638,12 +638,16 @@ fn wait_for_job_launch(
     let listener = child
         .listener_identity(port)?
         .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "console listener disappeared"))?;
-    if !listener.belongs_to(job, child.creation_ticks())?
-        || !child.listener_still_owned(port, &listener)?
-    {
+    if !listener.belongs_to(job)? {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
-            "authenticated console listener is not stably owned by this launch Job",
+            "authenticated console listener is outside this launch Job",
+        ));
+    }
+    if !child.listener_still_owned(port, &listener)? {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "authenticated console listener ownership changed during verification",
         ));
     }
     let qemu = shell_v2_with_timeout(

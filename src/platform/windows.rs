@@ -574,12 +574,8 @@ pub(crate) struct JobProcessIdentity {
 }
 
 impl JobProcessIdentity {
-    pub(crate) fn belongs_to(
-        &self,
-        job: &PersistentJob,
-        expected_creation: u64,
-    ) -> io::Result<bool> {
-        Ok(self.creation_ticks == expected_creation && job.contains_open_process(&self.process)?)
+    pub(crate) fn belongs_to(&self, job: &PersistentJob) -> io::Result<bool> {
+        job.contains_open_process(&self.process)
     }
 }
 
@@ -611,7 +607,21 @@ impl OwnedProcess {
         port: u16,
         identity: &JobProcessIdentity,
     ) -> io::Result<bool> {
-        Ok(listener_owner_pid(port)? == Some(identity.pid))
+        let Some(pid) = listener_owner_pid(port)? else {
+            return Ok(false);
+        };
+        if pid != identity.pid {
+            return Ok(false);
+        }
+        let Some(process) = open_process(pid, PROCESS_QUERY_LIMITED_INFORMATION)? else {
+            return Ok(false);
+        };
+        Ok(process_identity_matches(
+            identity.pid,
+            identity.creation_ticks,
+            pid,
+            process_creation_ticks(&process)?,
+        ))
     }
 
     pub(crate) fn try_wait(&self) -> io::Result<Option<u32>> {
@@ -1713,6 +1723,15 @@ fn process_creation_ticks(process: &OwnedHandle) -> io::Result<u64> {
     Ok(filetime_ticks(&creation))
 }
 
+fn process_identity_matches(
+    expected_pid: u32,
+    expected_creation: u64,
+    actual_pid: u32,
+    actual_creation: u64,
+) -> bool {
+    expected_pid == actual_pid && expected_creation == actual_creation
+}
+
 fn owned_descendants(
     launch_pid: u32,
     launch_created: u64,
@@ -1865,11 +1884,30 @@ mod tests {
             job.contains_process(member_pid).unwrap(),
             "reopened Job does not own exact member PID"
         );
+        let member = open_process(member_pid, PROCESS_QUERY_LIMITED_INFORMATION)
+            .unwrap()
+            .unwrap();
+        let member_creation = process_creation_ticks(&member).unwrap();
 
         let descendant_pid = wait_for_descendant_pid(&name);
         assert!(
             job.contains_process(descendant_pid).unwrap(),
             "exact descendant PID is not in reopened Job"
+        );
+        assert_ne!(descendant_pid, member_pid);
+        let descendant = open_process(descendant_pid, PROCESS_QUERY_LIMITED_INFORMATION)
+            .unwrap()
+            .unwrap();
+        let descendant_creation = process_creation_ticks(&descendant).unwrap();
+        assert_ne!(descendant_creation, member_creation);
+        let listener = JobProcessIdentity {
+            process: descendant,
+            pid: descendant_pid,
+            creation_ticks: descendant_creation,
+        };
+        assert!(
+            listener.belongs_to(&job).unwrap(),
+            "member descendant should be owned by the exact reopened Job"
         );
 
         let unrelated = Command::new(std::env::current_exe().unwrap())
@@ -2149,6 +2187,13 @@ mod tests {
         assert!(is_descendant_or_same(50, 30, &parents));
         assert!(!is_descendant_or_same(70, 30, &parents));
         assert!(!is_descendant_or_same(999, 30, &parents));
+    }
+
+    #[test]
+    fn process_identity_match_rejects_pid_reuse() {
+        assert!(process_identity_matches(42, 100, 42, 100));
+        assert!(!process_identity_matches(42, 100, 43, 100));
+        assert!(!process_identity_matches(42, 100, 42, 101));
     }
 
     #[test]
