@@ -607,16 +607,16 @@ fn wait_for_job_launch(
     println!("started {name} as {serial}");
     println!("waiting for ADB transport...");
     let deadline = Instant::now() + Duration::from_secs(120);
-    let ready = crate::wait_for_transport_with(
+    let ready = wait_for_job_transport_with(
         &serial,
         deadline,
         |deadline| adb::track::devices_with_timeout(crate::default_adb_addr(), deadline),
         || Ok(Some(true)),
         |deadline| {
-            let running = child.try_wait()?.is_none();
+            let status = child.try_wait()?;
             let console = remaining_until(deadline).is_ok()
                 && avd::console::avd_name_until(port, deadline).is_ok_and(|actual| actual == name);
-            Ok((running, console))
+            Ok((status, console))
         },
         |remaining| thread::sleep(remaining.min(Duration::from_millis(500))),
         &mut timing,
@@ -628,12 +628,15 @@ fn wait_for_job_launch(
         ));
     }
     if !ready {
-        return Err(crate::transport_timeout_error(
-            &serial,
-            child.try_wait()?.is_none(),
-            timing.state.as_deref(),
-            timing.error.as_deref(),
-        ));
+        return match child.try_wait()? {
+            Some(exit_code) => Err(job_launch_exit_error(&serial, exit_code)),
+            None => Err(crate::transport_timeout_error(
+                &serial,
+                true,
+                timing.state.as_deref(),
+                timing.error.as_deref(),
+            )),
+        };
     }
     let listener = child
         .listener_identity(port)?
@@ -707,10 +710,123 @@ fn wait_for_job_launch(
     })
 }
 
+#[cfg(any(windows, test))]
+fn wait_for_job_transport_with(
+    serial: &str,
+    deadline: Instant,
+    snapshot: impl FnMut(Instant) -> io::Result<Vec<crate::adb::track::DeviceState>>,
+    owns_port: impl FnMut() -> io::Result<Option<bool>>,
+    mut process_and_console: impl FnMut(Instant) -> io::Result<(Option<u32>, bool)>,
+    pause: impl FnMut(Duration),
+    timing: &mut crate::StartupTiming,
+) -> io::Result<bool> {
+    let mut observed_exit_code = None;
+    let result = crate::wait_for_transport_with(
+        serial,
+        deadline,
+        snapshot,
+        owns_port,
+        |deadline| {
+            let (status, console_ready) = process_and_console(deadline)?;
+            if let Some(exit_code) = status {
+                observed_exit_code = Some(exit_code);
+            }
+            Ok((status.is_none(), console_ready))
+        },
+        pause,
+        timing,
+    );
+    match result {
+        Err(error)
+            if error.kind() == io::ErrorKind::NotFound
+                && error.to_string()
+                    == "emulator process exited before ADB transport became ready" =>
+        {
+            match observed_exit_code {
+                Some(exit_code) => Err(job_launch_exit_error(serial, exit_code)),
+                None => Err(error),
+            }
+        }
+        result => result,
+    }
+}
+
+fn job_launch_exit_error(serial: &str, exit_code: u32) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::NotFound,
+        format!(
+            "{serial}: emulator process exited before ADB transport became ready (exit code 0x{exit_code:08x} / {exit_code})"
+        ),
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::cell::RefCell;
+
+    #[test]
+    fn job_transport_wait_keeps_a_running_process_running() {
+        let process_checks = RefCell::new(0);
+        let mut timing = crate::StartupTiming::default();
+        let result = wait_for_job_transport_with(
+            "emulator-5554",
+            Instant::now() + Duration::from_millis(10),
+            |_| Ok(Vec::new()),
+            || Ok(None),
+            |_| {
+                *process_checks.borrow_mut() += 1;
+                Ok((None, false))
+            },
+            |remaining| thread::sleep(remaining.min(Duration::from_millis(1))),
+            &mut timing,
+        )
+        .unwrap();
+        assert!(!result);
+        assert!(*process_checks.borrow() > 0);
+    }
+
+    #[test]
+    fn job_transport_wait_preserves_exact_early_exit_code() {
+        let exit_code = 0xc000_0005;
+        let mut timing = crate::StartupTiming::default();
+        let error = wait_for_job_transport_with(
+            "emulator-5564",
+            Instant::now() + Duration::from_secs(1),
+            |_| Ok(Vec::new()),
+            || Ok(None),
+            |_| Ok((Some(exit_code), false)),
+            |_| {},
+            &mut timing,
+        )
+        .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::NotFound);
+        assert_eq!(
+            error.to_string(),
+            "emulator-5564: emulator process exited before ADB transport became ready (exit code 0xc0000005 / 3221225477)"
+        );
+    }
+
+    #[test]
+    fn job_transport_wait_keeps_successful_launch_behavior() {
+        let mut timing = crate::StartupTiming::default();
+        let ready = wait_for_job_transport_with(
+            "emulator-5554",
+            Instant::now() + Duration::from_secs(1),
+            |_| {
+                Ok(vec![crate::adb::track::DeviceState {
+                    serial: "emulator-5554".into(),
+                    state: "device".into(),
+                }])
+            },
+            || Ok(Some(true)),
+            |_| Ok((None, true)),
+            |_| {},
+            &mut timing,
+        )
+        .unwrap();
+        assert!(ready);
+    }
 
     #[test]
     fn launch_intent_is_persisted_before_spawn() {
@@ -870,6 +986,24 @@ mod tests {
             );
             assert_eq!(*launch.events.borrow(), events);
         }
+    }
+
+    #[test]
+    fn cleanup_failure_keeps_launcher_exit_status_as_primary_error() {
+        let launch = FakeLaunch {
+            descendants_fail: true,
+            ..FakeLaunch::default()
+        };
+        let error = run_owned_launch(
+            || Ok(&launch),
+            |_| Err::<(), _>(job_launch_exit_error("emulator-5564", 1)),
+        )
+        .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::NotFound);
+        assert_eq!(
+            error.to_string(),
+            "emulator-5564: emulator process exited before ADB transport became ready (exit code 0x00000001 / 1); failed launch cleanup error: descendant cleanup failed"
+        );
     }
 
     #[test]
