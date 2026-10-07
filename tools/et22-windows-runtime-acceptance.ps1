@@ -24,6 +24,15 @@ $report = [ordered]@{
     windows = $null
     msvc = $null
     local_app_data_security = 'not_checked'
+    job_probe = 'not_checked'
+    probe_source_path = $null
+    probe_executable_path = $null
+    probe_executable_sha256 = $null
+    probe_executable_length = $null
+    probe_compile_command = $null
+    probe_compile_output = @()
+    probe_process_pid = $null
+    probe_creation_ticks = $null
     managed_root = $ManagedRoot
     sdk_root = $null
     initial_inventory = $null
@@ -307,6 +316,107 @@ function Initialize-MsvcEnvironment {
     }
 }
 
+function Invoke-NativeJobProbe {
+    param([Parameter(Mandatory = $true)][string[]] $Arguments)
+    $result = Invoke-NativeCaptured -File $script:probeExecutablePath -Arguments $Arguments
+    if ($result.ExitCode -ne 0) { throw "Native Job probe failed ($($result.ExitCode)): $($result.Output -join ' ')" }
+    if ($result.Output.Count -ne 1) { throw "Native Job probe returned $($result.Output.Count) lines; expected one JSON object." }
+    try { $observation = $result.Output[0] | ConvertFrom-Json -ErrorAction Stop }
+    catch { throw "Native Job probe returned malformed JSON: $($result.Output -join ' ')" }
+    if ($null -eq $observation.ok) { throw 'Native Job probe JSON has no ok field.' }
+    return $observation
+}
+
+function Initialize-JobProbe {
+    $evidenceFull = [IO.Path]::GetFullPath($evidenceRoot).TrimEnd('\')
+    $basePath = Join-Path $evidenceFull "et22-job-probe-$ExpectedSha"
+    $script:probeSourcePath = [IO.Path]::GetFullPath("$basePath.c")
+    $objectPath = [IO.Path]::GetFullPath("$basePath.obj")
+    $script:probeExecutablePath = [IO.Path]::GetFullPath("$basePath.exe")
+    $evidencePrefix = $evidenceFull + '\'
+    foreach ($path in @($script:probeSourcePath, $objectPath, $script:probeExecutablePath)) {
+        if (-not $path.StartsWith($evidencePrefix, [StringComparison]::OrdinalIgnoreCase) -or [IO.Path]::GetDirectoryName($path) -ine $evidenceFull) { throw "Native probe path escapes evidence root: $path" }
+        $systemTemp = [IO.Path]::GetFullPath([IO.Path]::GetTempPath()).TrimEnd('\') + '\'
+        if ($path.StartsWith($systemTemp, [StringComparison]::OrdinalIgnoreCase)) { throw "Native probe path is beneath system Temp: $path" }
+        if (Test-Path -LiteralPath $path) {
+            $existing = Get-Item -LiteralPath $path -Force
+            if ($existing.PSIsContainer) { throw "Native probe artifact is not a regular file: $path" }
+            Remove-Item -LiteralPath $path -Force -ErrorAction Stop
+        }
+    }
+    $source = @'
+#define _WIN32_WINNT 0x0601
+#include <windows.h>
+#include <stdio.h>
+#include <stdint.h>
+#include <wchar.h>
+#include <stdlib.h>
+static int invalid(void) { fwprintf(stderr, L"invalid arguments\n"); return 2; }
+static int process_observation(DWORD pid) {
+    HANDLE process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+    if (!process) { printf("{\"ok\":false,\"stage\":\"OpenProcess\",\"win32_error\":%lu}\n", GetLastError()); return 0; }
+    FILETIME creation, exited, kernel, user;
+    if (!GetProcessTimes(process, &creation, &exited, &kernel, &user)) { DWORD e=GetLastError(); CloseHandle(process); printf("{\"ok\":false,\"stage\":\"GetProcessTimes\",\"win32_error\":%lu}\n", e); return 0; }
+    ULARGE_INTEGER ticks; ticks.LowPart=creation.dwLowDateTime; ticks.HighPart=creation.dwHighDateTime; CloseHandle(process);
+    printf("{\"ok\":true,\"pid\":%lu,\"creation_ticks\":\"%llu\"}\n", pid, (unsigned long long)ticks.QuadPart); return 0;
+}
+static int parse_pid(const wchar_t *text, DWORD *pid) {
+    wchar_t *end=NULL; unsigned long value;
+    if (!text || !*text || *text==L'-') return 0;
+    value=wcstoul(text,&end,10); if (!end || *end || value==0 || value>MAXDWORD) return 0; *pid=(DWORD)value; return 1;
+}
+static int valid_generation(const wchar_t *s) {
+    if (!s || wcslen(s)!=32) return 0;
+    for (int i=0;i<32;i++) if (!((s[i]>=L'0'&&s[i]<=L'9')||(s[i]>=L'a'&&s[i]<=L'f'))) return 0; return 1;
+}
+static HANDLE open_job(const wchar_t *generation) {
+    wchar_t name[64]; swprintf_s(name,_countof(name),L"Local\\EmuTrim-v1-%ls",generation); return OpenJobObjectW(JOB_OBJECT_QUERY,FALSE,name);
+}
+static int job_observation(const wchar_t *generation) {
+    HANDLE job=open_job(generation); if (!job) { printf("{\"ok\":false,\"stage\":\"OpenJobObject\",\"win32_error\":%lu}\n",GetLastError()); return 0; }
+    JOBOBJECT_BASIC_ACCOUNTING_INFORMATION info;
+    if (!QueryInformationJobObject(job,JobObjectBasicAccountingInformation,&info,sizeof(info),NULL)) { DWORD e=GetLastError(); CloseHandle(job); printf("{\"ok\":false,\"stage\":\"QueryInformationJobObject\",\"win32_error\":%lu}\n",e); return 0; }
+    CloseHandle(job); printf("{\"ok\":true,\"active_processes\":%lu}\n",(unsigned long)info.ActiveProcesses); return 0;
+}
+static int job_process_observation(const wchar_t *generation,DWORD pid) {
+    HANDLE job=open_job(generation); if (!job) { printf("{\"ok\":false,\"stage\":\"OpenJobObject\",\"win32_error\":%lu}\n",GetLastError()); return 0; }
+    HANDLE process=OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION,FALSE,pid);
+    if (!process) { DWORD e=GetLastError(); CloseHandle(job); printf("{\"ok\":false,\"stage\":\"OpenProcess\",\"win32_error\":%lu}\n",e); return 0; }
+    FILETIME creation,exited,kernel,user; BOOL member=FALSE;
+    if (!GetProcessTimes(process,&creation,&exited,&kernel,&user)) { DWORD e=GetLastError(); CloseHandle(process); CloseHandle(job); printf("{\"ok\":false,\"stage\":\"GetProcessTimes\",\"win32_error\":%lu}\n",e); return 0; }
+    if (!IsProcessInJob(process,job,&member)) { DWORD e=GetLastError(); CloseHandle(process); CloseHandle(job); printf("{\"ok\":false,\"stage\":\"IsProcessInJob\",\"win32_error\":%lu}\n",e); return 0; }
+    ULARGE_INTEGER ticks; ticks.LowPart=creation.dwLowDateTime; ticks.HighPart=creation.dwHighDateTime; CloseHandle(process); CloseHandle(job);
+    printf("{\"ok\":true,\"pid\":%lu,\"creation_ticks\":\"%llu\",\"job_member\":%s}\n",pid,(unsigned long long)ticks.QuadPart,member?"true":"false"); return 0;
+}
+int wmain(int argc,wchar_t **argv) {
+    if (argc==3 && _wcsicmp(argv[1],L"process")==0) { DWORD pid; if (!parse_pid(argv[2],&pid)) return invalid(); return process_observation(pid); }
+    if (argc==3 && _wcsicmp(argv[1],L"job")==0) { if (!valid_generation(argv[2])) return invalid(); return job_observation(argv[2]); }
+    if (argc==4 && _wcsicmp(argv[1],L"job-process")==0) { DWORD pid; if (!valid_generation(argv[2])||!parse_pid(argv[3],&pid)) return invalid(); return job_process_observation(argv[2],pid); }
+    return invalid();
+}
+'@
+    Set-Content -LiteralPath $script:probeSourcePath -Value $source -Encoding ascii
+    $compileArgs = @('/nologo','/TC','/W4','/WX','/O2','/MT',"/Fo:$objectPath", "/Fe:$script:probeExecutablePath", $script:probeSourcePath)
+    $report.probe_compile_command = [ordered]@{ executable=$report.msvc.compiler; arguments=$compileArgs }
+    $compile = Invoke-NativeCaptured -File $report.msvc.compiler -Arguments $compileArgs
+    $report.probe_compile_output = @($compile.Output)
+    if ($compile.ExitCode -ne 0) { throw "Native Job probe compilation failed ($($compile.ExitCode)): $($compile.Output -join ' ')" }
+    if (-not (Test-Path -LiteralPath $script:probeExecutablePath -PathType Leaf) -or -not (Test-Path -LiteralPath $objectPath -PathType Leaf)) { throw 'Native probe compiler returned success without EXE/OBJ outputs.' }
+    $exe = Get-Item -LiteralPath $script:probeExecutablePath
+    $report.probe_source_path = $script:probeSourcePath
+    $report.probe_executable_path = $script:probeExecutablePath
+    $report.probe_executable_sha256 = (Get-FileHash -LiteralPath $script:probeExecutablePath -Algorithm SHA256).Hash
+    $report.probe_executable_length = [long]$exe.Length
+    $first = Invoke-NativeJobProbe -Arguments @('process',[string]$PID)
+    $second = Invoke-NativeJobProbe -Arguments @('process',[string]$PID)
+        if (-not $first.ok -or -not $second.ok -or [uint32]$first.pid -ne [uint32]$PID -or [uint32]$second.pid -ne [uint32]$PID) { throw 'Native process smoke test did not observe the current PowerShell PID.' }
+    $firstTicks = [uint64]$first.creation_ticks; $secondTicks = [uint64]$second.creation_ticks
+    if ($firstTicks -eq 0 -or $firstTicks -ne $secondTicks) { throw 'Native process smoke test returned zero or unstable creation ticks.' }
+    $report.probe_smoke_first = $first
+    $report.probe_smoke_second = $second
+    $report.job_probe = 'PASS'; $report.probe_process_pid = [int]$PID; $report.probe_creation_ticks = $firstTicks
+}
+
 try {
     if ($PreflightOnly -and $RunRuntime) { throw 'Choose either -PreflightOnly or -RunRuntime, not both.' }
     if (-not [Environment]::Is64BitOperatingSystem -or $env:PROCESSOR_ARCHITECTURE -ne 'AMD64') {
@@ -383,9 +493,12 @@ try {
         if (Test-Path -LiteralPath $adb) { $report.adb = ((Invoke-NativeCaptured -File $adb -Arguments @('version')).Output -join "`n").Trim() }
 
         if ($PreflightOnly -or -not $RunRuntime) {
+            Initialize-JobProbe
             $report.result = 'PREFLIGHT_ONLY_PASS'
             return
         }
+
+        Initialize-JobProbe
 
         $report.managed_setup_status = Invoke-EmuTrim -Arguments @('managed', 'setup') -Name 'managed-setup'
         $report.license_status = 'setup succeeded; no automated license acceptance used'
@@ -520,136 +633,54 @@ try {
         if (-not [string]::Equals($recordedAvdPath, $expectedAvdPath, [StringComparison]::OrdinalIgnoreCase)) { throw 'Durable reservation AVD path does not match selected managed AVD.' }
         $report.reservation = $record
 
-        $jobSource = @'
-using System;
-using System.Runtime.InteropServices;
-public static class Et22JobProbe {
-  [StructLayout(LayoutKind.Sequential)] public struct Accounting { public long TotalUserTime; public long TotalKernelTime; public long ThisPeriodTotalUserTime; public long ThisPeriodTotalKernelTime; public uint TotalPageFaultCount; public uint TotalProcesses; public uint ActiveProcesses; public uint TotalTerminatedProcesses; }
-  [StructLayout(LayoutKind.Sequential)] public struct FileTime { public uint Low; public uint High; }
-  [DllImport("kernel32.dll", CharSet=CharSet.Unicode, SetLastError=true)] public static extern IntPtr OpenJobObject(uint access, bool inherit, string name);
-  [DllImport("kernel32.dll", SetLastError=true)] public static extern bool IsProcessInJob(IntPtr process, IntPtr job, out bool result);
-  [DllImport("kernel32.dll", SetLastError=true)] public static extern bool QueryInformationJobObject(IntPtr job, int infoClass, out Accounting info, uint length, IntPtr returned);
-  [DllImport("kernel32.dll", SetLastError=true)] public static extern IntPtr OpenProcess(uint access, bool inherit, uint pid);
-  [DllImport("kernel32.dll", SetLastError=true)] private static extern bool GetProcessTimes(IntPtr process, out FileTime creation, out FileTime exit, out FileTime kernel, out FileTime user);
-  [DllImport("kernel32.dll")] public static extern bool CloseHandle(IntPtr handle);
-  public static bool TryGetCreationTicks(IntPtr process, out ulong ticks, out int error) {
-    ticks = 0;
-    error = 0;
-    FileTime creation, exit, kernel, user;
-    if (!GetProcessTimes(process, out creation, out exit, out kernel, out user)) {
-      error = Marshal.GetLastWin32Error();
-      return false;
-    }
-    ticks = ((ulong)creation.High << 32) | creation.Low;
-    return true;
-  }
-}
-'@
-        Add-Type -TypeDefinition $jobSource -ErrorAction Stop
-        $jobName = "Local\EmuTrim-v1-$($record.windows_job.generation)"
-        $job = [Et22JobProbe]::OpenJobObject(0x0004, $false, $jobName)
-        if ($job -eq [IntPtr]::Zero) { throw "Exact persistent Job did not reopen (Win32 $([Runtime.InteropServices.Marshal]::GetLastWin32Error()))." }
-        try {
-            $account = [Et22JobProbe+Accounting]::new()
-            if (-not [Et22JobProbe]::QueryInformationJobObject($job, 1, [ref]$account, [Runtime.InteropServices.Marshal]::SizeOf($account), [IntPtr]::Zero)) { throw 'Exact Job accounting query failed.' }
-            $report.job_active_processes = [uint32]$account.ActiveProcesses
-            if ($account.ActiveProcesses -eq 0) { throw 'Exact Job has no active members immediately after start.' }
-            $pids = @(Get-CimInstance Win32_Process | Select-Object ProcessId,ParentProcessId,Name,ExecutablePath,CommandLine,CreationDate)
-            $recordedLauncherPid = [uint32]$record.windows_job.process_id
-            $launcherHandle = [Et22JobProbe]::OpenProcess(0x1000, $false, $recordedLauncherPid)
-            if ($launcherHandle -eq [IntPtr]::Zero) {
-                $openError = [Runtime.InteropServices.Marshal]::GetLastWin32Error()
-                if ($openError -ne 87) { throw "Could not open recorded launcher PID $recordedLauncherPid (Win32 $openError)." }
-                $report.launch_process = [ordered]@{ state='exited'; pid=$record.windows_job.process_id; creation_ticks=$record.windows_job.process_creation_ticks }
-                $launcherProcess = $null
-            } else {
-                try {
-                    $actualCreationTicks = [uint64]0
-                    $timeError = 0
-                    if (-not [Et22JobProbe]::TryGetCreationTicks($launcherHandle, [ref]$actualCreationTicks, [ref]$timeError)) { throw "GetProcessTimes failed for recorded launcher PID $recordedLauncherPid (Win32 $timeError)." }
-                    if ($actualCreationTicks -ne [uint64]$record.windows_job.process_creation_ticks) {
-                        $launcherProcess = $pids | Where-Object ProcessId -eq $recordedLauncherPid | Select-Object -First 1
-                        $currentMember = $false
-                        if (-not [Et22JobProbe]::IsProcessInJob($launcherHandle, $job, [ref]$currentMember)) { throw "Job membership query failed for reused launcher PID $recordedLauncherPid." }
-                        $launcherImage = $null
-                        $launcherExecutable = $null
-                        $launcherCommandLine = $null
-                        $launcherCimCreation = $null
-                        if ($launcherProcess) {
-                            $launcherImage = $launcherProcess.Name
-                            $launcherExecutable = $launcherProcess.ExecutablePath
-                            $launcherCommandLine = $launcherProcess.CommandLine
-                            $launcherCimCreation = [string]$launcherProcess.CreationDate
-                        }
-                        $report.launch_process = [ordered]@{
-                            state = 'pid_reused'
-                            pid = $recordedLauncherPid
-                            expected_creation_ticks = [uint64]$record.windows_job.process_creation_ticks
-                            actual_creation_ticks = $actualCreationTicks
-                            image = $launcherImage
-                            executable = $launcherExecutable
-                            command_line = $launcherCommandLine
-                            cim_creation = $launcherCimCreation
-                            exact_job_member = $currentMember
-                        }
-                        throw 'Recorded launcher PID is live with different Win32 GetProcessTimes creation ticks.'
-                    }
-                    $report.launch_process = [ordered]@{ state='live'; pid=$recordedLauncherPid; creation_ticks=$actualCreationTicks }
-                    $launcherProcess = $pids | Where-Object ProcessId -eq $recordedLauncherPid | Select-Object -First 1
-                } finally { [void][Et22JobProbe]::CloseHandle($launcherHandle) }
+        $generation = [string]$record.windows_job.generation
+        $jobObservation = Invoke-NativeJobProbe -Arguments @('job', $generation)
+        if (-not $jobObservation.ok) { throw "Exact Job query failed at $($jobObservation.stage) (Win32 $($jobObservation.win32_error))." }
+        $report.job_active_processes = [uint32]$jobObservation.active_processes
+        if ($report.job_active_processes -eq 0) { throw 'Exact Job has no active members immediately after start.' }
+        $pids = @(Get-CimInstance Win32_Process | Select-Object ProcessId,ParentProcessId,Name,ExecutablePath,CommandLine,CreationDate)
+        $recordedLauncherPid = [uint32]$record.windows_job.process_id
+        $launcherObservation = Invoke-NativeJobProbe -Arguments @('job-process', $generation, [string]$recordedLauncherPid)
+        $launcherProcess = $pids | Where-Object ProcessId -eq $recordedLauncherPid | Select-Object -First 1
+        if (-not $launcherObservation.ok) {
+            if ($launcherObservation.stage -ne 'OpenProcess' -or [uint32]$launcherObservation.win32_error -ne 87) { throw "Recorded launcher probe failed at $($launcherObservation.stage) (Win32 $($launcherObservation.win32_error))." }
+            $report.launch_process = [ordered]@{ state='exited'; pid=$recordedLauncherPid; creation_ticks=[uint64]$record.windows_job.process_creation_ticks }
+            $launcherProcess = $null
+        } else {
+            $actualCreationTicks = [uint64]$launcherObservation.creation_ticks
+            if ($actualCreationTicks -ne [uint64]$record.windows_job.process_creation_ticks) {
+                $report.launch_process = [ordered]@{ state='pid_reused'; pid=$recordedLauncherPid; expected_creation_ticks=[uint64]$record.windows_job.process_creation_ticks; actual_creation_ticks=$actualCreationTicks; exact_job_member=[bool]$launcherObservation.job_member; image=$launcherProcess.Name; executable=$launcherProcess.ExecutablePath; command_line=$launcherProcess.CommandLine; cim_creation=[string]$launcherProcess.CreationDate }
+                throw 'Recorded launcher PID is live with different Win32 GetProcessTimes creation ticks.'
             }
-            $relatedIds = [System.Collections.Generic.HashSet[int]]::new()
-            if ($launcherProcess) { [void]$relatedIds.Add([int]$record.windows_job.process_id) }
-            foreach ($proc in $pids) {
-                if ($proc.Name -match '(?i)qemu' -and $proc.CommandLine -match [regex]::Escape($AvdName)) {
-                    [void]$relatedIds.Add([int]$proc.ProcessId)
-                }
-            }
-            $changed = $true
-            while ($changed) {
-                $changed = $false
-                foreach ($proc in $pids) {
-                    if ($relatedIds.Contains([int]$proc.ParentProcessId) -and $relatedIds.Add([int]$proc.ProcessId)) { $changed = $true }
-                }
-            }
-            $listener = @(Get-NetTCPConnection -State Listen -LocalPort $port -ErrorAction SilentlyContinue | Select-Object -ExpandProperty OwningProcess -Unique)
-            if ($listener.Count -ne 1) { throw "Expected exactly one console listener owner for port $port; found $($listener.Count)." }
-            [void]$relatedIds.Add([int]$listener[0])
-            $related = @($pids | Where-Object { $relatedIds.Contains([int]$_.ProcessId) })
-            $topology = foreach ($proc in $related) {
-                $handle = [Et22JobProbe]::OpenProcess(0x1000, $false, [uint32]$proc.ProcessId)
-                if ($handle -eq [IntPtr]::Zero) {
-                    $openError = [Runtime.InteropServices.Marshal]::GetLastWin32Error()
-                    throw "Could not open related process PID $($proc.ProcessId) for identity/topology (Win32 $openError)."
-                }
-                try {
-                    $creationTicks = [uint64]0
-                    $timeError = 0
-                    if (-not [Et22JobProbe]::TryGetCreationTicks($handle, [ref]$creationTicks, [ref]$timeError)) { throw "GetProcessTimes failed for related process PID $($proc.ProcessId) (Win32 $timeError)." }
-                    $member = $false
-                    if (-not [Et22JobProbe]::IsProcessInJob($handle, $job, [ref]$member)) { throw "Job membership query failed for PID $($proc.ProcessId)." }
-                    [pscustomobject]@{ pid=$proc.ProcessId; parent_pid=$proc.ParentProcessId; image=$proc.Name; executable=$proc.ExecutablePath; command_line=$proc.CommandLine; creation=$proc.CreationDate; creation_ticks=$creationTicks; exact_job_member=$member }
-                } finally { [void][Et22JobProbe]::CloseHandle($handle) }
-            }
-            $report.process_topology = @($topology)
-            $launchIdentity = $topology | Where-Object pid -eq $record.windows_job.process_id | Select-Object -First 1
-            $consoleIdentity = $topology | Where-Object pid -eq $listener[0] | Select-Object -First 1
-            if ($launcherProcess -and (-not $launchIdentity -or [uint64]$launchIdentity.creation_ticks -ne [uint64]$record.windows_job.process_creation_ticks)) { throw 'Recorded launcher identity changed during topology capture.' }
-            if ($launcherProcess -and (-not $launchIdentity -or -not $launchIdentity.exact_job_member)) { throw 'Live recorded launcher is not a member of exact Job.' }
-            if (-not $consoleIdentity -or -not $consoleIdentity.exact_job_member) { throw 'Console listener owner is not a member of exact Job.' }
-            if (-not ($topology | Where-Object { $_.image -match '(?i)qemu' -and $_.exact_job_member })) { throw 'No positively identified QEMU process inside exact Job.' }
-            if ($topology | Where-Object { $_.exact_job_member -ne $true }) { throw 'A related launch descendant is outside exact Job.' }
-            $report.console_owner_pid = [int]$listener[0]
-            $report.console_owner_creation_ticks = [uint64]$consoleIdentity.creation_ticks
-            $report.qemu_pid = [int](($topology | Where-Object { $_.image -match '(?i)qemu' -and $_.exact_job_member } | Select-Object -First 1).pid)
-            $self = [Et22JobProbe]::OpenProcess(0x1000, $false, [uint32]$PID)
-            if ($self -eq [IntPtr]::Zero) { throw 'Could not open unrelated PowerShell process for negative Job membership control.' }
-            try {
-                $unrelatedMember = $false
-                if (-not [Et22JobProbe]::IsProcessInJob($self, $job, [ref]$unrelatedMember)) { throw 'Unrelated-process Job membership query failed.' }
-                if ($unrelatedMember) { throw 'Unrelated PowerShell process is a member of launch Job.' }
-            } finally { [void][Et22JobProbe]::CloseHandle($self) }
-        } finally { [void][Et22JobProbe]::CloseHandle($job) }
+            $report.launch_process = [ordered]@{ state='live'; pid=$recordedLauncherPid; creation_ticks=$actualCreationTicks }
+            if (-not $launcherObservation.job_member) { throw 'Live recorded launcher is not a member of exact Job.' }
+        }
+        $relatedIds = [System.Collections.Generic.HashSet[int]]::new()
+        if ($launcherProcess) { [void]$relatedIds.Add([int]$recordedLauncherPid) }
+        foreach ($proc in $pids) { if ($proc.Name -match '(?i)qemu' -and $proc.CommandLine -match [regex]::Escape($AvdName)) { [void]$relatedIds.Add([int]$proc.ProcessId) } }
+        $changed = $true
+        while ($changed) { $changed = $false; foreach ($proc in $pids) { if ($relatedIds.Contains([int]$proc.ParentProcessId) -and $relatedIds.Add([int]$proc.ProcessId)) { $changed = $true } } }
+        $listener = @(Get-NetTCPConnection -State Listen -LocalPort $port -ErrorAction SilentlyContinue | Select-Object -ExpandProperty OwningProcess -Unique)
+        if ($listener.Count -ne 1) { throw "Expected exactly one console listener owner for port $port; found $($listener.Count)." }
+        [void]$relatedIds.Add([int]$listener[0])
+        $related = @($pids | Where-Object { $relatedIds.Contains([int]$_.ProcessId) })
+        $topology = foreach ($proc in $related) {
+            $observation = Invoke-NativeJobProbe -Arguments @('job-process', $generation, [string]$proc.ProcessId)
+            if (-not $observation.ok) { throw "Related PID $($proc.ProcessId) probe failed at $($observation.stage) (Win32 $($observation.win32_error)); containment is unproven." }
+            [pscustomobject]@{ pid=$proc.ProcessId; parent_pid=$proc.ParentProcessId; image=$proc.Name; executable=$proc.ExecutablePath; command_line=$proc.CommandLine; creation=$proc.CreationDate; creation_ticks=[uint64]$observation.creation_ticks; exact_job_member=[bool]$observation.job_member }
+        }
+        $report.process_topology = @($topology)
+        $launchIdentity = $topology | Where-Object pid -eq $recordedLauncherPid | Select-Object -First 1
+        $consoleIdentity = $topology | Where-Object pid -eq $listener[0] | Select-Object -First 1
+        if ($launcherProcess -and (-not $launchIdentity -or [uint64]$launchIdentity.creation_ticks -ne [uint64]$record.windows_job.process_creation_ticks -or -not $launchIdentity.exact_job_member)) { throw 'Live launcher identity or Job membership changed during topology capture.' }
+        if (-not $consoleIdentity -or -not $consoleIdentity.exact_job_member) { throw 'Console listener owner is not a member of exact Job.' }
+        if (-not ($topology | Where-Object { $_.image -match '(?i)qemu' -and $_.exact_job_member })) { throw 'No positively identified QEMU process inside exact Job.' }
+        if ($topology | Where-Object { $_.exact_job_member -ne $true }) { throw 'A related launch descendant is outside exact Job.' }
+        $report.console_owner_pid = [int]$listener[0]
+        $report.console_owner_creation_ticks = [uint64]$consoleIdentity.creation_ticks
+        $report.qemu_pid = [int](($topology | Where-Object { $_.image -match '(?i)qemu' -and $_.exact_job_member } | Select-Object -First 1).pid)
+        $self = Invoke-NativeJobProbe -Arguments @('job-process', $generation, [string]$PID)
+        if (-not $self.ok -or [uint32]$self.pid -ne [uint32]$PID -or [uint64]$self.creation_ticks -eq 0 -or [bool]$self.job_member) { throw 'Unrelated PowerShell negative Job membership control failed.' }
 
         $report.status_output = Invoke-EmuTrim -Arguments @('status', $serial, '--json') -Name 'status'
         $statusData = ConvertFrom-EmuTrimJson $report.status_output
@@ -658,14 +689,8 @@ public static class Et22JobProbe {
         }
         $listenerAfterAuth = @(Get-NetTCPConnection -State Listen -LocalPort $port -ErrorAction SilentlyContinue | Select-Object -ExpandProperty OwningProcess -Unique)
         if ($listenerAfterAuth.Count -ne 1 -or [int]$listenerAfterAuth[0] -ne $report.console_owner_pid) { throw 'Console listener owner changed during status authentication.' }
-        $listenerHandle = [Et22JobProbe]::OpenProcess(0x1000, $false, [uint32]$listenerAfterAuth[0])
-        if ($listenerHandle -eq [IntPtr]::Zero) { throw "Could not reopen console listener PID $($listenerAfterAuth[0]) after status (Win32 $([Runtime.InteropServices.Marshal]::GetLastWin32Error()))." }
-        try {
-            $listenerTicks = [uint64]0
-            $timeError = 0
-            if (-not [Et22JobProbe]::TryGetCreationTicks($listenerHandle, [ref]$listenerTicks, [ref]$timeError)) { throw "GetProcessTimes failed for console listener after status (Win32 $timeError)." }
-            if ($listenerTicks -ne [uint64]$report.console_owner_creation_ticks) { throw 'Console listener PID was reused during status authentication.' }
-        } finally { [void][Et22JobProbe]::CloseHandle($listenerHandle) }
+        $listenerObservation = Invoke-NativeJobProbe -Arguments @('process', [string]$listenerAfterAuth[0])
+        if (-not $listenerObservation.ok -or [uint32]$listenerObservation.pid -ne [uint32]$listenerAfterAuth[0] -or [uint64]$listenerObservation.creation_ticks -ne [uint64]$report.console_owner_creation_ticks) { throw 'Console listener process identity changed or became unavailable during status authentication.' }
         $report.stop_output = Invoke-EmuTrim -Arguments @('stop', $serial) -Name 'stop'
         $after = ConvertFrom-EmuTrimJson (Invoke-EmuTrim -Arguments @('devices', '--json') -Name 'post-stop-devices')
         $report.inventory_after = $after
@@ -676,32 +701,19 @@ public static class Et22JobProbe {
         foreach ($captured in $report.process_topology) {
             $capturedPid = [uint32]$captured.pid
             $capturedTicks = [uint64]$captured.creation_ticks
-            $handle = [Et22JobProbe]::OpenProcess(0x1000, $false, $capturedPid)
-            if ($handle -eq [IntPtr]::Zero) {
-                $openError = [Runtime.InteropServices.Marshal]::GetLastWin32Error()
-                if ($openError -eq 87) { continue }
-                throw "Could not observe captured process PID $capturedPid after stop (Win32 $openError)."
-            }
-            try {
-                $actualTicks = [uint64]0
-                $timeError = 0
-                if (-not [Et22JobProbe]::TryGetCreationTicks($handle, [ref]$actualTicks, [ref]$timeError)) { throw "GetProcessTimes failed for captured PID $capturedPid after stop (Win32 $timeError)." }
-                if ($actualTicks -eq $capturedTicks) { $stillAlive += $capturedPid }
-            } finally { [void][Et22JobProbe]::CloseHandle($handle) }
+            $observation = Invoke-NativeJobProbe -Arguments @('process', [string]$capturedPid)
+            if (-not $observation.ok) { if ($observation.stage -eq 'OpenProcess' -and [uint32]$observation.win32_error -eq 87) { continue }; throw "Could not observe captured process PID $capturedPid after stop at $($observation.stage) (Win32 $($observation.win32_error))." }
+            if ([uint32]$observation.pid -ne $capturedPid -or [uint64]$observation.creation_ticks -eq 0) { throw "Malformed process identity observation for captured PID $capturedPid after stop." }
+            if ([uint64]$observation.creation_ticks -eq $capturedTicks) { $stillAlive += $capturedPid }
         }
         if ($stillAlive.Count -gt 0) { throw "Owned process(es) remain after stop: $($stillAlive -join ', ')." }
-        $job = [Et22JobProbe]::OpenJobObject(0x0004, $false, $jobName)
-        if ($job -eq [IntPtr]::Zero) {
-            $openError = [Runtime.InteropServices.Marshal]::GetLastWin32Error()
-            if ($openError -ne 2) { throw "Exact Job open failed after stop with Win32 error $openError; quiescence unknown." }
+        $jobAfterStop = Invoke-NativeJobProbe -Arguments @('job', $generation)
+        if (-not $jobAfterStop.ok) {
+            if ($jobAfterStop.stage -ne 'OpenJobObject' -or [uint32]$jobAfterStop.win32_error -ne 2) { throw "Exact Job query failed after stop at $($jobAfterStop.stage) (Win32 $($jobAfterStop.win32_error)); quiescence unknown." }
             $report.job_quiescence = 'exact named Job absent after stop (record retained for review)'
         } else {
-            try {
-                $account = [Et22JobProbe+Accounting]::new()
-                if (-not [Et22JobProbe]::QueryInformationJobObject($job, 1, [ref]$account, [Runtime.InteropServices.Marshal]::SizeOf($account), [IntPtr]::Zero)) { throw 'Post-stop exact Job accounting query failed.' }
-                $report.job_quiescence = "active_processes=$($account.ActiveProcesses)"
-                if ($account.ActiveProcesses -ne 0) { throw 'Exact Job still has active processes after stop.' }
-            } finally { [void][Et22JobProbe]::CloseHandle($job) }
+            $report.job_quiescence = "active_processes=$($jobAfterStop.active_processes)"
+            if ([uint32]$jobAfterStop.active_processes -ne 0) { throw 'Exact Job still has active processes after stop.' }
         }
         $report.result = 'RUNTIME_EVIDENCE_CAPTURED_NO_RETIREMENT'
     } finally { Pop-Location }
