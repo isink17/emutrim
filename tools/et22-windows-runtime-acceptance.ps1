@@ -101,6 +101,30 @@ function ConvertFrom-EmuTrimJson {
     return $envelope.data
 }
 
+function ConvertTo-ComparableLocalWindowsPath {
+    param([Parameter(Mandatory = $true)][string] $Path)
+
+    if ([string]::IsNullOrWhiteSpace($Path)) { throw 'Windows path is empty.' }
+    $value = $Path
+    if ($value.StartsWith('\\?\', [StringComparison]::Ordinal)) {
+        if ($value.Length -lt 7 -or -not [char]::IsLetter($value[4]) -or $value[5] -ne ':' -or $value[6] -ne '\') {
+            throw "Unsupported extended Windows path form: $Path"
+        }
+        $value = $value.Substring(4)
+    } elseif ($value.StartsWith('\\.\', [StringComparison]::Ordinal) -or $value.StartsWith('\??\', [StringComparison]::Ordinal)) {
+        throw "Unsupported Windows device path form: $Path"
+    }
+
+    if ($value.Length -lt 3 -or -not [char]::IsLetter($value[0]) -or $value[1] -ne ':' -or $value[2] -ne '\') {
+        throw "Expected absolute local-drive Windows path: $Path"
+    }
+    $full = [IO.Path]::GetFullPath($value)
+    if ($full.Length -lt 3 -or -not [char]::IsLetter($full[0]) -or $full[1] -ne ':' -or $full[2] -ne '\') {
+        throw "Expected absolute local-drive Windows path: $Path"
+    }
+    return $full
+}
+
 function Save-Evidence {
     $report.finished_utc = [DateTime]::UtcNow.ToString('o')
     New-Item -ItemType Directory -Path $evidenceRoot -Force | Out-Null
@@ -489,8 +513,9 @@ try {
             throw 'Durable reservation lacks VERIFIED_ACTIVE state or complete Windows Job/process identity.'
         }
         $report.reservation_record_path = $recordPath
-        $expectedAvdPath = [IO.Path]::GetFullPath((Split-Path $selectedAvd.config_path -Parent))
-        if ([IO.Path]::GetFullPath([string]$record.avd.path) -ine $expectedAvdPath) { throw 'Durable reservation AVD path does not match selected managed AVD.' }
+        $expectedAvdPath = ConvertTo-ComparableLocalWindowsPath (Split-Path $selectedAvd.config_path -Parent)
+        $recordedAvdPath = ConvertTo-ComparableLocalWindowsPath ([string]$record.avd.path)
+        if (-not [string]::Equals($recordedAvdPath, $expectedAvdPath, [StringComparison]::OrdinalIgnoreCase)) { throw 'Durable reservation AVD path does not match selected managed AVD.' }
         $report.reservation = $record
 
         $jobSource = @'
