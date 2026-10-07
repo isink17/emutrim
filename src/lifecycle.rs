@@ -668,7 +668,7 @@ fn wait_for_job_launch(
 
     println!("waiting for Android boot...");
     let deadline = Instant::now() + Duration::from_secs(120);
-    let boot = crate::wait_for_boot_until(
+    let boot = wait_for_job_boot_with(
         &serial,
         deadline,
         |deadline| {
@@ -682,7 +682,7 @@ fn wait_for_job_launch(
             }
             ready
         },
-        || Ok(child.try_wait()?.is_none()),
+        || child.try_wait(),
         |remaining| thread::sleep(remaining.min(Duration::from_millis(500))),
         || {},
     )?;
@@ -760,6 +760,48 @@ fn job_launch_exit_error(serial: &str, exit_code: u32) -> io::Error {
     )
 }
 
+#[cfg(any(windows, test))]
+fn wait_for_job_boot_with(
+    serial: &str,
+    deadline: Instant,
+    check_boot: impl FnMut(Instant) -> io::Result<bool>,
+    mut process_status: impl FnMut() -> io::Result<Option<u32>>,
+    pause: impl FnMut(Duration),
+    on_ready: impl FnOnce(),
+) -> io::Result<crate::BootWait> {
+    let mut observed_exit_code = None;
+    let result = crate::wait_for_boot_until(
+        serial,
+        deadline,
+        check_boot,
+        || {
+            let status = process_status()?;
+            if let Some(exit_code) = status {
+                observed_exit_code = Some(exit_code);
+            }
+            Ok(status.is_none())
+        },
+        pause,
+        on_ready,
+    );
+    match result {
+        Ok(crate::BootWait::ProcessExited) => match observed_exit_code {
+            Some(exit_code) => Err(job_boot_exit_error(serial, exit_code)),
+            None => Ok(crate::BootWait::ProcessExited),
+        },
+        result => result,
+    }
+}
+
+fn job_boot_exit_error(serial: &str, exit_code: u32) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::NotFound,
+        format!(
+            "{serial}: emulator process exited before Android boot completed (exit code 0x{exit_code:08x} / {exit_code})"
+        ),
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -826,6 +868,59 @@ mod tests {
         )
         .unwrap();
         assert!(ready);
+    }
+
+    #[test]
+    fn job_boot_wait_keeps_a_running_process_running() {
+        let process_checks = RefCell::new(0);
+        let result = wait_for_job_boot_with(
+            "emulator-5554",
+            Instant::now() + Duration::from_millis(10),
+            |_| Ok(false),
+            || {
+                *process_checks.borrow_mut() += 1;
+                Ok(None)
+            },
+            |remaining| thread::sleep(remaining.min(Duration::from_millis(1))),
+            || {},
+        )
+        .unwrap();
+        assert_eq!(result, crate::BootWait::TimedOut);
+        assert!(*process_checks.borrow() > 0);
+    }
+
+    #[test]
+    fn job_boot_wait_preserves_exact_early_exit_code() {
+        let error = wait_for_job_boot_with(
+            "emulator-5564",
+            Instant::now() + Duration::from_secs(1),
+            |_| Ok(false),
+            || Ok(Some(0xc000_0005)),
+            |_| {},
+            || {},
+        )
+        .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::NotFound);
+        assert_eq!(
+            error.to_string(),
+            "emulator-5564: emulator process exited before Android boot completed (exit code 0xc0000005 / 3221225477)"
+        );
+    }
+
+    #[test]
+    fn job_boot_wait_keeps_successful_boot_behavior() {
+        let ready_called = RefCell::new(false);
+        let result = wait_for_job_boot_with(
+            "emulator-5554",
+            Instant::now() + Duration::from_secs(1),
+            |_| Ok(true),
+            || Ok(None),
+            |_| {},
+            || *ready_called.borrow_mut() = true,
+        )
+        .unwrap();
+        assert_eq!(result, crate::BootWait::Ready);
+        assert!(*ready_called.borrow());
     }
 
     #[test]
@@ -1003,6 +1098,24 @@ mod tests {
         assert_eq!(
             error.to_string(),
             "emulator-5564: emulator process exited before ADB transport became ready (exit code 0x00000001 / 1); failed launch cleanup error: descendant cleanup failed"
+        );
+    }
+
+    #[test]
+    fn cleanup_failure_keeps_boot_exit_status_as_primary_error() {
+        let launch = FakeLaunch {
+            descendants_fail: true,
+            ..FakeLaunch::default()
+        };
+        let error = run_owned_launch(
+            || Ok(&launch),
+            |_| Err::<(), _>(job_boot_exit_error("emulator-5564", 0xc000_0005)),
+        )
+        .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::NotFound);
+        assert_eq!(
+            error.to_string(),
+            "emulator-5564: emulator process exited before Android boot completed (exit code 0xc0000005 / 3221225477); failed launch cleanup error: descendant cleanup failed"
         );
     }
 
