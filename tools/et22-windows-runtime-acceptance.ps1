@@ -52,20 +52,45 @@ $report = [ordered]@{
     errors = [System.Collections.Generic.List[string]]::new()
 }
 
+function Invoke-NativeCaptured {
+    param([string] $File, [string[]] $Arguments)
+    $previousErrorActionPreference = $ErrorActionPreference
+    try {
+        $ErrorActionPreference = 'Continue'
+        try {
+            $records = @(& $File @Arguments 2>&1)
+            $exitCode = $LASTEXITCODE
+        } catch {
+            throw [System.InvalidOperationException]::new(
+                "Could not start native command: $File $($Arguments -join ' ')",
+                $_.Exception
+            )
+        }
+    } finally {
+        $ErrorActionPreference = $previousErrorActionPreference
+    }
+
+    $output = @($records | ForEach-Object { [string]$_ })
+    return [pscustomobject]@{ ExitCode = $exitCode; Output = $output }
+}
+
 function Invoke-Checked {
     param([string] $File, [string[]] $Arguments, [string] $LogPath)
-    & $File @Arguments 2>&1 | Tee-Object -FilePath $LogPath
-    if ($LASTEXITCODE -ne 0) { throw "Command failed ($LASTEXITCODE): $File $($Arguments -join ' ')" }
+    $result = Invoke-NativeCaptured -File $File -Arguments $Arguments
+    $result.Output | Set-Content -LiteralPath $LogPath -Encoding utf8
+    $result.Output | Write-Output
+    if ($result.ExitCode -ne 0) {
+        throw "Command failed ($($result.ExitCode)): $File $($Arguments -join ' '); see $LogPath"
+    }
 }
 
 function Invoke-EmuTrim {
     param([string[]] $Arguments, [string] $Name)
     $log = Join-Path $evidenceRoot "$Name.log"
-    $output = & $binary @Arguments 2>&1
-    $code = $LASTEXITCODE
-    $output | Set-Content -LiteralPath $log -Encoding utf8
-    if ($code -ne 0) { throw "EmuTrim $($Arguments -join ' ') failed ($code); see $log" }
-    return (($output | ForEach-Object { [string]$_ }) -join "`n")
+    $result = Invoke-NativeCaptured -File $binary -Arguments $Arguments
+    $result.Output | Set-Content -LiteralPath $log -Encoding utf8
+    if ($result.ExitCode -ne 0) { throw "EmuTrim $($Arguments -join ' ') failed ($($result.ExitCode)); see $log" }
+    return ($result.Output -join "`n")
 }
 
 function ConvertFrom-EmuTrimJson {
@@ -138,8 +163,9 @@ function Initialize-MsvcEnvironment {
         if (-not (Test-Path -LiteralPath $vswhere)) {
             throw "Visual Studio installation discovery failed: vswhere.exe missing at $vswhere; cl.exe/link.exe are not both available in the existing environment."
         }
-        $vsOutput = @(& $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath 2>&1)
-        $vsExitCode = $LASTEXITCODE
+        $vsResult = Invoke-NativeCaptured -File $vswhere -Arguments @('-latest', '-products', '*', '-requires', 'Microsoft.VisualStudio.Component.VC.Tools.x86.x64', '-property', 'installationPath')
+        $vsOutput = $vsResult.Output
+        $vsExitCode = $vsResult.ExitCode
         if ($vsExitCode -ne 0) {
             throw "Visual Studio installation discovery failed: vswhere.exe returned exit code $vsExitCode."
         }
@@ -185,8 +211,9 @@ function Initialize-MsvcEnvironment {
                 [IO.File]::WriteAllText($wrapperPath, $wrapper, [Text.Encoding]::ASCII)
                 [Environment]::SetEnvironmentVariable($vcvarsKey, $vcvars64, 'Process')
                 $cmdArgument = '"' + $wrapperPath + '"'
-                $vcvarsOutput = @(& $env:ComSpec /d /c $cmdArgument 2>&1)
-                $vcvarsExitCode = $LASTEXITCODE
+                $vcvarsResult = Invoke-NativeCaptured -File $env:ComSpec -Arguments @('/d', '/c', $cmdArgument)
+                $vcvarsOutput = $vcvarsResult.Output
+                $vcvarsExitCode = $vcvarsResult.ExitCode
             } catch {
                 $devShellDiagnostic = Get-BoundedDiagnostic @($devShellDiagnostic, $_.Exception.Message)
             } finally {
@@ -228,8 +255,8 @@ function Initialize-MsvcEnvironment {
         $programFilesX86 = [Environment]::GetEnvironmentVariable('ProgramFiles(x86)')
         $vswhere = Join-Path $programFilesX86 'Microsoft Visual Studio\Installer\vswhere.exe'
         if (Test-Path -LiteralPath $vswhere) {
-            $vsOutput = @(& $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath 2>&1)
-            if ($LASTEXITCODE -eq 0) { $installation = (($vsOutput | ForEach-Object { [string]$_ }) | Select-Object -First 1).Trim() }
+            $vsResult = Invoke-NativeCaptured -File $vswhere -Arguments @('-latest', '-products', '*', '-requires', 'Microsoft.VisualStudio.Component.VC.Tools.x86.x64', '-property', 'installationPath')
+            if ($vsResult.ExitCode -eq 0) { $installation = ($vsResult.Output | Select-Object -First 1).Trim() }
         }
     }
     if ($installation) {
@@ -264,14 +291,20 @@ try {
 
     Push-Location $repo
     try {
-        $branch = (& git rev-parse --abbrev-ref HEAD).Trim()
-        $sha = (& git rev-parse HEAD).Trim()
+        $branchResult = Invoke-NativeCaptured -File 'git' -Arguments @('rev-parse', '--abbrev-ref', 'HEAD')
+        if ($branchResult.ExitCode -ne 0) { throw "Git branch query failed ($($branchResult.ExitCode))." }
+        $branch = ($branchResult.Output -join "`n").Trim()
+        $shaResult = Invoke-NativeCaptured -File 'git' -Arguments @('rev-parse', 'HEAD')
+        if ($shaResult.ExitCode -ne 0) { throw "Git SHA query failed ($($shaResult.ExitCode))." }
+        $sha = ($shaResult.Output -join "`n").Trim()
         $report.git_sha = $sha
         if ($sha -ne $ExpectedSha) { throw "Wrong Git SHA: expected $ExpectedSha, found $sha." }
-        & git diff --quiet
-        $worktreeDirty = $LASTEXITCODE -ne 0
-        & git diff --cached --quiet
-        $indexDirty = $LASTEXITCODE -ne 0
+        $worktreeDiff = Invoke-NativeCaptured -File 'git' -Arguments @('diff', '--quiet')
+        if ($worktreeDiff.ExitCode -gt 1) { throw "Git worktree diff check failed ($($worktreeDiff.ExitCode))." }
+        $worktreeDirty = $worktreeDiff.ExitCode -ne 0
+        $indexDiff = Invoke-NativeCaptured -File 'git' -Arguments @('diff', '--cached', '--quiet')
+        if ($indexDiff.ExitCode -gt 1) { throw "Git index diff check failed ($($indexDiff.ExitCode))." }
+        $indexDirty = $indexDiff.ExitCode -ne 0
         if ($worktreeDirty -or $indexDirty) {
             throw 'Tracked worktree/index must be clean. Untracked files are preserved and allowed.'
         }
@@ -321,7 +354,7 @@ try {
         if (-not $sdk) { throw 'Android SDK manager unavailable; expected cmdline-tools\latest\bin\sdkmanager.bat or managed SDK bootstrap.' }
         $report.sdk_root = $sdk
         $adb = Join-Path $sdk 'platform-tools\adb.exe'
-        if (Test-Path -LiteralPath $adb) { $report.adb = (& $adb version 2>&1 | Out-String).Trim() }
+        if (Test-Path -LiteralPath $adb) { $report.adb = ((Invoke-NativeCaptured -File $adb -Arguments @('version')).Output -join "`n").Trim() }
 
         if ($PreflightOnly -or -not $RunRuntime) {
             $report.result = 'PREFLIGHT_ONLY_PASS'
@@ -335,14 +368,14 @@ try {
         $sdk = $report.sdk_root
         $emulator = Join-Path $sdk 'emulator\emulator.exe'
         if (-not (Test-Path -LiteralPath $emulator)) { throw "Managed Emulator missing: $emulator" }
-        $report.emulator = (& $emulator -version 2>&1 | Out-String).Trim()
+        $report.emulator = ((Invoke-NativeCaptured -File $emulator -Arguments @('-version')).Output -join "`n").Trim()
         $managedAdb = Join-Path $sdk 'platform-tools\adb.exe'
         if (-not (Test-Path -LiteralPath $managedAdb)) { throw "Managed ADB missing: $managedAdb" }
-        $report.adb = (& $managedAdb version 2>&1 | Out-String).Trim()
-        $accel = & $emulator -accel-check 2>&1
-        $accelCode = $LASTEXITCODE
-        $report.acceleration = [ordered]@{ output = (($accel | ForEach-Object { [string]$_ }) -join "`n"); exit_code = $accelCode }
-        $accel | Set-Content -LiteralPath (Join-Path $evidenceRoot 'accel-check.log') -Encoding utf8
+        $report.adb = ((Invoke-NativeCaptured -File $managedAdb -Arguments @('version')).Output -join "`n").Trim()
+        $accelResult = Invoke-NativeCaptured -File $emulator -Arguments @('-accel-check')
+        $accelCode = $accelResult.ExitCode
+        $report.acceleration = [ordered]@{ output = ($accelResult.Output -join "`n"); exit_code = $accelCode }
+        $accelResult.Output | Set-Content -LiteralPath (Join-Path $evidenceRoot 'accel-check.log') -Encoding utf8
         if ($accelCode -ne 0 -or ($report.acceleration.output -notmatch '(?i)(WHPX|Windows Hypervisor Platform).*(usable|installed|available)')) {
             throw 'Managed Emulator acceleration check did not positively confirm usable WHPX.'
         }
@@ -352,9 +385,9 @@ try {
         try { $adbServer.Connect('127.0.0.1', 5037); $adbServerPresent = $true } catch { $adbServerPresent = $false }
         finally { $adbServer.Dispose() }
         if (-not $adbServerPresent) {
-            $adbStart = & $managedAdb start-server 2>&1
-            $adbStartCode = $LASTEXITCODE
-            $adbStart | Set-Content -LiteralPath (Join-Path $evidenceRoot 'adb-start-server.log') -Encoding utf8
+            $adbStartResult = Invoke-NativeCaptured -File $managedAdb -Arguments @('start-server')
+            $adbStartCode = $adbStartResult.ExitCode
+            $adbStartResult.Output | Set-Content -LiteralPath (Join-Path $evidenceRoot 'adb-start-server.log') -Encoding utf8
             if ($adbStartCode -ne 0) { throw "Managed ADB server start failed ($adbStartCode)." }
         }
 
@@ -398,9 +431,10 @@ try {
         if ($inventory.targets | Where-Object identity -in @('unknown') ) { throw 'Unknown ADB target present; runtime mutation refused.' }
         if ($report.avd.state -eq 'running') { throw 'Selected managed AVD is already running; script will not adopt it.' }
         if (-not (Test-Path -LiteralPath $managedAdb)) { throw "Managed ADB missing: $managedAdb" }
-        if ($report.adb -notmatch 'Android Debug Bridge version') { $report.adb = (& $adb version 2>&1 | Out-String).Trim() }
-        $devices = & $managedAdb devices 2>&1
-        if ($LASTEXITCODE -ne 0) { throw 'Managed ADB server/device query failed.' }
+        if ($report.adb -notmatch 'Android Debug Bridge version') { $report.adb = ((Invoke-NativeCaptured -File $adb -Arguments @('version')).Output -join "`n").Trim() }
+        $devicesResult = Invoke-NativeCaptured -File $managedAdb -Arguments @('devices')
+        if ($devicesResult.ExitCode -ne 0) { throw "Managed ADB server/device query failed ($($devicesResult.ExitCode))." }
+        $devices = $devicesResult.Output -join "`n"
         if ($devices -match '(?m)^emulator-\d+\s+device\s*$') { throw 'An emulator transport is already online; runtime mutation refused.' }
 
         $startOutput = Invoke-EmuTrim -Arguments @('start', $AvdName, '--managed', '--headless', '--no-slim', '--timings') -Name 'start'
