@@ -147,8 +147,7 @@ function Invoke-ET21Native {
         $timeoutEvidence = [ordered]@{ timeout_seconds=$TimeoutSeconds; pid=$processId; creation_ticks=$creationTicks; file=$start.FileName; arguments=@($Arguments); lifecycle=[bool]$Lifecycle; primary_error='command timed out'; cleanup='not attempted; authenticated exact Job identity unavailable'; process_state='unresolved' }
         if ($script:Et21TimeoutHandler) { $timeoutEvidence.cleanup = & $script:Et21TimeoutHandler $timeoutEvidence }
         $process.WaitForExit(5000) | Out-Null
-        $identity = if ($script:Et21NativeObserverPath) { Get-ET21NativeProcessObservation ([uint32]$processId) '' ([uint64]$creationTicks) } else { $null }
-        $timeoutEvidence.process_state = if ($identity -and $identity.ok) { $identity.state } else { 'unresolved' }
+        $timeoutEvidence.process_state = if ($process.HasExited) { 'exited' } else { 'running' }
         if (-not $script:Et21TimeoutHandler -or $timeoutEvidence.cleanup -cne 'verified_terminated' -or $timeoutEvidence.process_state -notin @('absent','exited','reused')) {
             Write-ET21CreateOnly -Path $LogPath -Text (($timeoutEvidence | ConvertTo-Json -Depth 8) + "`r`n")
             throw "Command timed out; exact process identity PID=$processId creation=$creationTicks preserved; authenticated cleanup was not proven: $File $($Arguments -join ' ')"
@@ -394,6 +393,67 @@ function Invoke-ET21AuthenticatedTimeoutCleanup {
     return $proof.result
 }
 
+function Get-ET21ControlPrestartObservation {
+    param($Context)
+    $blockers = [Collections.Generic.List[string]]::new()
+    $result = [ordered]@{ ready=$false; blockers=@(); unrelated_process_survival_identity=$null; selected_pair_locked=$null; selected_reservation=$null; prior_process=$null; prior_job=$null; reservation_jobs=@(); other_processes=@(); listener_inventory=@(); complete_namespace=$Context.before; production_inventory=$Context.production_inventory }
+    try {
+        Assert-ET21CompleteNamespaceSnapshot $Context.before
+        Assert-ET21PairAuthority $Context.authority $Context.before '5574.lock'
+        $pair = Assert-ET21RetiredPairInventory $Context.production_inventory $Context.authority $Context.managed_root
+        if ($pair.avd.state -cne 'stopped') { throw 'Exact authority-bound managed AVD is not stopped.' }
+        $result.selected_reservation = $pair.reservation
+        $recordPath = Join-Path $Context.before.root '5574.lock'
+        $lock = Get-ET21NativePairLockObservation $recordPath
+        $result.selected_pair_locked = $lock.locked
+        if ($lock.locked -ne $false) { throw 'Selected 5574 reservation pair is locked or lock state is unknown.' }
+
+        $oldRecord = $Context.before.files['5574.lock'].record
+        $priorProcess = Get-ET21NativeProcessObservation ([uint32]$oldRecord.windows_job.process_id) ([string]$oldRecord.windows_job.generation) ([uint64]$oldRecord.windows_job.process_creation_ticks)
+        $priorJob = Get-ET21NativeJobObservation ([string]$oldRecord.windows_job.generation)
+        $result.prior_process = $priorProcess; $result.prior_job = $priorJob
+        if (-not $priorProcess.ok -or -not $priorJob.ok) { throw 'Prior selected 5574 process or Job observation failed.' }
+        if ($priorProcess.state -eq 'running' -or (-not $priorJob.job_absent -and [uint32]$priorJob.active_processes -ne 0)) { throw 'Authorized prior 5574 process or Job is still active.' }
+
+        $allJobs = [Collections.Generic.List[object]]::new()
+        foreach ($entry in $Context.before.files.GetEnumerator()) {
+            if ($entry.Key -cnotmatch '^\d+\.lock$') { continue }
+            $record = $entry.Value.record
+            $identity = if ($record) { $record.windows_job } else { $null }
+            if (-not $identity -or -not $identity.process_id -or -not $identity.generation -or -not $identity.process_creation_ticks) {
+                if ($record.state -ceq 'VERIFIED_ACTIVE') { throw "Active historical reservation lacks complete process/Job identity: $($entry.Key)" }
+                continue
+            }
+            $observation = Get-ET21NativeProcessObservation ([uint32]$identity.process_id) ([string]$identity.generation) ([uint64]$identity.process_creation_ticks)
+            $jobObservation = Get-ET21NativeJobObservation ([string]$identity.generation)
+            if (-not $observation.ok -or -not $jobObservation.ok) { throw "Historical reservation process/Job observation failed: $($entry.Key)" }
+            $active = $observation.state -eq 'running' -or (-not $jobObservation.job_absent -and [uint32]$jobObservation.active_processes -gt 0)
+            $allJobs.Add([ordered]@{record=$entry.Key;state=$record.state;expected_pid=$identity.process_id;expected_creation_ticks=$identity.process_creation_ticks;process=$observation;job=$jobObservation;active=$active})
+        }
+        $result.reservation_jobs = @($allJobs)
+        if (@($allJobs | Where-Object { $_.active }).Count -gt 0) { throw 'A registered historical reservation still has an exact active process or non-quiescent Job.' }
+
+        $otherProcesses = @(Get-CimInstance Win32_Process | Where-Object {
+            $_.Name -match '(?i)^(emulator|qemu|shutdown-helper).*\.exe$' -or
+                ($_.Name -match '(?i)^powershell\.exe$' -and $_.CommandLine -match '(?i)Get-CimInstance\s+Win32_Process' -and $_.CommandLine -match '(?i)-kill')
+        } | ForEach-Object {
+            $identity = Get-ET21NativeProcessObservation ([uint32]$_.ProcessId) '' 0
+            [ordered]@{pid=$_.ProcessId;name=$_.Name;creation_ticks=$identity.creation_ticks;state=$identity.state;observation=$identity}
+        })
+        $result.other_processes = $otherProcesses
+        if (@($otherProcesses | Where-Object { $_.state -eq 'running' }).Count -gt 0) { throw 'An unowned Emulator/QEMU/helper process is already running.' }
+        $listeners = @(Get-NetTCPConnection -State Listen -ErrorAction Stop | Where-Object { $_.LocalPort -in @(5574,5575) })
+        $result.listener_inventory = $listeners
+        if ($listeners.Count -gt 0) { throw 'Selected console or ADB port already has a listener.' }
+        $unrelated = Get-ET21NativeProcessObservation ([uint32]$PID) '' 0
+        if (-not $unrelated.ok -or $unrelated.state -cne 'running' -or [uint64]$unrelated.creation_ticks -eq 0) { throw 'Could not preserve exact unrelated PowerShell process identity.' }
+        $result.unrelated_process_survival_identity = [ordered]@{pid=$PID;creation_ticks=$unrelated.creation_ticks}
+    } catch { $blockers.Add($_.Exception.Message) }
+    $result.blockers = @($blockers)
+    $result.ready = $blockers.Count -eq 0
+    return $result
+}
+
 function Test-ET21TcpPortQuiescent([int] $Port) {
     $client = [Net.Sockets.TcpClient]::new()
     try { $client.Connect('127.0.0.1',$Port); return $false } catch { return $true } finally { $client.Dispose() }
@@ -407,33 +467,9 @@ function Get-ET21ControlRuntimeObservation {
     $lock = Get-ET21NativePairLockObservation $recordPath
     switch ($Phase) {
         'prestart' {
-            if ($lock.locked) { throw 'Selected 5574 reservation pair is already locked.' }
-            Assert-ET21PairAuthority $Context.authority $Context.before '5574.lock'
-            $oldRecord = $Context.before.files['5574.lock'].record
-            $priorProcess = Get-ET21NativeProcessObservation ([uint32]$oldRecord.windows_job.process_id) ([string]$oldRecord.windows_job.generation) ([uint64]$oldRecord.windows_job.process_creation_ticks)
-            $priorJob = Get-ET21NativeJobObservation ([string]$oldRecord.windows_job.generation)
-            if ($priorProcess.state -eq 'running' -or (-not $priorJob.job_absent -and [uint32]$priorJob.active_processes -ne 0)) { throw 'Authorized prior 5574 process or Job is still active.' }
-            $allJobs = @()
-            foreach ($entry in $Context.before.files.GetEnumerator()) {
-                $record = $entry.Value.record
-                if (-not $record -or -not $record.windows_job -or -not $record.windows_job.process_id) { continue }
-                $identity = $record.windows_job
-                $observation = Get-ET21NativeProcessObservation ([uint32]$identity.process_id) ([string]$identity.generation) ([uint64]$identity.process_creation_ticks)
-                $jobObservation = Get-ET21NativeJobObservation ([string]$identity.generation)
-                $active = $observation.state -eq 'running' -or (-not $jobObservation.job_absent -and [uint32]$jobObservation.active_processes -gt 0)
-                $allJobs += [ordered]@{record=$entry.Key;state=$record.state;expected_pid=$identity.process_id;expected_creation_ticks=$identity.process_creation_ticks;process=$observation;job=$jobObservation;active=$active}
-            }
-            if (@($allJobs | Where-Object { $_.active }).Count -gt 0) { throw 'A registered historical reservation still has an exact active process or non-quiescent Job.' }
-            $otherProcesses = @(Get-CimInstance Win32_Process | Where-Object { $_.Name -match '(?i)^(emulator|qemu|shutdown-helper).*\.exe$' } | ForEach-Object {
-                $identity=Get-ET21NativeProcessObservation ([uint32]$_.ProcessId) '' 0
-                [ordered]@{pid=$_.ProcessId;name=$_.Name;creation_ticks=$identity.creation_ticks;state=$identity.state;observation=$identity}
-            })
-            if (@($otherProcesses | Where-Object { $_.state -eq 'running' }).Count -gt 0) { throw 'An unowned Emulator/QEMU/helper process is already running.' }
-            $listeners = @(Get-NetTCPConnection -State Listen -ErrorAction Stop | Where-Object { $_.LocalPort -in @(5574,5575) })
-            if ($listeners.Count -gt 0) { throw 'Selected console or ADB port already has a listener.' }
-            $unrelated = Get-ET21NativeProcessObservation ([uint32]$PID) '' 0
-            if ($unrelated.state -cne 'running') { throw 'Could not preserve exact unrelated PowerShell process identity.' }
-            return [ordered]@{ ready=$true; unrelated_process_survival_identity=[ordered]@{pid=$PID;creation_ticks=$unrelated.creation_ticks}; selected_pair_locked=$lock.locked; prior_process=$priorProcess; prior_job=$priorJob; reservation_jobs=$allJobs; other_processes=$otherProcesses; listener_inventory=@($listeners); complete_namespace=$Context.before; production_inventory=$Context.production_inventory }
+            $observation=Get-ET21ControlPrestartObservation $Context
+            if (-not $observation.ready) { throw ($observation.blockers -join ' ') }
+            return $observation
         }
         'started' {
             $snapshot = Get-ET21ReservationSnapshot $root
@@ -595,8 +631,8 @@ function Assert-ET21PairAuthority {
 }
 
 function Assert-ET21Baseline {
-    param($Identity)
-    if ($script:Et21TestMode -and $Identity -and $Identity.emulator_version -ceq '37.2.12.0' -and [string]$Identity.build -ceq '16428233' -and [string]$Identity.executable_sha256 -match '^[0-9a-fA-F]{64}$') { return }
+    param($Identity, [switch] $AllowSynthetic)
+    if ($AllowSynthetic -and $script:Et21TestMode -and $Identity -and $Identity.emulator_version -ceq '37.2.12.0' -and [string]$Identity.build -ceq '16428233' -and [string]$Identity.executable_sha256 -match '^[0-9a-fA-F]{64}$') { return }
     $approved = $Identity -and
         $Identity.emulator_version -ceq '37.2.12.0' -and
         [string]$Identity.build -ceq '16428233' -and
@@ -604,6 +640,199 @@ function Assert-ET21Baseline {
         [IO.Path]::GetFullPath([string]$Identity.executable_path) -ieq 'C:\Users\Ivan\.emutrim-testlab\managed\sdk\emulator\emulator.exe' -and
         [IO.Path]::GetFullPath([string]$Identity.managed_sdk_path) -ieq 'C:\Users\Ivan\.emutrim-testlab\managed\sdk'
     if (-not $approved) { throw 'CONTROL baseline is not the exact owner-approved provisional Emulator 37.2.12.0 build 16428233 executable and managed SDK.' }
+}
+
+function Test-ET21ApprovedWHPXOutput([string] $Output) {
+    return $Output -match '(?im)^\s*accel:\s*0,\s*WHPX\([^\r\n)]+\)\s+is installed and usable\.?\s*$' -or
+        $Output -match '(?im)^\s*accel:\s*\r?\n\s*0\s*\r?\n\s*WHPX\([^\r\n)]+\)\s+is installed and usable\.?\s*(?:\r?\n\s*accel\s*)?$'
+}
+
+function Get-ET21ApprovedBaselineObservation {
+    param($Identity, [scriptblock] $Runner, [string] $EvidenceRoot, [switch] $AllowSynthetic)
+    $result = [ordered]@{ ready=$false; identity=$Identity; executable_path=$null; executable_sha256=$null; version_command=$null; accel_command=$null; version_verified=$false; whpx_verified=$false; blockers=@() }
+    $blockers = [Collections.Generic.List[string]]::new()
+    try { Assert-ET21Baseline $Identity -AllowSynthetic:$AllowSynthetic }
+    catch { $blockers.Add($_.Exception.Message) }
+    if ($blockers.Count -gt 0) { $result.blockers=@($blockers); return $result }
+    $path = [IO.Path]::GetFullPath([string]$Identity.executable_path)
+    $result.executable_path = $path
+    if (-not (Test-Path -LiteralPath $path -PathType Leaf)) { $blockers.Add('Approved managed Emulator executable is missing.') }
+    else {
+        $result.executable_sha256 = Get-ET21Hash $path
+        if ($result.executable_sha256 -cne [string]$Identity.executable_sha256) { $blockers.Add('Approved managed Emulator executable SHA256 mismatch.') }
+    }
+    if ($blockers.Count -eq 0) {
+        $versionArgs = @('-version')
+        $version = & $Runner $path $versionArgs (Join-Path $EvidenceRoot 'emulator-version.log') 30 @{} $false
+        $result.version_command = [ordered]@{executable=$path;arguments=$versionArgs;exit_code=$version.ExitCode;stdout=$version.Output;stderr=$version.Error}
+        $versionPattern = '(?im)^\s*Android Emulator(?: version)? 37\.2\.12\.0\s+(?:\(build_id\s+|build\s+)16428233\b'
+        $result.version_verified = $version.ExitCode -eq 0 -and $version.Output -match $versionPattern
+        if (-not $result.version_verified) { $blockers.Add('Approved managed Emulator version/build probe did not prove 37.2.12.0 build 16428233.') }
+        $accelArgs = @('-accel-check')
+        $accel = & $Runner $path $accelArgs (Join-Path $EvidenceRoot 'emulator-accel-check.log') 30 @{} $false
+        $result.accel_command = [ordered]@{executable=$path;arguments=$accelArgs;exit_code=$accel.ExitCode;stdout=$accel.Output;stderr=$accel.Error}
+        $result.whpx_verified = $accel.ExitCode -eq 0 -and (Test-ET21ApprovedWHPXOutput $accel.Output)
+        if (-not $result.whpx_verified) { $blockers.Add('Approved Emulator -accel-check did not positively report usable WHPX.') }
+    }
+    $result.ready = $blockers.Count -eq 0
+    $result.blockers = @($blockers)
+    return $result
+}
+
+function Get-ET21UniqueConfigValue {
+    param([string[]] $Lines, [string] $Key, [switch] $Optional)
+    $pattern = '^\s*' + [regex]::Escape($Key) + '\s*=\s*(.*?)\s*$'
+    $matches = @($Lines | ForEach-Object { [regex]::Match([string]$_, $pattern) } | Where-Object Success)
+    if ($matches.Count -gt 1) { throw "AVD config has ambiguous duplicate '$Key' values." }
+    if ($matches.Count -eq 0) {
+        if ($Optional) { return $null }
+        throw "AVD config is missing required '$Key'."
+    }
+    if ([string]::IsNullOrWhiteSpace($matches[0].Groups[1].Value)) { throw "AVD config '$Key' is empty." }
+    return $matches[0].Groups[1].Value.Trim()
+}
+
+function Assert-ET21NoReparsePath([string] $Path) {
+    $full = [IO.Path]::GetFullPath($Path)
+    $drive = [IO.Path]::GetPathRoot($full)
+    $cursor = $drive
+    $relative = $full.Substring($drive.Length).Trim('\')
+    foreach ($segment in @($relative -split '\\' | Where-Object { $_ })) {
+        $cursor = Join-Path $cursor $segment
+        try {
+            $attributes = [IO.File]::GetAttributes($cursor)
+            if (($attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) { throw "Managed SDK image path traverses an unexpected reparse point: $cursor" }
+        } catch [System.Management.Automation.ItemNotFoundException] { }
+        catch [System.IO.FileNotFoundException] { }
+        catch [System.IO.DirectoryNotFoundException] { }
+    }
+}
+
+function Resolve-ET21ManagedSystemImage {
+    param([string] $SdkRoot, [string] $ConfiguredPath)
+    if ([string]::IsNullOrWhiteSpace($ConfiguredPath) -or $ConfiguredPath.Contains([char]0)) { throw 'AVD system image path is missing or malformed.' }
+    $sdk = [IO.Path]::GetFullPath($SdkRoot)
+    $tree = [IO.Path]::GetFullPath((Join-Path $sdk 'system-images'))
+    $path = $ConfiguredPath.Trim().Replace('/', '\')
+    if ($path -match '(^|\\)\.\.(\\|$)') { throw 'AVD system image path contains forbidden parent traversal.' }
+    if ([IO.Path]::IsPathRooted($path)) {
+        $candidate = [IO.Path]::GetFullPath($path)
+    } elseif ($path -match '(?i)^system-images\\') {
+        $candidate = [IO.Path]::GetFullPath((Join-Path $sdk $path))
+    } else {
+        $candidate = [IO.Path]::GetFullPath((Join-Path $tree $path))
+    }
+    $prefix = $tree.TrimEnd('\') + '\'
+    if (-not $candidate.StartsWith($prefix, [StringComparison]::OrdinalIgnoreCase)) { throw 'AVD system image resolves outside the authorized managed SDK system-images tree.' }
+    Assert-ET21NoReparsePath $candidate
+    if (-not (Test-Path -LiteralPath $candidate -PathType Container)) { throw "Configured managed system image directory is missing: $candidate" }
+    $properties = Join-Path $candidate 'source.properties'
+    if (-not (Test-Path -LiteralPath $properties -PathType Leaf)) { throw 'Managed system image has no source.properties identity metadata.' }
+    Assert-ET21NoReparsePath $properties
+    $lines = Get-Content -LiteralPath $properties -ErrorAction Stop
+    $metadata = [ordered]@{
+        package_revision=(Get-ET21UniqueConfigValue $lines 'Pkg.Revision')
+        api=(Get-ET21UniqueConfigValue $lines 'AndroidVersion.ApiLevel')
+        abi=(Get-ET21UniqueConfigValue $lines 'SystemImage.Abi')
+        tag=(Get-ET21UniqueConfigValue $lines 'SystemImage.TagId').Split(',')[0].Trim()
+        metadata_path=$properties
+    }
+    return [ordered]@{path=$candidate;sdk_root=$sdk;identity=$metadata;metadata_source='system image source.properties'}
+}
+
+function Get-ET21ManagedAvdConfiguration {
+    param($Avd, [string] $SdkRoot)
+    $configPath = [IO.Path]::GetFullPath([string]$Avd.config_path)
+    if (-not (Test-Path -LiteralPath $configPath -PathType Leaf)) { throw 'Managed AVD config.ini is missing.' }
+    Assert-ET21NoReparsePath $configPath
+    $lines = Get-Content -LiteralPath $configPath -ErrorAction Stop
+    if (@($lines | Where-Object { $_ -match '^\s*[^#;\s][^=]*$' }).Count -gt 0) { throw 'Managed AVD config.ini contains malformed key/value lines.' }
+    $configuredImage = Get-ET21UniqueConfigValue $lines 'image.sysdir.1'
+    $apiValue = Get-ET21UniqueConfigValue $lines 'target'
+    $apiMatch = [regex]::Match($apiValue, '^android-(\d+(?:\.\d+)?)$')
+    if (-not $apiMatch.Success) { throw 'Managed AVD target API metadata is malformed.' }
+    $abi = Get-ET21UniqueConfigValue $lines 'abi.type'
+    $tag = Get-ET21UniqueConfigValue $lines 'tag.id' -Optional
+    $ramText = Get-ET21UniqueConfigValue $lines 'hw.ramSize'
+    $ramMatch = [regex]::Match($ramText, '^(\d+)([mMgG]?)$')
+    if (-not $ramMatch.Success) { throw 'Managed AVD RAM configuration is invalid.' }
+    $ram = [uint32]$ramMatch.Groups[1].Value
+    if ($ramMatch.Groups[2].Value -match '(?i)^g$') { $ram *= 1024 }
+    if ($ram -lt 1536 -or $ram -gt 8192) { throw 'Managed AVD RAM configuration is outside supported bounds.' }
+    $image = Resolve-ET21ManagedSystemImage $SdkRoot $configuredImage
+    if ($image.identity.api -cne $apiMatch.Groups[1].Value -or $image.identity.abi -cne $abi -or [IO.Path]::GetFileName($image.path) -cne $abi) { throw 'Managed AVD and system image API/ABI identities are ambiguous or inconsistent.' }
+    $pathParts = @($image.path.TrimEnd('\') -split '\\')
+    if ($pathParts.Count -lt 3 -or $pathParts[-2] -cne $image.identity.tag -or ($tag -and $tag -cne $image.identity.tag)) { throw 'Managed AVD and system image tag identities are ambiguous or inconsistent.' }
+    return [ordered]@{config_path=$configPath;config_sha256=(Get-ET21Hash $configPath);configured_image_path=$configuredImage;image_path=$image.path;image_identity=$image.identity;image_metadata_source=$image.metadata_source;api=$apiMatch.Groups[1].Value;abi=$abi;tag=$image.identity.tag;ram_mb=$ram;ram_source='AVD config.ini hw.ramSize';configured_tag=$tag;guest_page_size_bytes=$null;page_size_metadata_source='not exposed by source.properties'}
+}
+
+function Get-ET21ManagedAvdDoctorEvidence {
+    param([int] $ExitCode, $Doctor, $AvdConfiguration, [switch] $Require16Kb)
+    $blockers = [Collections.Generic.List[string]]::new()
+    if ($null -eq $Doctor -or $ExitCode -ne 0 -or $Doctor.ok -ne $true -or $null -eq $Doctor.data) { $blockers.Add('Managed AVD doctor command failed or returned malformed JSON.') }
+    $checks = if ($Doctor -and $Doctor.data) { @($Doctor.data.checks) } else { @() }
+    foreach ($name in @('avd_config','system_image','image','ram')) {
+        $matches = @($checks | Where-Object { $_.name -ceq $name })
+        if ($matches.Count -ne 1 -or $matches[0].status -cne 'ok') { $blockers.Add("Managed AVD doctor check '$name' is missing, ambiguous, or failed.") }
+    }
+    $failureValue = if ($Doctor -and $Doctor.data) { $Doctor.data.failures } else { $null }
+    if ($null -eq $failureValue -or ($failureValue -isnot [int] -and $failureValue -isnot [long]) ) { $blockers.Add('Managed AVD doctor failure count is absent or malformed.') }
+    elseif ($failureValue -ne 0) { $blockers.Add('Managed AVD doctor reports one or more failures.') }
+    $systemCheck = @($checks | Where-Object { $_.name -ceq 'system_image' } | Select-Object -First 1)
+    if ($systemCheck -and $AvdConfiguration) {
+        $reportedPath = ([string]$systemCheck.message -replace '^system image:\s*','').Trim()
+        try { $resolvedReported = [IO.Path]::GetFullPath($reportedPath) } catch { $resolvedReported = '' }
+        if ($resolvedReported -ine [string]$AvdConfiguration.image_path) { $blockers.Add('Packaged doctor system-image path differs from the safely resolved AVD image path.') }
+    } elseif (-not $AvdConfiguration) { $blockers.Add('Managed AVD system image identity was not established from config and source.properties.') }
+    if ($AvdConfiguration -and -not (Test-Path -LiteralPath ([string]$AvdConfiguration.image_path) -PathType Container)) { $blockers.Add('Resolved managed system image directory is missing.') }
+    $imageCheck = @($checks | Where-Object { $_.name -ceq 'image' } | Select-Object -First 1)
+    $pageTagging = 'unknown'
+    $imageDetails = $null
+    if ($imageCheck -and [string]$imageCheck.message -match '^image:\s*API\s+(\S+)\s*/\s*ABI\s+(\S+)\s*/\s*tag\s+(\S+)\s*/\s*pages\s+(.+)$') {
+        $imageDetails = [ordered]@{api=$Matches[1];abi=$Matches[2];tag=$Matches[3];pages_evidence=$Matches[4].Trim()}
+        if ($imageDetails.pages_evidence -match '(?i)^16 KB \(detected\)$') { $pageTagging='tagged_16_kb' }
+        elseif ($imageDetails.pages_evidence -match '(?i)^not tagged 16 KB$') { $pageTagging='not_tagged_16_kb' }
+        else { $blockers.Add('Packaged doctor image page-tag evidence is not a recognized present/absent value.') }
+        if ($AvdConfiguration -and ($imageDetails.api -cne [string]$AvdConfiguration.api -or $imageDetails.abi -cne [string]$AvdConfiguration.abi -or $imageDetails.tag -cne [string]$AvdConfiguration.tag -or $imageDetails.api -cne [string]$AvdConfiguration.image_identity.api -or $imageDetails.abi -cne [string]$AvdConfiguration.image_identity.abi -or $imageDetails.tag -cne [string]$AvdConfiguration.image_identity.tag)) { $blockers.Add('Packaged doctor API/ABI/tag identity differs from AVD and source.properties.') }
+    } else { $blockers.Add('Packaged doctor image identity evidence is malformed.') }
+    if ($Require16Kb -and $pageTagging -ne 'tagged_16_kb') { $blockers.Add('This scenario requires a positively tagged 16 KB image; doctor evidence is absent, unknown, or not tagged.') }
+    $ramCheck = @($checks | Where-Object { $_.name -ceq 'ram' } | Select-Object -First 1)
+    $ramCompatible = $false
+    if ($AvdConfiguration -and [uint32]$AvdConfiguration.ram_mb -eq 4096 -and $ramCheck -and [string]$ramCheck.message -match '^RAM:\s*(\d+)\s*MB compatible$') { $ramCompatible = [uint32]$Matches[1] -eq 4096 }
+    if (-not $ramCompatible) { $blockers.Add('Provisional CONTROL requires AVD config and doctor to verify exactly 4096 MB compatible RAM.') }
+    return [ordered]@{ready=($blockers.Count -eq 0);blockers=@($blockers);doctor_exit_code=$ExitCode;doctor_failures=$failureValue;checks=$checks;image_identity=$AvdConfiguration;doctor_image_identity=$imageDetails;page_size_tagging=$pageTagging;guest_page_size_bytes=$null;page_size_metadata_source='production doctor image check';page_size_required_for_control=$false;ram_mb=if($AvdConfiguration){$AvdConfiguration.ram_mb}else{$null};ram_compatible=$ramCompatible;acceptance_rule='Provisional CONTROL requires the selected supported managed image and doctor-confirmed compatible 4096 MB configured RAM. 16 KB tagging is reported; numeric guest page size is not inferred. RESET, SLIM, and final v1.0 requirements remain separate.'}
+}
+
+function Get-ET21ManagedAvdAcceptanceEvidence {
+    param([scriptblock] $Runner, [string] $Executable, $Avd, [string] $ManagedRoot, [string] $SdkRoot, [string] $EvidenceRoot)
+    $configuration = $null
+    $configError = $null
+    try { $configuration = Get-ET21ManagedAvdConfiguration $Avd $SdkRoot } catch { $configError = $_.Exception.Message }
+    $doctorArgs = @('doctor',[string]$Avd.name,'--managed','--json')
+    $exitCode = $null; $doctorJson = $null; $output = ''; $stderr = ''; $commandError = $null
+    try {
+        $doctorResult = & $Runner $Executable $doctorArgs (Join-Path $EvidenceRoot 'control-avd-doctor.json') 120 @{EMUTRIM_HOME=$ManagedRoot} $false
+        $exitCode = $doctorResult.ExitCode; $output = $doctorResult.Output; $stderr = $doctorResult.Error
+        $doctorJson = $output | ConvertFrom-Json -ErrorAction Stop
+    } catch { $commandError = $_.Exception.Message }
+    $compatibility = Get-ET21ManagedAvdDoctorEvidence $exitCode $doctorJson $configuration
+    if ($configError) { $compatibility.blockers = @($compatibility.blockers) + @("Managed AVD config/image validation failed: $configError"); $compatibility.ready=$false }
+    $compatibility.doctor_command = [ordered]@{executable=$Executable;arguments=$doctorArgs;exit_code=$exitCode;stdout=$output;stderr=$stderr;error=$commandError}
+    $compatibility.managed_root = $ManagedRoot
+    $compatibility.avd_name = $Avd.name
+    $compatibility.avd_state = $Avd.state
+    return $compatibility
+}
+
+function Assert-ET21RetiredPairInventory {
+    param($Inventory, $Authority, [string] $ManagedRoot)
+    if ($Inventory.ok -ne $true -or $Inventory.data.reservation_error) { throw 'Production inventory rejected the reservation namespace or registered file identity.' }
+    if (@($Inventory.data.targets).Count -ne 0) { throw 'Production inventory contains an active, physical, or ambiguous ADB target.' }
+    $avd = Assert-ET21ManagedControlAvd $Inventory $Authority $ManagedRoot
+    if ($avd.state -cne 'stopped') { throw 'Exact authority-bound managed AVD is not stopped.' }
+    $selected = @($Inventory.data.reservations | Where-Object { [int]$_.console_port -eq 5574 -and [int]$_.adb_port -eq 5575 -and $_.state -ceq 'retired' -and $_.locked -eq $false -and $_.avd_name -ceq [string]$Authority.expected_avd_name -and [IO.Path]::GetFullPath([string]$_.avd_path) -ieq [IO.Path]::GetFullPath([string]$Authority.expected_avd_path) })
+    if ($selected.Count -ne 1) { throw 'Production inventory does not prove the exact unlocked RETIRED 5574/5575 AVD pair.' }
+    return [ordered]@{avd=$avd;reservation=$selected[0];active_targets=@($Inventory.data.targets)}
 }
 
 function Assert-ET21ManagedControlAvd {
@@ -622,7 +851,7 @@ function Assert-ET21ManagedControlAvd {
 function Assert-ET21ControlPlan {
     param($Plan, $Auth)
     if ($Auth.approved -ne $true -or [string]::IsNullOrWhiteSpace([string]$Auth.authorization_id)) { throw 'Runtime authorization is missing or refused.' }
-    Assert-ET21Baseline $Auth.baseline_identity
+    Assert-ET21Baseline $Auth.baseline_identity -AllowSynthetic:$script:Et21TestMode
     if ($Auth.owner_authorization_id -cne 'owner-approved-2026-10-08-emulator-37.2.12-control' -or $Auth.owner_authorization_scope -cne 'provisional-only' -or @($Auth.owner_approved_scenarios).Count -ne 1 -or $Auth.owner_approved_scenarios[0] -cne 'ET4_CONTROL_START_STOP' -or [int]$Auth.owner_launch_budget -ne 1) { throw 'Owner authorization does not bind this provisional baseline, scenario, and one-launch budget.' }
     if ($Plan.baseline_identity -ceq $null -or (ConvertTo-Json -InputObject $Plan.baseline_identity -Compress) -cne (ConvertTo-Json -InputObject $Auth.baseline_identity -Compress)) { throw 'Runtime baseline identity does not match approved baseline.' }
     if (@($Plan.scenarios).Count -ne 1 -or $Plan.scenarios[0].id -cne 'ET4_CONTROL_START_STOP' -or [int]$Plan.scenarios[0].launches -ne 1) { throw 'Only the exact one-launch ET4_CONTROL_START_STOP plan is executable.' }
@@ -714,105 +943,79 @@ function Assert-ET21IndependentProfileAuthority {
 function Get-ET21PreflightObservation {
     param([string] $Executable, [string] $EvidenceRoot, [string] $AuthorityConfigPath)
     if (-not $IsWindows -and [Environment]::OSVersion.Platform -ne [PlatformID]::Win32NT) { throw 'Windows preflight requires Windows.' }
-    $script:Et21NativeObserverEvidence = Initialize-ET21NativeObserver $EvidenceRoot
+    if (-not $script:Et21TestMode) { $script:Et21NativeObserverEvidence = Initialize-ET21NativeObserver $EvidenceRoot }
     $sid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
     $known = Get-ET21KnownFolderLocalAppData
     $reservationRoot = Join-Path $known 'EmuTrim\reservations-v1'
     $before = Get-ET21ReservationSnapshot $reservationRoot
-    $script:preflightPartial = [ordered]@{ token_sid=$sid; known_folder_local_app_data=$known; reservation_namespace=$before; reservation_snapshot_before=$before; source_executable=$Executable; source_executable_sha256=(Get-ET21Hash $Executable); managed_root_environment=$env:EMUTRIM_HOME; local_app_data_environment=$env:LOCALAPPDATA; app_data_environment=$env:APPDATA; user_profile_environment=$env:USERPROFILE; observer_command=@($Executable,'devices','--json'); namespace_status=$before.status; emulator_launches=0 }
+    $script:preflightPartial = [ordered]@{token_sid=$sid;known_folder_local_app_data=$known;reservation_snapshot_before=$before;source_executable=$Executable;source_executable_sha256=(Get-ET21Hash $Executable);emulator_launches=0}
+    $blockers = [Collections.Generic.List[string]]::new()
     if ($before.status -ne 'present_unverified' -or -not $before.exists) {
-        $message = switch ($before.status) { 'missing' {'Reservation namespace is missing.'}; 'inaccessible' {"Reservation namespace is inaccessible: $($before.observer_error)"}; 'valid_empty' {'Reservation namespace is valid but empty.'}; 'rejected_malformed' {"Reservation authority is malformed or rejected: $($before.observer_error)"}; default {'Reservation namespace is not a complete readable inventory.'} }
-        return [ordered]@{token_sid=$sid;known_folder_local_app_data=$known;reservation_namespace=$before;runtime_ready=$false;runtime_blockers=@($message);namespace_status=$before.status;production_observer='not queried because read-only filesystem inventory was incomplete';source_executable=$Executable;source_executable_sha256=$script:preflightPartial.source_executable_sha256;observer_command=@($Executable,'devices','--json');emulator_launches=0}
+        return [ordered]@{token_sid=$sid;known_folder_local_app_data=$known;reservation_namespace=$before;reservation_snapshot_before=$before;runtime_ready=$false;runtime_blockers=@("Reservation namespace is not complete and readable: $($before.status) $($before.observer_error)");namespace_status=$before.status;emulator_launches=0}
     }
     Assert-ET21CompleteNamespaceSnapshot $before
-    $devices = Invoke-ET21Native $Executable @('devices','--json') (Join-Path $EvidenceRoot 'devices-json.log') 60
+    $authority = $null
+    if ($AuthorityConfigPath) {
+        try { $authority = Get-Content -LiteralPath $AuthorityConfigPath -Raw | ConvertFrom-Json -ErrorAction Stop }
+        catch { $blockers.Add("Read-only authority config is invalid: $($_.Exception.Message)") }
+    } else { $blockers.Add('No explicit read-only reservation authority was supplied.') }
+    $managedRootOverride = if ($authority -and $authority.mode -eq 'AuthorizedRetiredPair' -and -not [string]::IsNullOrWhiteSpace([string]$authority.managed_root)) { [IO.Path]::GetFullPath([string]$authority.managed_root) } else { [string]$env:EMUTRIM_HOME }
+    if ($authority -and $authority.mode -eq 'AuthorizedRetiredPair' -and -not $managedRootOverride) { $blockers.Add('Read-only pair authority must specify its exact managed_root.') }
+    $cliEnvironment = if ($managedRootOverride) { @{EMUTRIM_HOME=$managedRootOverride} } else { $null }
+    $devices = Invoke-ET21Native $Executable @('devices','--json') (Join-Path $EvidenceRoot 'devices-json.log') 60 $null $cliEnvironment
     if ($devices.ExitCode -ne 0) { throw 'Packaged devices inventory failed; reservation/ADB ownership is unknown.' }
     $envelope = $devices.Output | ConvertFrom-Json -ErrorAction Stop
     $script:preflightPartial.production_inventory=$envelope
-    if ($envelope.ok -ne $true -or $envelope.data.reservation_error) {
-        $script:preflightPartial.namespace_status='rejected_registered_authority'
-        $reason = if($envelope.data.reservation_error){[string]$envelope.data.reservation_error}else{'production devices observer returned ok=false'}
-        return [ordered]@{token_sid=$sid;known_folder_local_app_data=$known;reservation_namespace=$before;production_inventory=$envelope;runtime_ready=$false;runtime_blockers=@("Production registered-authority validation failed: $reason");namespace_status='rejected_registered_authority';production_observer='rejected or could not authenticate registered authority';source_executable=$Executable;source_executable_sha256=$script:preflightPartial.source_executable_sha256;observer_command=@($Executable,'devices','--json');emulator_launches=0}
-    }
-    $inventory = $envelope.data
-    $managed = Invoke-ET21Native $Executable @('managed','root') (Join-Path $EvidenceRoot 'managed-root-preflight.log') 30
-    if ($managed.ExitCode -ne 0) { throw 'Could not resolve EmuTrim managed root.' }
-    $managedPath = Get-ET21ManagedRootFromOutput $managed.Output
-    $sdk = Join-Path $managedPath 'managed\sdk'
+    $managedResult = Invoke-ET21Native $Executable @('managed','root') (Join-Path $EvidenceRoot 'managed-root-preflight.log') 30 $null $cliEnvironment
+    if ($managedResult.ExitCode -ne 0) { throw 'Could not resolve EmuTrim managed root.' }
+    $managedRoot = Get-ET21ManagedRootFromOutput $managedResult.Output
+    $sdk = [IO.Path]::GetFullPath((Join-Path $managedRoot 'managed\sdk'))
     $emulator = Join-Path $sdk 'emulator\emulator.exe'
     $adb = Join-Path $sdk 'platform-tools\adb.exe'
-    $authority = $null
-    $verifiedBefore = Get-ET21ReservationSnapshot $reservationRoot
-    Assert-ET21ReservationUnchanged $before $verifiedBefore ''
-    if ($AuthorityConfigPath) {
-        $authority = Get-Content -LiteralPath $AuthorityConfigPath -Raw | ConvertFrom-Json -ErrorAction Stop
-        if ($authority.mode -eq 'IndependentProfile') { Assert-ET21IndependentProfileAuthority $authority $sid $known }
-        elseif ($authority.mode -eq 'AuthorizedRetiredPair') { Assert-ET21PairAuthority $authority $verifiedBefore '5574.lock' }
-        else { throw 'Unknown reservation authority mode.' }
-    }
-    $processes = @(Get-CimInstance Win32_Process | Where-Object {
-        $_.Name -match '(?i)^(emulator|qemu|shutdown-helper).*\.exe$' -or
-        ($_.Name -ieq 'powershell.exe' -and $_.CommandLine -match 'Get-CimInstance Win32_Process' -and $_.CommandLine -match '\-kill\s+')
-    } | ForEach-Object {
-        $observation = Get-ET21NativeProcessObservation ([uint32]$_.ProcessId) ''
-        [ordered]@{ pid=$_.ProcessId; parent_pid=$_.ParentProcessId; name=$_.Name; executable_path=$_.ExecutablePath; command_line=$_.CommandLine; creation_ticks=$observation.creation_ticks; state=$observation.state; observation_ok=$observation.ok; observation_stage=$observation.stage; observation_error=$observation.win32_error; job_membership='not bound without a reservation Job generation' }
-    })
-    $reservationJobs = @()
-    foreach ($entry in $verifiedBefore.files.GetEnumerator()) {
-        $record = $entry.Value.record
-        if ($record -and $record.windows_job -and $record.windows_job.process_id) {
-            $job = $record.windows_job
-            $observation = Get-ET21NativeProcessObservation ([uint32]$job.process_id) ([string]$job.generation) ([uint64]$job.process_creation_ticks)
-            $reservationJobs += [ordered]@{ record=$entry.Key; expected_generation=$job.generation; expected_pid=$job.process_id; expected_creation_ticks=$job.process_creation_ticks; observation=$observation }
-        }
-    }
-    $tcpListeners = @()
-    if (Get-Command Get-NetTCPConnection -ErrorAction SilentlyContinue) { $tcpListeners = @(Get-NetTCPConnection -State Listen -ErrorAction Stop | Where-Object { $_.LocalPort -in @(5574,5575) } | ForEach-Object { [ordered]@{ local_address=$_.LocalAddress; local_port=$_.LocalPort; pid=$_.OwningProcess } }) }
+    $snapshot = Get-ET21ReservationSnapshot $reservationRoot
+    Assert-ET21CompleteNamespaceSnapshot $snapshot
+    Assert-ET21ReservationUnchanged $before $snapshot ''
+    if ($managedRootOverride -and $managedRootOverride -ine $managedRoot) { $blockers.Add('Packaged managed-root command disagrees with the exact read-only authority managed_root.') }
+    if ($authority -and $authority.mode -eq 'IndependentProfile') { Assert-ET21IndependentProfileAuthority $authority $sid $known }
+    elseif ($authority -and $authority.mode -eq 'AuthorizedRetiredPair') {
+        try { Assert-ET21PairAuthority $authority $snapshot '5574.lock' } catch { $blockers.Add($_.Exception.Message) }
+    } elseif ($authority) { $blockers.Add('Unknown reservation authority mode.') }
+    $pair = $null
+    if ($authority -and $authority.mode -eq 'AuthorizedRetiredPair') {
+        try { $pair = Assert-ET21RetiredPairInventory $envelope $authority $managedRoot } catch { $blockers.Add($_.Exception.Message) }
+    } elseif ($envelope.ok -ne $true -or $envelope.data.reservation_error) { $blockers.Add('Production inventory rejected the manifest or registered file identity.') }
+    $avd = if ($pair) { $pair.avd } else { $null }
+    $avdEvidence = $null
+    if ($avd) {
+        if ($avd.state -cne 'stopped') { $blockers.Add('Exact authority-bound managed AVD is not stopped.') }
+        $avdEvidence = Get-ET21ManagedAvdAcceptanceEvidence ${function:Invoke-ET21Native} $Executable $avd $managedRoot $sdk $EvidenceRoot
+        foreach ($reason in $avdEvidence.blockers) { $blockers.Add([string]$reason) }
+    } else { $blockers.Add('Exact managed AVD identity is unavailable for image and RAM validation.') }
+    $baseline = $null
+    if ($authority -and $authority.mode -eq 'AuthorizedRetiredPair' -and $authority.baseline_identity) {
+        $expectedSdk = [IO.Path]::GetFullPath((Join-Path $managedRoot 'managed\sdk'))
+        if ([IO.Path]::GetFullPath([string]$authority.baseline_identity.managed_sdk_path) -ine $expectedSdk) { $blockers.Add('Approved baseline SDK path differs from production managed SDK.') }
+        $baseline = Get-ET21ApprovedBaselineObservation $authority.baseline_identity ${function:Invoke-ET21Native} $EvidenceRoot
+        foreach ($reason in $baseline.blockers) { $blockers.Add([string]$reason) }
+    } else { $blockers.Add('No exact owner-approved Emulator baseline identity was supplied.') }
+    $adbVersion = $null
+    if (Test-Path -LiteralPath $adb -PathType Leaf) { $adbVersion = Invoke-ET21Native $adb @('version') (Join-Path $EvidenceRoot 'adb-version.log') 20 }
+    if ($null -eq $adbVersion -or $adbVersion.ExitCode -ne 0 -or $adbVersion.Output -notmatch '(?i)Android Debug Bridge version') { $blockers.Add('Managed SDK ADB identity/version verification failed.') }
+    $adbInventoryResult = Invoke-ET21Native $adb @('devices','-l') (Join-Path $EvidenceRoot 'adb-devices-before.log') 30
+    $adbRows = @($adbInventoryResult.Output -split "`r?`n" | Select-Object -Skip 1 | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
+    if ($adbInventoryResult.ExitCode -ne 0 -or $adbInventoryResult.Output -notmatch '(?m)^List of devices attached\s*$' -or $adbRows.Count -gt 0) { $blockers.Add('Managed ADB inventory is failed, malformed, or contains a target.') }
+    $prestart = Get-ET21ControlPrestartObservation ([pscustomobject]@{authority=$authority;before=$snapshot;production_inventory=$envelope;managed_root=$managedRoot})
+    foreach ($reason in $prestart.blockers) { $blockers.Add([string]$reason) }
+    if (-not (Test-Path -LiteralPath $emulator -PathType Leaf) -or -not (Test-Path -LiteralPath $adb -PathType Leaf)) { $blockers.Add('Managed SDK Emulator/ADB executable is missing.') }
+    $probe = [Net.Sockets.TcpClient]::new(); $adbServer='not listening'
+    try { $probe.Connect('127.0.0.1',5037); $adbServer='listening' } catch { } finally { $probe.Dispose() }
     $os = Get-CimInstance Win32_OperatingSystem
-    $avds = @($inventory.avds)
-    $managedAvds = @($avds | Where-Object { $_.ownership -eq 'managed' })
-    $avdConfig = @()
-    foreach ($avd in $managedAvds) {
-        $configPath = [string]$avd.config_path
-        if ($configPath -and (Test-Path -LiteralPath $configPath -PathType Leaf)) {
-            $content = Get-Content -LiteralPath $configPath
-            $ram = [regex]::Match(($content -join "`n"), '(?m)^hw\.ramSize=(\d+)').Groups[1].Value
-            $image = [regex]::Match(($content -join "`n"), '(?m)^image\.sysdir\.1=(.+)').Groups[1].Value
-            $imagePath = if ($image) { Join-Path (Join-Path $sdk 'system-images') $image } else { $null }
-            $avdConfig += [ordered]@{ name=$avd.name; ownership=$avd.ownership; state=$avd.state; config_path=$configPath; ram_mb=$ram; image_path=$imagePath; image_exists=($imagePath -and (Test-Path -LiteralPath $imagePath -PathType Container)); android_image_page_size='unknown; not inferred from host page size' }
-        } else { throw "Managed AVD configuration path is missing or ambiguous: $($avd.name)" }
-    }
-    $probe = [Net.Sockets.TcpClient]::new()
-    $adbServer = 'not listening'
-    try { $probe.Connect('127.0.0.1',5037); $adbServer='listening'; } catch { } finally { $probe.Dispose() }
-    $whpx = [ordered]@{ verified=$false; exit_code=$null; output='not queried: managed SDK Emulator version is not an authorized runtime baseline' }
-    if (Test-Path -LiteralPath $adb -PathType Leaf) { $null = Invoke-ET21Native $adb @('version') (Join-Path $EvidenceRoot 'adb-version.log') 20 }
-    $blockers = [Collections.Generic.List[string]]::new()
-    if (-not $authority) { $blockers.Add('No explicit independent-profile or authorized RETIRED-pair authority was supplied.') }
-    if (-not (Test-Path -LiteralPath $emulator -PathType Leaf) -or -not (Test-Path -LiteralPath $adb -PathType Leaf)) { $blockers.Add('Managed SDK Emulator/ADB executable identity is unavailable.') }
-    if (-not $inventory.adb_available) { $blockers.Add('ADB target inventory is unavailable.') }
-    if (@($inventory.targets | Where-Object { $_.identity -notin @('emulator') }).Count -gt 0) { $blockers.Add('ADB inventory contains physical or ambiguous targets.') }
-    if ($processes.Count -gt 0) { $blockers.Add('Existing Emulator/QEMU/helper process requires explicit ownership resolution.') }
-    if (@($processes | Where-Object { -not $_.observation_ok }).Count -gt 0) { $blockers.Add('Native process identity observation failed for an existing Emulator/QEMU/helper.') }
-    $selectedJobs = @($reservationJobs | Where-Object { $_.record -ceq '5574.lock' })
-    if ($selectedJobs.Count -ne 1) { $blockers.Add('The selected 5574 prior Job identity is missing or ambiguous.') }
-    else {
-        $selectedJob = $selectedJobs[0]
-        $jobObservation = $selectedJob.observation
-        $jobState = Get-ET21PostStopProcessState $jobObservation ([uint32]$selectedJob.expected_pid) ([uint64]$selectedJob.expected_creation_ticks)
-        if (-not $jobObservation.ok -or $jobState -eq 'running_after_stop' -or $null -eq $jobObservation.active_processes -or [uint32]$jobObservation.active_processes -gt 0) { $blockers.Add('The selected 5574 prior Job/process is ambiguous or not quiescent.') }
-    }
-    if ($tcpListeners.Count -gt 0) { $blockers.Add('One or more supported Emulator ports are already listening.') }
-    if (-not $whpx.verified) { $blockers.Add('WHPX acceleration was not queried because this read-only preflight has no owner-authorized baseline Emulator executable.') }
-    if (@($avdConfig | Where-Object { -not $_.ram_mb -or -not $_.image_exists -or $_.android_image_page_size -eq 'unknown; not inferred from host page size' }).Count -gt 0) { $blockers.Add('Managed AVD RAM, system image, or Android page-size configuration is incomplete.') }
-    if ($authority -and -not $authority.expected_avd_name) { $blockers.Add('Authority config does not bind an exact managed AVD name.') }
-    if ($authority -and $authority.expected_avd_name -and @($avdConfig | Where-Object { $_.name -ceq [string]$authority.expected_avd_name -and $_.ownership -eq 'managed' -and $_.state -eq 'stopped' }).Count -ne 1) { $blockers.Add('The exact authority-bound managed AVD is not uniquely present and stopped.') }
     $report = [ordered]@{
-        token_sid=$sid; known_folder_local_app_data=$known; reservation_namespace=$before; namespace_status='valid_registered'; source_executable=$Executable; source_executable_sha256=(Get-ET21Hash $Executable); process_environment=[ordered]@{EMUTRIM_HOME=$env:EMUTRIM_HOME;LOCALAPPDATA=$env:LOCALAPPDATA;APPDATA=$env:APPDATA;USERPROFILE=$env:USERPROFILE}; observer_command=@($Executable,'devices','--json'); production_observer='passed; validates manifest and registered file identity'; reservation_snapshot_before=$before
-        managed_root=$managedPath; managed_avds=$avdConfig; sdk_root=$sdk; emulator_path=$emulator; emulator_sha256=$(if(Test-Path -LiteralPath $emulator){Get-ET21Hash $emulator}else{$null}); adb_path=$adb; adb_sha256=$(if(Test-Path -LiteralPath $adb){Get-ET21Hash $adb}else{$null}); adb_server=$adbServer; adb_inventory=$inventory
-        host=[ordered]@{ caption=$os.Caption; version=$os.Version; build=$os.BuildNumber; host_page_size_bytes=[Environment]::SystemPageSize }
-        whpx=$whpx; host_configuration='read-only inventory only; no host setting changed'; ports_listening=$tcpListeners; processes=$processes; reservation_jobs=$reservationJobs; conflicting_jobs=$reservationJobs;
-        ram_image_configuration=$avdConfig; authority_mode=$(if($authority){$authority.mode}else{'none'}); runtime_ready=($blockers.Count -eq 0); runtime_blockers=@($blockers)
+        token_sid=$sid;known_folder_local_app_data=$known;reservation_namespace=$before;namespace_status='valid_registered';source_executable=$Executable;source_executable_sha256=(Get-ET21Hash $Executable);observer_command=@($Executable,'devices','--json');production_inventory=$envelope;reservation_snapshot_before=$before
+        managed_root=$managedRoot;sdk_root=$sdk;managed_avd=$avd;managed_avd_acceptance=$avdEvidence;emulator_path=$emulator;emulator_sha256=$(if(Test-Path -LiteralPath $emulator){Get-ET21Hash $emulator}else{$null});adb_path=$adb;adb_sha256=$(if(Test-Path -LiteralPath $adb){Get-ET21Hash $adb}else{$null});adb_version=$adbVersion;adb_server=$adbServer;adb_inventory=$adbInventoryResult.Output;adb_inventory_exit_code=$adbInventoryResult.ExitCode
+        baseline=$baseline;whpx=$baseline;host=[ordered]@{caption=$os.Caption;version=$os.Version;build=$os.BuildNumber;host_page_size_bytes=[Environment]::SystemPageSize};host_configuration='read-only inventory only; no host setting changed'
+        ports_listening=$prestart.listener_inventory;processes=$prestart.other_processes;reservation_jobs=$prestart.reservation_jobs;conflicting_jobs=$prestart.reservation_jobs;prior_process=$prestart.prior_process;prior_job=$prestart.prior_job;selected_pair=$prestart.selected_reservation;unrelated_process_survival_identity=$prestart.unrelated_process_survival_identity
+        authority_mode=$(if($authority){$authority.mode}else{'none'});runtime_ready=($blockers.Count -eq 0);runtime_blockers=@($blockers);emulator_launches=0
     }
     $after = Get-ET21ReservationSnapshot $reservationRoot
     Assert-ET21CompleteNamespaceSnapshot $after
@@ -882,15 +1085,14 @@ function Invoke-ET21ControlScenario {
     $managedSdk = Join-Path $ManagedRoot 'managed\sdk'
     $runtimeEmulator = Join-Path $managedSdk 'emulator\emulator.exe'
     if (-not (Test-Path -LiteralPath $managedSdk -PathType Container) -or -not (Test-Path -LiteralPath $runtimeEmulator -PathType Leaf)) { throw 'Managed SDK root or Emulator executable is absent.' }
-    if (-not $script:Et21TestMode -and ([IO.Path]::GetFullPath($managedSdk) -ine [IO.Path]::GetFullPath([string]$Auth.baseline_identity.managed_sdk_path) -or [IO.Path]::GetFullPath($runtimeEmulator) -ine [IO.Path]::GetFullPath([string]$Auth.baseline_identity.executable_path))) { throw 'Runtime Emulator path or managed SDK identity does not match the owner-approved baseline.' }
+    if ([IO.Path]::GetFullPath($managedSdk) -ine [IO.Path]::GetFullPath([string]$Auth.baseline_identity.managed_sdk_path) -or [IO.Path]::GetFullPath($runtimeEmulator) -ine [IO.Path]::GetFullPath([string]$Auth.baseline_identity.executable_path)) { throw 'Runtime Emulator path or managed SDK identity does not match the owner-approved baseline.' }
     $runtimeEmulatorHash = Get-ET21Hash $runtimeEmulator
     if ($runtimeEmulatorHash -cne [string]$Auth.baseline_identity.executable_sha256) { throw "Managed SDK Emulator SHA256 does not match the authorized provisional baseline; refusing the installed or substituted runtime executable: $runtimeEmulator" }
     $baselineExe = [IO.Path]::GetFullPath([string]$Auth.baseline_identity.executable_path)
-    if ((Get-ET21Hash $baselineExe) -cne [string]$Auth.baseline_identity.executable_sha256) { throw 'Owner-approved provisional Emulator executable SHA256 mismatch.' }
-    $baselineVersion = & $commandRunner $baselineExe @('-version') (Join-Path $EvidenceRoot 'emulator-version.log') 30 @{} $false
-    if ($baselineVersion.ExitCode -ne 0 -or $baselineVersion.Output -notmatch '37\.2\.12\.0' -or $baselineVersion.Output -notmatch '16428233') { throw 'Owner-approved Emulator version/build mismatch.' }
-    $accel = & $commandRunner $baselineExe @('-accel-check') (Join-Path $EvidenceRoot 'emulator-accel-check.log') 30 @{} $false
-    if ($accel.ExitCode -ne 0 -or $accel.Output -notmatch '(?i)WHPX.*(usable|installed|available)') { throw 'Approved Beta acceleration preflight did not pass.' }
+    $baseline = Get-ET21ApprovedBaselineObservation $Auth.baseline_identity $commandRunner $EvidenceRoot -AllowSynthetic:$script:Et21TestMode
+    if (-not $baseline.ready) { throw "Approved Emulator baseline or WHPX check failed: $($baseline.blockers -join ' ')" }
+    $baselineVersion = [pscustomobject]@{Output=$baseline.version_command.stdout;ExitCode=$baseline.version_command.exit_code}
+    $accel = [pscustomobject]@{Output=$baseline.accel_command.stdout;ExitCode=$baseline.accel_command.exit_code}
     $adb = Join-Path $managedSdk 'platform-tools\adb.exe'
     if (-not (Test-Path -LiteralPath $adb -PathType Leaf)) { throw 'Managed SDK ADB executable is absent.' }
     $adbVersion = & $commandRunner $adb @('version') (Join-Path $EvidenceRoot 'adb-version.log') 30 @{} $false
@@ -898,21 +1100,15 @@ function Invoke-ET21ControlScenario {
     $adbInventory = & $commandRunner $adb @('devices','-l') (Join-Path $EvidenceRoot 'adb-devices-before.log') 30 @{} $false
     $adbRows=@($adbInventory.Output -split "`r?`n" | Select-Object -Skip 1 | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
     if ($adbInventory.ExitCode -ne 0 -or $adbInventory.Output -notmatch '(?m)^List of devices attached\s*$' -or $adbRows.Count -gt 0) { throw 'ADB inventory has an active or unresolved device target.' }
-    $doctorArgs = @('doctor',[string]$Authority.expected_avd_name,'--managed','--json')
-    $doctor = & $commandRunner $Executable $doctorArgs (Join-Path $EvidenceRoot 'control-avd-doctor.json') 120 @{EMUTRIM_HOME=$ManagedRoot} $false
-    $doctorJson = $doctor.Output | ConvertFrom-Json -ErrorAction Stop
-    $requiredAvdChecks = @('avd_config','system_image','image','ram')
-    if ($doctor.ExitCode -ne 0 -or $doctorJson.ok -ne $true -or $doctorJson.data.failures -ne 0 -or @($doctorJson.data.checks | Where-Object { $_.name -in $requiredAvdChecks -and $_.status -eq 'ok' }).Count -ne $requiredAvdChecks.Count -or @($doctorJson.data.checks | Where-Object { $_.name -eq 'ram' -and $_.message -match 'incompatible' }).Count -gt 0) { throw 'Managed CONTROL AVD doctor checks did not prove valid image and compatible RAM configuration.' }
     $productionInventory = & $commandRunner $Executable @('devices','--json') (Join-Path $EvidenceRoot 'production-inventory-before.json') 60 @{EMUTRIM_HOME=$ManagedRoot} $false
-    if (-not $script:Et21TestMode -and $productionInventory.ExitCode -ne 0) { throw 'Packaged production reservation inventory failed.' }
-    $inventoryEnvelope = $null
+    if ($productionInventory.ExitCode -ne 0) { throw 'Packaged production reservation inventory failed.' }
+    $inventoryEnvelope = $productionInventory.Output | ConvertFrom-Json -ErrorAction Stop
+    $pairEvidence = Assert-ET21RetiredPairInventory $inventoryEnvelope $Authority $ManagedRoot
+    $selectedAvd = $pairEvidence.avd
+    $doctorEvidence = Get-ET21ManagedAvdAcceptanceEvidence $commandRunner $Executable $selectedAvd $ManagedRoot $managedSdk $EvidenceRoot
+    if (-not $doctorEvidence.ready) { throw "Managed CONTROL image/RAM evidence failed: $($doctorEvidence.blockers -join ' ')" }
+    $doctorJson = [pscustomobject]@{ok=$true;data=[pscustomobject]@{checks=$doctorEvidence.checks;failures=$doctorEvidence.doctor_failures}}
     if (-not $script:Et21TestMode) {
-        $inventoryEnvelope = $productionInventory.Output | ConvertFrom-Json -ErrorAction Stop
-        if ($inventoryEnvelope.ok -ne $true -or $inventoryEnvelope.data.reservation_error) { throw 'Production observer rejected reservation namespace or registered file identity.' }
-        if (@($inventoryEnvelope.data.targets).Count -ne 0) { throw 'Production inventory contains active or unresolved ADB targets.' }
-        $selectedAvd = Assert-ET21ManagedControlAvd $inventoryEnvelope $Authority $ManagedRoot
-        $selectedReservation = @($inventoryEnvelope.data.reservations | Where-Object { [int]$_.console_port -eq 5574 -and [int]$_.adb_port -eq 5575 -and $_.state -ceq 'retired' -and $_.locked -eq $false -and $_.avd_name -ceq [string]$Authority.expected_avd_name -and [IO.Path]::GetFullPath([string]$_.avd_path) -ieq [IO.Path]::GetFullPath([string]$Authority.expected_avd_path) })
-        if ($selectedReservation.Count -ne 1) { throw 'Production observer does not prove the exact unlocked RETIRED 5574/5575 AVD pair.' }
         $verifiedSnapshot = Get-ET21ReservationSnapshot (Join-Path (Get-ET21KnownFolderLocalAppData) 'EmuTrim\reservations-v1')
         Assert-ET21CompleteNamespaceSnapshot $verifiedSnapshot
         Assert-ET21ReservationUnchanged $Before $verifiedSnapshot ''
@@ -921,7 +1117,8 @@ function Invoke-ET21ControlScenario {
     }
     $script:Et21ScenarioHostChecks = [ordered]@{baseline_executable_path=$baselineExe;baseline_executable_sha256=$runtimeEmulatorHash;baseline_version=$baselineVersion.Output.Trim();baseline_version_exit_code=$baselineVersion.ExitCode;whpx_command=@($baselineExe,'-accel-check');whpx_exit_code=$accel.ExitCode;whpx_output=$accel.Output.Trim();managed_sdk_path=$managedSdk;managed_adb_path=$adb;managed_adb_sha256=(Get-ET21Hash $adb);managed_adb_version=$adbVersion.Output.Trim();managed_adb_version_exit_code=$adbVersion.ExitCode;adb_inventory=$adbInventory.Output;adb_inventory_exit_code=$adbInventory.ExitCode;avd_doctor=$doctorJson;selected_managed_avd=$selectedAvd;production_inventory_before=$inventoryEnvelope}
     $observer = if ($observers) { $observers } elseif ($script:Et21TestMode) { { param($phase,$context) if($phase -eq 'prestart'){$script:Et21SyntheticPreflight}elseif($phase -eq 'started'){$script:Et21SyntheticRuntime}elseif($phase -eq 'negative-control'){$script:Et21SyntheticNegativeControl}else{$script:Et21SyntheticPostflight} }.GetNewClosure() } else { { param($phase,$context) Get-ET21ControlRuntimeObservation $phase $context }.GetNewClosure() }
-    $pre = & $observer 'prestart' ([pscustomobject]@{ authority=$Authority; before=$Before; baseline=$Auth.baseline_identity; adb=$adb; production_inventory=$inventoryEnvelope })
+    $script:Et21ScenarioHostChecks = [ordered]@{baseline_executable_path=$baselineExe;baseline_executable_sha256=$runtimeEmulatorHash;baseline=$baseline;baseline_version=$baselineVersion.Output.Trim();baseline_version_exit_code=$baselineVersion.ExitCode;whpx_command=@($baselineExe,'-accel-check');whpx_exit_code=$accel.ExitCode;whpx_output=$accel.Output.Trim();managed_sdk_path=$managedSdk;managed_adb_path=$adb;managed_adb_sha256=(Get-ET21Hash $adb);managed_adb_version=$adbVersion.Output.Trim();managed_adb_version_exit_code=$adbVersion.ExitCode;adb_inventory=$adbInventory.Output;adb_inventory_exit_code=$adbInventory.ExitCode;avd_doctor=$doctorJson;avd_acceptance=$doctorEvidence;selected_managed_avd=$selectedAvd;production_inventory_before=$inventoryEnvelope}
+    $pre = & $observer 'prestart' ([pscustomobject]@{authority=$Authority;before=$Before;baseline=$Auth.baseline_identity;adb=$adb;production_inventory=$inventoryEnvelope;managed_root=$ManagedRoot})
     $script:Et21ControlPreflight = $pre
     if ($pre.ready -ne $true -or $null -eq $pre.unrelated_process_survival_identity -or [uint32]$pre.unrelated_process_survival_identity.pid -eq 0 -or [uint64]$pre.unrelated_process_survival_identity.creation_ticks -eq 0) { throw "Host preflight did not prove conflict-free exact-pair CONTROL readiness: $($pre | ConvertTo-Json -Compress -Depth 8)" }
     $counterPath = "$($script:Et21AuthorizationPath).ET4_CONTROL_START_STOP.launch-counter.jsonl"
@@ -996,7 +1193,7 @@ function Invoke-ET21Acceptance {
         $report.executable_sha256 = Get-ET21Hash $exe
         if ($report.executable_sha256 -cne $ExeHash.ToLowerInvariant()) { throw 'Extracted package executable hash mismatch.' }
         $report.extraction_path = $extract
-        $script:Et21NativeObserverEvidence = Initialize-ET21NativeObserver $evidence
+        if (-not $script:Et21TestMode) { $script:Et21NativeObserverEvidence = Initialize-ET21NativeObserver $evidence }
         $report.native_observer = $script:Et21NativeObserverEvidence
         $packageCommandRunner = if($script:Et21TestMode -and $script:Et21CommandRunner){$script:Et21CommandRunner}else{{param($file,$args,$log,$timeout,$environment,$lifecycle) Invoke-ET21Native $file $args $log $timeout $null $environment -Lifecycle:$lifecycle}}
         $version = Invoke-ET21RecordedCommand $script:Et21ScenarioCommands $packageCommandRunner $exe @('--version') (Join-Path $evidence 'package-version.log') 30 @{} $false

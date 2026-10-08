@@ -8,10 +8,10 @@ function New-ET21SyntheticCommandRunner([string] $Fault) {
         $output=''; $exit=0
         if ($arguments[0] -ceq '--version') { $output='emutrim 0.7.0' }
         elseif ($arguments[0] -ceq '-version') { $output='Android Emulator 37.2.12.0 build 16428233' }
-        elseif ($arguments[0] -ceq '-accel-check') { $output='WHPX is usable' }
+        elseif ($arguments[0] -ceq '-accel-check') { $output="accel:`r`n0`r`nWHPX(10.0.26200) is installed and usable.`r`naccel`r`n" }
         elseif ($arguments[0] -ceq 'version') { $output='Android Debug Bridge version 1.0.41' }
-        elseif ($arguments[0] -ceq 'devices') { $output='List of devices attached' }
-        elseif ($arguments[0] -ceq 'doctor') { $output=@{ok=$true;data=@{failures=0;checks=@(@{name='avd_config';status='ok'},@{name='system_image';status='ok'},@{name='image';status='ok'},@{name='ram';status='ok';message='RAM: 4096 MB compatible'})}} | ConvertTo-Json -Compress -Depth 6 }
+        elseif ($arguments[0] -ceq 'devices') { if($arguments -contains '--json'){$output=$global:Et21SyntheticInventoryJson}else{$output='List of devices attached'} }
+        elseif ($arguments[0] -ceq 'doctor') { $output=@{ok=$true;data=@{failures=0;checks=@(@{name='avd_config';status='ok'},@{name='system_image';status='ok';message=('system image: '+$global:Et21SyntheticImageRoot)},@{name='image';status='ok';message='image: API 37 / ABI x86_64 / tag google_apis / pages not tagged 16 KB'},@{name='ram';status='ok';message='RAM: 4096 MB compatible'})}} | ConvertTo-Json -Compress -Depth 6 }
         elseif ($arguments[0] -ceq 'start' -and $Fault -ceq 'start-timeout') { throw 'Command timed out; synthetic unresolved child identity preserved.' }
         elseif ($arguments[0] -ceq 'start' -and $Fault -ceq 'start-failure') { $exit=7; $output='synthetic start failure' }
         elseif ($arguments[0] -ceq 'status') { $output=@{ok=($Fault -cne 'status-failure');data=@{serial='emulator-5574';identity='emulator';boot_complete=$true}} | ConvertTo-Json -Compress; if($Fault -ceq 'status-failure'){$exit=9} }
@@ -41,6 +41,26 @@ Assert-ET21Test 'archive traversal refused' { Assert-ET21Throws { Test-ET21Archi
     Assert-ET21Test 'archive case alias refused' { Assert-ET21Throws { Test-ET21ArchiveEntries @('emutrim.exe','LICENSE','README.md','third_party_notices.md') } 'exactly' }
 
 $temp = Join-Path ([IO.Path]::GetTempPath()) "et21-synthetic-$([guid]::NewGuid().ToString('N'))"
+    $sdkRoot=Join-Path $temp 'sdk';$imageRoot=Join-Path $sdkRoot 'system-images\android-37\google_apis\x86_64';[IO.Directory]::CreateDirectory($imageRoot)|Out-Null;[IO.File]::WriteAllText((Join-Path $imageRoot 'source.properties'),"Pkg.Revision=1`nAndroidVersion.ApiLevel=37`nSystemImage.Abi=x86_64`nSystemImage.TagId=google_apis`n")
+    Assert-ET21Test 'image SDK-relative and prefixed slash forms resolve' {foreach($v in @('system-images\android-37\google_apis\x86_64','system-images/android-37/google_apis/x86_64','android-37/google_apis/x86_64')){if((Resolve-ET21ManagedSystemImage $sdkRoot $v).path -ine $imageRoot){throw 'resolution failed'}}}
+    Assert-ET21Test 'missing, traversal and outside system image paths block' {Assert-ET21Throws {Resolve-ET21ManagedSystemImage $sdkRoot 'missing\x86_64'} 'missing';Assert-ET21Throws {Resolve-ET21ManagedSystemImage $sdkRoot '..\outside'} 'traversal';Assert-ET21Throws {Resolve-ET21ManagedSystemImage $sdkRoot (Join-Path $temp 'outside')} 'outside'}
+    Assert-ET21Test 'system image junction escape blocks' { $link=Join-Path $sdkRoot 'system-images\escape';New-Item -ItemType Junction -Path $link -Target $temp -ErrorAction Stop|Out-Null;Assert-ET21Throws {Resolve-ET21ManagedSystemImage $sdkRoot 'system-images\escape'} 'reparse' }
+    $avdDir=Join-Path $temp 'A.avd';[IO.Directory]::CreateDirectory($avdDir)|Out-Null;$config=Join-Path $avdDir 'config.ini';$valid="image.sysdir.1=system-images/android-37/google_apis/x86_64`ntarget=android-37`nabi.type=x86_64`ntag.id=google_apis`nhw.ramSize=4096`n";[IO.File]::WriteAllText($config,$valid);$avd=[pscustomobject]@{config_path=$config;name='A';state='stopped'};$cfg=Get-ET21ManagedAvdConfiguration $avd $sdkRoot
+    Assert-ET21Test 'CONTROL accepts doctor-compatible 4096 MB image without numeric guest page size' {$d=[pscustomobject]@{ok=$true;data=[pscustomobject]@{failures=0;checks=@([pscustomobject]@{name='avd_config';status='ok'},[pscustomobject]@{name='system_image';status='ok';message="system image: $imageRoot"},[pscustomobject]@{name='image';status='ok';message='image: API 37 / ABI x86_64 / tag google_apis / pages not tagged 16 KB'},[pscustomobject]@{name='ram';status='ok';message='RAM: 4096 MB compatible'})}};$x=Get-ET21ManagedAvdDoctorEvidence 0 $d $cfg;if(-not $x.ready -or $x.page_size_required_for_control -or $null -ne $x.guest_page_size_bytes -or $x.page_size_tagging -cne 'not_tagged_16_kb' -or $x.ram_mb -ne 4096){throw 'CONTROL evidence gate incorrect'}}
+    Assert-ET21Test 'malformed config invalid RAM doctor failure and image mismatch block' {[IO.File]::WriteAllText($config,"badline`n$valid");Assert-ET21Throws {Get-ET21ManagedAvdConfiguration $avd $sdkRoot} 'malformed';[IO.File]::WriteAllText($config,$valid.Replace('4096','bad'));Assert-ET21Throws {Get-ET21ManagedAvdConfiguration $avd $sdkRoot} 'RAM';[IO.File]::WriteAllText($config,$valid);$cfg=Get-ET21ManagedAvdConfiguration $avd $sdkRoot;$checks=@([pscustomobject]@{name='avd_config';status='ok'},[pscustomobject]@{name='system_image';status='ok';message="system image: $imageRoot"},[pscustomobject]@{name='image';status='ok';message='image: API 37 / ABI x86_64 / tag google_apis / pages not tagged 16 KB'},[pscustomobject]@{name='ram';status='ok';message='RAM: 4096 MB compatible'});$d=[pscustomobject]@{ok=$true;data=[pscustomobject]@{failures=0;checks=$checks}};if((Get-ET21ManagedAvdDoctorEvidence 0 $d $cfg -Require16Kb).ready){throw 'required tag accepted without proof'};$cfg.ram_mb=8192;if((Get-ET21ManagedAvdDoctorEvidence 0 $d $cfg).ready){throw 'non-4096 RAM accepted'};$cfg.ram_mb=4096;$checks[2].message='image: API 37 / ABI x86_64 / tag google_apis / pages unknown';if((Get-ET21ManagedAvdDoctorEvidence 0 $d $cfg).ready){throw 'unrecognized page-tag evidence accepted'};$checks[2].message='image: API 37 / ABI x86_64 / tag google_apis / pages not tagged 16 KB';$checks[1].message='system image: C:\outside';if((Get-ET21ManagedAvdDoctorEvidence 0 $d $cfg).ready){throw 'image mismatch accepted'};$d.data.failures=1;if((Get-ET21ManagedAvdDoctorEvidence 1 $d $cfg).ready){throw 'doctor failure accepted'};$d=[pscustomobject]@{ok=$true;data=[pscustomobject]@{checks=$checks}};if((Get-ET21ManagedAvdDoctorEvidence 0 $d $cfg).ready){throw 'missing failure count accepted'}}
+    Assert-ET21Test 'WHPX accepts preserved multiline positive output and rejects malformed output' {foreach($v in @("accel:`r`n0`r`nWHPX(10.0.26200) is installed and usable.`r`naccel`r`n",'accel: 0, WHPX(10.0) is installed and usable.')){if(-not (Test-ET21ApprovedWHPXOutput $v)){throw 'documented positive rejected'}};foreach($v in @('WHPX unavailable','accel: 0','accel:`n1`nWHPX(10.0) is installed and usable.','accel:`n0`nWHPX status unknown','')){if(Test-ET21ApprovedWHPXOutput $v){throw 'negative accepted'}}}
+    Assert-ET21Test 'baseline helper rejects executable hash, build, version and WHPX substitutions' {
+        $exe=Join-Path $temp 'probe-emulator.exe';[IO.File]::WriteAllText($exe,'synthetic approved binary');$identity=[pscustomobject]@{emulator_version='37.2.12.0';build='16428233';executable_sha256=(Get-ET21Hash $exe);executable_path=$exe;managed_sdk_path=$temp}
+        $oldTestMode=$script:Et21TestMode;$script:Et21TestMode=$true
+        try {
+            $runner={param($file,$commandArgs,$log,$timeout,$environment,$lifecycle)$out=if($commandArgs[0] -ceq '-version'){'Android Emulator version 37.2.12.0 (build_id 16428233)'}else{"accel:`r`n0`r`nWHPX(10.0.26200) is installed and usable.`r`naccel`r`n"};if($global:Et21BaselineFault -eq 'version'){$out='Android Emulator version 37.2.11.0 (build_id 16416033)'};if($global:Et21BaselineFault -eq 'accel'){$out='accel: 1, WHPX is not usable'};if($global:Et21BaselineFault -eq 'malformed'){$out='WHPX maybe available'};[pscustomobject]@{ExitCode=$(if($global:Et21BaselineFault -eq 'exit') {9}else{0});Output=$out;Error=''}}.GetNewClosure()
+            $global:Et21BaselineFault='';$good=Get-ET21ApprovedBaselineObservation $identity $runner $temp -AllowSynthetic;if(-not $good.ready){throw "approved identity rejected: $($good.blockers -join '; ') version=$($good.version_command | ConvertTo-Json -Compress) accel=$($good.accel_command | ConvertTo-Json -Compress)"}
+            foreach($fault in @('version','accel','malformed','exit')){$global:Et21BaselineFault=$fault;if((Get-ET21ApprovedBaselineObservation $identity $runner $temp -AllowSynthetic).ready){throw "$fault failure accepted"}}
+            $identity.executable_sha256='0'*64;if((Get-ET21ApprovedBaselineObservation $identity $runner $temp -AllowSynthetic).ready){throw 'wrong executable hash accepted'}
+            $identity.executable_sha256=Get-ET21Hash $exe;$identity.build='1';if((Get-ET21ApprovedBaselineObservation $identity $runner $temp -AllowSynthetic).ready){throw 'wrong build accepted'}
+        } finally {$script:Et21TestMode=$oldTestMode;$global:Et21BaselineFault=$null}
+    }
+    Assert-ET21Test 'missing and substituted baseline identities block' {Assert-ET21Throws {Assert-ET21Baseline $null} 'exact owner-approved';$b=[pscustomobject]@{emulator_version='37.2.12.0';build='1';executable_sha256='0'*64;executable_path='C:\bad\emulator.exe';managed_sdk_path='C:\bad'};Assert-ET21Throws {Assert-ET21Baseline $b} 'exact owner-approved'}
 [IO.Directory]::CreateDirectory($temp) | Out-Null
 try {
     Assert-ET21Test 'development checkout binary path refused' {
@@ -69,8 +89,9 @@ try {
     $avdRoot='C:\synthetic\.emutrim-testlab';$avdPath=Join-Path $avdRoot 'managed\avd\ControlAvd.avd'
     $avdAuthority=[pscustomobject]@{expected_avd_name='ControlAvd';expected_avd_path=$avdPath}
     $avdInventory=[pscustomobject]@{data=[pscustomobject]@{testlab_root=$avdRoot;testlab_avds=@([pscustomobject]@{name='ControlAvd';origin='managed';state='unknown';config_path=(Join-Path $avdPath 'config.ini')})}}
-    Assert-ET21Test 'exact managed-root AVD identity accepted despite unknown inventory state' { $selected=Assert-ET21ManagedControlAvd $avdInventory $avdAuthority $avdRoot; if($selected.name -cne 'ControlAvd'){throw 'Wrong managed AVD selected.'} }
+    Assert-ET21Test 'managed-root AVD identity helper returns exact AVD; readiness gate owns state' { $selected=Assert-ET21ManagedControlAvd $avdInventory $avdAuthority $avdRoot; if($selected.name -cne 'ControlAvd'){throw 'Wrong managed AVD selected.'} }
     Assert-ET21Test 'wrong managed-root AVD identity rejected' { $bad=$avdInventory|Select-Object *;$bad.data=[pscustomobject]@{testlab_root='C:\synthetic\other';testlab_avds=$avdInventory.data.testlab_avds};Assert-ET21Throws { Assert-ET21ManagedControlAvd $bad $avdAuthority $avdRoot } 'managed root' }
+    Assert-ET21Test 'exact reservation inventory requires stopped AVD' { $badInventory=[pscustomobject]@{ok=$true;data=[pscustomobject]@{reservation_error=$null;targets=@();testlab_root=$avdRoot;testlab_avds=@([pscustomobject]@{name='ControlAvd';origin='managed';state='running';config_path=(Join-Path $avdPath 'config.ini')});reservations=@([pscustomobject]@{console_port=5574;adb_port=5575;state='retired';locked=$false;avd_name='ControlAvd';avd_path=$avdPath})}};Assert-ET21Throws { Assert-ET21RetiredPairInventory $badInventory ([pscustomobject]@{expected_avd_name='ControlAvd';expected_avd_path=$avdPath}) $avdRoot } 'not stopped' }
     Assert-ET21Test 'unexpected scenario rejected' { $bad=$plan | Select-Object *; $bad.scenarios=@([pscustomobject]@{id='RESET';launches=1;dependencies=@()}); Assert-ET21Throws { Assert-ET21ControlPlan $bad $auth } 'exact one-launch' }
     Assert-ET21Test 'wrong launch budget rejected' { $bad=$auth | Select-Object *; $bad.launch_count=2; Assert-ET21Throws { Assert-ET21ControlPlan $plan $bad } 'launch_count=1' }
     Assert-ET21Test 'complete executor requires affirmative owner authorization' {
@@ -105,6 +126,41 @@ try {
     $syntheticSdk=Join-Path $auth.managed_root 'managed\sdk';[IO.Directory]::CreateDirectory((Join-Path $syntheticSdk 'emulator'))|Out-Null;[IO.Directory]::CreateDirectory((Join-Path $syntheticSdk 'platform-tools'))|Out-Null
     Copy-Item -LiteralPath $auth.baseline_identity.executable_path -Destination (Join-Path $syntheticSdk 'emulator\emulator.exe')
     [IO.File]::WriteAllText((Join-Path $syntheticSdk 'platform-tools\adb.exe'),'synthetic adb')
+    $syntheticAvdPath=$pairRecord.avd.path;[IO.Directory]::CreateDirectory($syntheticAvdPath)|Out-Null
+    $global:Et21SyntheticImageRoot=Join-Path $syntheticSdk 'system-images\android-37\google_apis\x86_64';[IO.Directory]::CreateDirectory($global:Et21SyntheticImageRoot)|Out-Null
+    $nl=[Environment]::NewLine
+    [IO.File]::WriteAllText((Join-Path $global:Et21SyntheticImageRoot 'source.properties'),('Pkg.Revision=1'+$nl+'AndroidVersion.ApiLevel=37'+$nl+'SystemImage.Abi=x86_64'+$nl+'SystemImage.TagId=google_apis'+$nl))
+    [IO.File]::WriteAllText((Join-Path $syntheticAvdPath 'config.ini'),('image.sysdir.1=system-images/android-37/google_apis/x86_64'+$nl+'target=android-37'+$nl+'abi.type=x86_64'+$nl+'tag.id=google_apis'+$nl+'hw.ramSize=4096'+$nl))
+    $global:Et21SyntheticInventoryJson=@{ok=$true;data=@{reservation_error=$null;targets=@();testlab_root=$auth.managed_root;testlab_avds=@(@{name='ControlAvd';origin='managed';config_path=(Join-Path $syntheticAvdPath 'config.ini');state='stopped'});reservations=@(@{console_port=5574;adb_port=5575;state='retired';locked=$false;avd_name='ControlAvd';avd_path=$syntheticAvdPath})}}|ConvertTo-Json -Compress -Depth 8
+    $before.root=Join-Path $temp 'synthetic-reservations'
+    Assert-ET21Test 'shared production prestart accepts clear exact RETIRED pair and blocks running AVD' {
+        $names=@('Get-ET21NativePairLockObservation','Get-ET21NativeProcessObservation','Get-ET21NativeJobObservation','Get-CimInstance','Get-NetTCPConnection');$saved=@{}
+        foreach($name in $names){$item=Get-Item "Function:\$name" -ErrorAction SilentlyContinue;$saved[$name]=if($item){$item.ScriptBlock}else{$null}}
+        $oldMode=$script:Et21TestMode;$script:Et21TestMode=$true
+        try {
+            Set-Item Function:\Get-ET21NativePairLockObservation -Value {param($path)[pscustomobject]@{ok=$true;locked=$false}}
+            Set-Item Function:\Get-ET21NativeProcessObservation -Value {param($processId,$generation,$ticks)[pscustomobject]@{ok=$true;pid=$processId;generation=$generation;creation_ticks=$(if($ticks){$ticks}else{777});state=$(if($processId -eq 501 -and $global:Et21PrestartFault -eq 'active-process'){'running'}elseif($processId -eq 501){'exited'}else{'running'});job_member=$false}}
+            Set-Item Function:\Get-ET21NativeJobObservation -Value {param($generation)[pscustomobject]@{ok=$true;generation=$generation;job_absent=$true;active_processes=0}}
+            Set-Item Function:\Get-CimInstance -Value {param($ClassName) if($global:Et21PrestartFault -eq 'unowned-process'){@([pscustomobject]@{Name='qemu-system-x86_64.exe';ProcessId=902;CommandLine='qemu'})}elseif($global:Et21PrestartFault -eq 'shutdown-helper'){@([pscustomobject]@{Name='powershell.exe';ProcessId=902;CommandLine="powershell.exe -NoProfile -NonInteractive -Command Get-CimInstance Win32_Process; emulator.exe -kill\s+5574"})}else{@()}}
+            Set-Item Function:\Get-NetTCPConnection -Value {param($State,$ErrorAction) if($global:Et21PrestartFault -eq 'listener'){@([pscustomobject]@{LocalPort=5574;OwningProcess=902})}else{@()}}
+            $context=[pscustomobject]@{authority=$authority;before=$before;production_inventory=(ConvertFrom-Json $global:Et21SyntheticInventoryJson);managed_root=$auth.managed_root}
+            $ready=Get-ET21ControlPrestartObservation $context
+            if(-not $ready.ready -or $ready.blockers.Count -ne 0 -or $ready.unrelated_process_survival_identity.pid -ne $PID){throw "clear prestart did not pass: $($ready.blockers -join '; ')"}
+            foreach($fault in @('active-process','unowned-process','shutdown-helper','listener')){$global:Et21PrestartFault=$fault;$blocked=Get-ET21ControlPrestartObservation $context;if($blocked.ready){throw "$fault conflict passed shared prestart gate"}}
+            $global:Et21PrestartFault=$null
+            $badInventory=ConvertFrom-Json $global:Et21SyntheticInventoryJson;$badInventory.data.testlab_avds[0].state='running';$context.production_inventory=$badInventory
+            $blocked=Get-ET21ControlPrestartObservation $context
+            if($blocked.ready -or -not ($blocked.blockers -join ';' -match 'not stopped')){throw 'running AVD passed shared prestart gate'}
+        } finally {
+            $script:Et21TestMode=$oldMode
+            $global:Et21PrestartFault=$null
+            foreach($name in $names){if($saved[$name]){Set-Item "Function:\$name" -Value $saved[$name]}else{Remove-Item "Function:\$name" -ErrorAction SilentlyContinue}}
+        }
+    }
+    $auth.baseline_identity.managed_sdk_path = $syntheticSdk
+    $auth.baseline_identity.executable_path = Join-Path $syntheticSdk 'emulator\emulator.exe'
+    $auth.baseline_identity.executable_sha256 = Get-ET21Hash $auth.baseline_identity.executable_path
+    $plan.baseline_identity = $auth.baseline_identity
     $script:Et21CommandRunner = New-ET21SyntheticCommandRunner ''
     $script:Et21RuntimeObserver = $null
     $script:Et21SnapshotProvider = { $before }.GetNewClosure()
@@ -123,7 +179,7 @@ try {
     Assert-ET21Test 'full CONTROL executor follows synthetic start/status/stop proof flow' {
         $evidenceParent=Join-Path $temp 'evidence-pass';[IO.Directory]::CreateDirectory($evidenceParent)|Out-Null
         $report=Test-ET21AcceptanceControlFlow $plan $auth $packageZip "$packageZip.sha256" $exeHash $evidenceParent
-        if($report.result -ne 'ET21_SYNTHETIC_EXECUTOR_PASS' -or $report.emulator_launches -ne 1 -or $report.scenario.commands.Count -lt 10 -or @($report.scenario.commands | Where-Object { $_.arguments -contains 'start' }).Count -ne 1){throw "Synthetic executor incomplete or command evidence missing: $($report.result) count=$($report.scenario.commands.Count) startCount=$(@($report.scenario.commands | Where-Object { $_.arguments -contains 'start' }).Count) errors=$($report.errors -join "; ")"}
+        if($report.result -ne 'ET21_SYNTHETIC_EXECUTOR_PASS' -or $report.emulator_launches -ne 1 -or $report.scenario.commands.Count -lt 10 -or @($report.scenario.commands | Where-Object { $_.arguments -contains 'start' }).Count -ne 1){throw "Synthetic executor incomplete or command evidence missing: $($report.result) count=$($report.scenario.commands.Count) startCount=$(@($report.scenario.commands | Where-Object { $_.arguments -contains 'start' }).Count) errors=$($report.errors -join "; "); failure_location=$($report.failure_location)"}
     }
     Assert-ET21Test 'full CONTROL executor rejects package SHA256 sidecar mismatch before commands' {
         $badSidecar=Join-Path $temp 'bad-package.sha256';[IO.File]::WriteAllText($badSidecar,('0'*64)+'  package.zip')
