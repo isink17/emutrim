@@ -107,9 +107,12 @@ function Assert-ET21Sidecar {
 }
 
 function Get-ET21ManagedRootFromOutput([string] $Output) {
-    $match = [regex]::Match($Output, '(?m)^root\s+(.+?)\s+managed\s+')
-    if (-not $match.Success) { throw 'Managed root output was not recognized.' }
-    return [IO.Path]::GetFullPath($match.Groups[1].Value.Trim())
+    $matches = [regex]::Matches($Output, '(?im)^\s*(?:root\s+(.+?)\s+managed(?:\s.*)?|managed\s+root:\s*(.+?)\s*)$')
+    if ($matches.Count -ne 1) { throw 'Managed root output was not recognized as exactly one root identity.' }
+    $match = $matches[0]
+    $value = if ($match.Groups[1].Success) { $match.Groups[1].Value } else { $match.Groups[2].Value }
+    if ([string]::IsNullOrWhiteSpace($value)) { throw 'Managed root output contained an empty root identity.' }
+    return [IO.Path]::GetFullPath($value.Trim())
 }
 
 function Invoke-ET21RecordedCommand {
@@ -1223,7 +1226,7 @@ function Invoke-ET21Acceptance {
         $report.extraction_path = $extract
         if (-not $script:Et21TestMode) { $script:Et21NativeObserverEvidence = Initialize-ET21NativeObserver $evidence }
         $report.native_observer = $script:Et21NativeObserverEvidence
-        $packageCommandRunner = if($script:Et21TestMode -and $script:Et21CommandRunner){$script:Et21CommandRunner}else{{param($file,$args,$log,$timeout,$environment,$lifecycle) Invoke-ET21Native $file $args $log $timeout $null $environment -Lifecycle:$lifecycle}}
+        $packageCommandRunner = if($script:Et21TestMode -and $script:Et21CommandRunner){$script:Et21CommandRunner}else{New-ET21NativeCommandRunner}
         $version = Invoke-ET21RecordedCommand $script:Et21ScenarioCommands $packageCommandRunner $exe @('--version') (Join-Path $evidence 'package-version.log') 30 @{} $false
         if ($version.ExitCode -ne 0 -or $version.Output -notmatch '^emutrim 0\.7\.0(\s|$)') { throw "Extracted package is not the expected provisional 0.7.0 package: exit=$($version.ExitCode) output=[$($version.Output)]" }
         $report.package_version = '0.7.0 PROVISIONAL_DEVELOPMENT_PACKAGE; not v1.0 release candidate'
@@ -1274,7 +1277,7 @@ function Invoke-ET21Acceptance {
             $report.result=$(if($script:Et21TestMode){'ET21_SYNTHETIC_EXECUTOR_FAIL'}else{'CONTROL_RUNTIME_FAILED'})
             $cleanup=[ordered]@{attempted=$false;command=@('stop','emulator-5574');exit_code=$null;ownership=$null;process_job_observation=$null;error=$null}
             try {
-                $runner=if($script:Et21EvidenceCommandRunner){$script:Et21EvidenceCommandRunner}elseif($script:Et21CommandRunner){$script:Et21CommandRunner}else{{param($file,$args,$log,$timeout,$environment,$lifecycle) Invoke-ET21Native $file $args $log $timeout $null $environment -Lifecycle:$lifecycle}}
+                $runner=if($script:Et21EvidenceCommandRunner){$script:Et21EvidenceCommandRunner}elseif($script:Et21CommandRunner){$script:Et21CommandRunner}else{New-ET21NativeCommandRunner}
                 if ($script:Et21TestMode -and $script:Et21ControlRuntime) { $cleanup.ownership=[ordered]@{verified=$true;synthetic=$true;runtime=$script:Et21ControlRuntime} }
                 elseif ($script:Et21ControlRuntime) { $cleanup.ownership=Get-ET21ExactActiveControlOwnership $exe $auth.managed_root $authority $script:Et21ControlRuntime $runner $evidence }
                 if (-not $cleanup.ownership -or $cleanup.ownership.verified -ne $true) { throw 'Failure cleanup authority is unresolved; exact active selected-pair ownership was not proven.' }

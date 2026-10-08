@@ -35,6 +35,15 @@ Assert-ET21Test 'managed root parses labeled one-line output' {
     $root = Get-ET21ManagedRootFromOutput 'root C:\Users\Example User\.emutrim-testlab managed C:\Users\Example User\.emutrim-testlab\managed sdk C:\Users\Example User\.emutrim-testlab\managed\sdk'
     if ($root -cne 'C:\Users\Example User\.emutrim-testlab') { throw "Unexpected managed root: $root" }
 }
+Assert-ET21Test 'managed root parses packaged multiline output' {
+    $root = Get-ET21ManagedRootFromOutput "managed root: C:\Users\Example User\.emutrim-testlab`r`nmanaged C:\Users\Example User\.emutrim-testlab\managed"
+    if ($root -cne 'C:\Users\Example User\.emutrim-testlab') { throw "Unexpected packaged managed root: $root" }
+}
+Assert-ET21Test 'managed root rejects missing, duplicate, and empty identities' {
+    foreach ($output in @('', "managed root: C:\one`nmanaged root: C:\two", 'managed root:')) {
+        Assert-ET21Throws { Get-ET21ManagedRootFromOutput $output } 'Managed root output'
+    }
+}
 Assert-ET21Test 'package integrity exact four entries' { Test-ET21ArchiveEntries $validEntries }
 Assert-ET21Test 'archive traversal refused' { Assert-ET21Throws { Test-ET21ArchiveEntries @('emutrim.exe','../escape','LICENSE','THIRD_PARTY_NOTICES.md') } 'Unsafe package entry' }
     Assert-ET21Test 'archive duplicate refused' { Assert-ET21Throws { Test-ET21ArchiveEntries @('emutrim.exe','emutrim.exe','LICENSE','THIRD_PARTY_NOTICES.md') } 'Duplicate' }
