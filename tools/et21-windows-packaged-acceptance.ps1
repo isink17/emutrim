@@ -162,6 +162,14 @@ function Invoke-ET21Native {
     return [pscustomobject]@{ ExitCode=$process.ExitCode; Output=$stdout; Error=$stderr; Pid=$processId; CreationTicks=$creationTicks; DurationMs=$process.ExitTime.Subtract($process.StartTime).TotalMilliseconds }
 }
 
+function Get-ET21CanonicalPath([string] $Path) {
+    if ([string]::IsNullOrWhiteSpace($Path)) { throw 'Cannot canonicalize an empty path.' }
+    $normalized = $Path.Replace('/', '\')
+    if ($normalized.StartsWith('\\?\UNC\', [StringComparison]::OrdinalIgnoreCase)) { $normalized = '\\' + $normalized.Substring(8) }
+    elseif ($normalized.StartsWith('\\?\', [StringComparison]::OrdinalIgnoreCase)) { $normalized = $normalized.Substring(4) }
+    return [IO.Path]::GetFullPath($normalized).TrimEnd('\')
+}
+
 function New-ET21NativeCommandRunner {
     return { param($file,$commandArgs,$log,$timeout,$environment,$lifecycle) Invoke-ET21Native $file $commandArgs $log $timeout $null $environment -Lifecycle:$lifecycle }.GetNewClosure()
 }
@@ -363,7 +371,7 @@ function Get-ET21ExactActiveControlOwnership {
     $snapshot=Get-ET21ReservationSnapshot (Join-Path (Get-ET21KnownFolderLocalAppData) 'EmuTrim\reservations-v1')
     Assert-ET21CompleteNamespaceSnapshot $snapshot
     $record=$snapshot.files['5574.lock'].record
-    if ($record.state -cne 'VERIFIED_ACTIVE' -or [int]$record.port -ne 5574 -or [string]$record.serial -cne 'emulator-5574' -or [string]$record.avd.name -cne [string]$Authority.expected_avd_name -or [IO.Path]::GetFullPath([string]$record.avd.path) -ine [IO.Path]::GetFullPath([string]$Authority.expected_avd_path)) { throw 'Exact active CONTROL reservation authority is absent.' }
+    if ($record.state -cne 'VERIFIED_ACTIVE' -or [int]$record.port -ne 5574 -or [string]$record.serial -cne 'emulator-5574' -or [string]$record.avd.name -cne [string]$Authority.expected_avd_name -or (Get-ET21CanonicalPath ([string]$record.avd.path)) -ine (Get-ET21CanonicalPath ([string]$Authority.expected_avd_path))) { throw 'Exact active CONTROL reservation authority is absent.' }
     $identity=$record.windows_job
     if (-not $identity -or [uint32]$identity.process_id -eq 0 -or [uint64]$identity.process_creation_ticks -eq 0 -or [string]$identity.generation -notmatch '^[0-9a-f]{32}$') { throw 'Exact active CONTROL process and Job identity is incomplete.' }
     if (-not $ExpectedRuntime -or [string]$identity.generation -cne [string]$ExpectedRuntime.job_generation -or [uint32]$identity.process_id -ne [uint32]$ExpectedRuntime.process_id -or [uint64]$identity.process_creation_ticks -ne [uint64]$ExpectedRuntime.creation_ticks) { throw 'Active pair identity does not match this CONTROL attempt; refusing to stop a replacement runtime.' }
@@ -373,7 +381,7 @@ function Get-ET21ExactActiveControlOwnership {
     $inventoryResult=& $CommandRunner $Executable @('devices','--json') (Join-Path $EvidenceRoot 'cleanup-ownership-inventory.json') 30 @{EMUTRIM_HOME=$ManagedRoot} $false
     if ($inventoryResult.ExitCode -ne 0) { throw 'Production inventory could not authenticate failure cleanup ownership.' }
     $inventory=$inventoryResult.Output | ConvertFrom-Json -ErrorAction Stop
-    $matches=@($inventory.data.reservations | Where-Object { [int]$_.console_port -eq 5574 -and [int]$_.adb_port -eq 5575 -and $_.state -ceq 'verified-active' -and $_.locked -eq $true -and $_.avd_name -ceq [string]$Authority.expected_avd_name -and [IO.Path]::GetFullPath([string]$_.avd_path) -ieq [IO.Path]::GetFullPath([string]$Authority.expected_avd_path) })
+    $matches=@($inventory.data.reservations | Where-Object { [int]$_.console_port -eq 5574 -and [int]$_.adb_port -eq 5575 -and $_.state -ceq 'verified-active' -and $_.locked -eq $true -and $_.avd_name -ceq [string]$Authority.expected_avd_name -and (Get-ET21CanonicalPath ([string]$_.avd_path)) -ieq (Get-ET21CanonicalPath ([string]$Authority.expected_avd_path)) })
     if ($inventory.ok -ne $true -or $inventory.data.reservation_error -or $matches.Count -ne 1) { throw 'Production observer did not authenticate exact active selected-pair ownership.' }
     return [ordered]@{verified=$true;record=$snapshot.files['5574.lock'];process=$process;job=$job;production_inventory=$inventory}
 }
@@ -479,7 +487,7 @@ function Get-ET21ControlRuntimeObservation {
             $snapshot = Get-ET21ReservationSnapshot $root
             Assert-ET21CompleteNamespaceSnapshot $snapshot
             $record = $snapshot.files['5574.lock'].record
-            if ($record.state -cne 'VERIFIED_ACTIVE' -or [int]$record.port -ne 5574 -or [int]$record.port + 1 -ne 5575 -or [string]$record.serial -cne 'emulator-5574' -or [string]$record.avd.name -cne [string]$Context.authority.expected_avd_name -or [IO.Path]::GetFullPath([string]$record.avd.path) -ine [IO.Path]::GetFullPath([string]$Context.authority.expected_avd_path)) { throw 'Production selected-pair record does not identify the exact active CONTROL AVD and serial.' }
+            if ($record.state -cne 'VERIFIED_ACTIVE' -or [int]$record.port -ne 5574 -or [int]$record.port + 1 -ne 5575 -or [string]$record.serial -cne 'emulator-5574' -or [string]$record.avd.name -cne [string]$Context.authority.expected_avd_name -or (Get-ET21CanonicalPath ([string]$record.avd.path)) -ine (Get-ET21CanonicalPath ([string]$Context.authority.expected_avd_path))) { throw 'Production selected-pair record does not identify the exact active CONTROL AVD and serial.' }
             $job = $record.windows_job
             if (-not $job -or [string]$job.generation -notmatch '^[0-9a-f]{32}$' -or [uint32]$job.process_id -eq 0 -or [uint64]$job.process_creation_ticks -eq 0) { throw 'Active CONTROL record lacks exact process and Job identity.' }
             $process = Get-ET21NativeProcessObservation ([uint32]$job.process_id) ([string]$job.generation) ([uint64]$job.process_creation_ticks)
@@ -489,7 +497,7 @@ function Get-ET21ControlRuntimeObservation {
             if ($deviceResult.ExitCode -ne 0) { throw 'Packaged production devices inventory failed after start.' }
             $inventory = $deviceResult.Output | ConvertFrom-Json -ErrorAction Stop
     if ($inventory.ok -ne $true -or $inventory.data.reservation_error -or @($inventory.data.targets | Where-Object { $_.serial -ceq 'emulator-5574' -and $_.identity -ceq 'emulator' }).Count -ne 1) { throw 'Production inventory does not prove the exact selected emulator target.' }
-            if (@($inventory.data.reservations | Where-Object { [int]$_.console_port -eq 5574 -and [int]$_.adb_port -eq 5575 -and $_.state -ceq 'verified-active' -and $_.locked -eq $true -and $_.avd_name -ceq [string]$Context.authority.expected_avd_name -and [IO.Path]::GetFullPath([string]$_.avd_path) -ieq [IO.Path]::GetFullPath([string]$Context.authority.expected_avd_path) }).Count -ne 1) { throw 'Production reservation observer does not prove the exact locked active 5574/5575 AVD pair.' }
+            if (@($inventory.data.reservations | Where-Object { [int]$_.console_port -eq 5574 -and [int]$_.adb_port -eq 5575 -and $_.state -ceq 'verified-active' -and $_.locked -eq $true -and $_.avd_name -ceq [string]$Context.authority.expected_avd_name -and (Get-ET21CanonicalPath ([string]$_.avd_path)) -ieq (Get-ET21CanonicalPath ([string]$Context.authority.expected_avd_path)) }).Count -ne 1) { throw 'Production reservation observer does not prove the exact locked active 5574/5575 AVD pair.' }
             $memberList = Get-ET21NativeJobProcesses ([string]$job.generation)
             if (-not $memberList.ok -or [string]$memberList.generation -cne [string]$job.generation -or [uint32]$memberList.active_processes -ne [uint32]$process.active_processes) { throw 'Could not enumerate a stable complete selected Job process list.' }
             $memberPids = @($memberList.process_ids | ForEach-Object { [uint32]$_ })
@@ -539,7 +547,7 @@ function Get-ET21ControlRuntimeObservation {
             $inventoryResult = & $Context.command_runner $Context.executable @('devices','--json') (Join-Path $script:Et21ObserverEvidenceRoot 'control-devices-after-stop.json') 30 @{EMUTRIM_HOME=$Context.managed_root} $false
             if ($inventoryResult.ExitCode -ne 0) { throw 'Production reservation observer failed after authenticated stop.' }
             $inventory = $inventoryResult.Output | ConvertFrom-Json -ErrorAction Stop
-            $retired = @($inventory.data.reservations | Where-Object { [int]$_.console_port -eq 5574 -and [int]$_.adb_port -eq 5575 -and $_.state -ceq 'retired' -and $_.locked -eq $false -and $_.avd_name -ceq [string]$Context.authority.expected_avd_name -and [IO.Path]::GetFullPath([string]$_.avd_path) -ieq [IO.Path]::GetFullPath([string]$Context.authority.expected_avd_path) })
+            $retired = @($inventory.data.reservations | Where-Object { [int]$_.console_port -eq 5574 -and [int]$_.adb_port -eq 5575 -and $_.state -ceq 'retired' -and $_.locked -eq $false -and $_.avd_name -ceq [string]$Context.authority.expected_avd_name -and (Get-ET21CanonicalPath ([string]$_.avd_path)) -ieq (Get-ET21CanonicalPath ([string]$Context.authority.expected_avd_path)) })
             if ($inventory.ok -ne $true -or $inventory.data.reservation_error -or $retired.Count -ne 1) { throw 'Production inventory does not confirm the exact unlocked RETIRED selected pair.' }
             $consoleClean = Test-ET21TcpPortQuiescent 5574
             $adbPortClean = Test-ET21TcpPortQuiescent 5575
@@ -629,7 +637,7 @@ function Assert-ET21PairAuthority {
     if ($Snapshot.files[$RecordName].sha256 -cne [string]$Config.expected_record_sha256 -or $Snapshot.files[$RecordName].file_identity -cne ($Config.expected_file_identity | ConvertTo-Json -Compress)) { throw 'Reservation record identity/hash mismatch.' }
     $record = $Snapshot.files[$RecordName].record
     if ($record.state -cne 'RETIRED' -or [int]$record.port -ne 5574 -or [int]$record.port + 1 -ne 5575) { throw 'Approved pair record is not the exact RETIRED 5574/5575 authority.' }
-    if ([string]$record.avd.name -cne [string]$Config.expected_avd_name -or [IO.Path]::GetFullPath([string]$record.avd.path) -ine [IO.Path]::GetFullPath([string]$Config.expected_avd_path)) { throw 'Approved pair record does not bind the exact authorized AVD identity.' }
+    if ([string]$record.avd.name -cne [string]$Config.expected_avd_name -or (Get-ET21CanonicalPath ([string]$record.avd.path)) -ine (Get-ET21CanonicalPath ([string]$Config.expected_avd_path))) { throw 'Approved pair record does not bind the exact authorized AVD identity.' }
     $job = $record.windows_job
     if (-not $job -or [string]$job.generation -notmatch '^[0-9a-fA-F]{32}$' -or [uint32]$job.process_id -eq 0 -or [uint64]$job.process_creation_ticks -eq 0) { throw 'Approved RETIRED pair lacks its complete prior Windows Job identity.' }
 }
@@ -834,7 +842,7 @@ function Assert-ET21RetiredPairInventory {
     if (@($Inventory.data.targets).Count -ne 0) { throw 'Production inventory contains an active, physical, or ambiguous ADB target.' }
     $avd = Assert-ET21ManagedControlAvd $Inventory $Authority $ManagedRoot
     if ($avd.state -cne 'stopped') { throw 'Exact authority-bound managed AVD is not stopped.' }
-    $selected = @($Inventory.data.reservations | Where-Object { [int]$_.console_port -eq 5574 -and [int]$_.adb_port -eq 5575 -and $_.state -ceq 'retired' -and $_.locked -eq $false -and $_.avd_name -ceq [string]$Authority.expected_avd_name -and [IO.Path]::GetFullPath([string]$_.avd_path) -ieq [IO.Path]::GetFullPath([string]$Authority.expected_avd_path) })
+    $selected = @($Inventory.data.reservations | Where-Object { [int]$_.console_port -eq 5574 -and [int]$_.adb_port -eq 5575 -and $_.state -ceq 'retired' -and $_.locked -eq $false -and $_.avd_name -ceq [string]$Authority.expected_avd_name -and (Get-ET21CanonicalPath ([string]$_.avd_path)) -ieq (Get-ET21CanonicalPath ([string]$Authority.expected_avd_path)) })
     if ($selected.Count -ne 1) { throw 'Production inventory does not prove the exact unlocked RETIRED 5574/5575 AVD pair.' }
     return [ordered]@{avd=$avd;reservation=$selected[0];active_targets=@($Inventory.data.targets)}
 }
@@ -846,7 +854,7 @@ function Assert-ET21ManagedControlAvd {
         $_.name -ceq [string]$Authority.expected_avd_name -and
         $_.origin -ceq 'managed' -and
         $_.config_path -and
-        [IO.Path]::GetFullPath([IO.Path]::GetDirectoryName([string]$_.config_path)) -ieq [IO.Path]::GetFullPath([string]$Authority.expected_avd_path)
+        (Get-ET21CanonicalPath ([IO.Path]::GetDirectoryName([string]$_.config_path))) -ieq (Get-ET21CanonicalPath ([string]$Authority.expected_avd_path))
     })
     if ($matches.Count -ne 1) { throw 'Managed-root inventory does not prove one exact CONTROL AVD identity and path.' }
     return $matches[0]
