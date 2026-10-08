@@ -66,6 +66,11 @@ try {
     Assert-ET21Test 'wrong executable path rejected' { $bad=$baseline | Select-Object *; $bad.executable_path='C:\synthetic\emulator.exe'; Assert-ET21Throws { Assert-ET21Baseline $bad } 'baseline' }
     Assert-ET21Test 'wrong managed SDK identity rejected' { $bad=$baseline | Select-Object *; $bad.managed_sdk_path='C:\synthetic\sdk'; Assert-ET21Throws { Assert-ET21Baseline $bad } 'baseline' }
     Assert-ET21Test 'caller supplied arbitrary owner approval rejected' { $bad=$auth | Select-Object *; $bad.owner_authorization_id='caller-invented-approval'; Assert-ET21Throws { Assert-ET21ControlPlan $plan $bad } 'Owner authorization' }
+    $avdRoot='C:\synthetic\.emutrim-testlab';$avdPath=Join-Path $avdRoot 'managed\avd\ControlAvd.avd'
+    $avdAuthority=[pscustomobject]@{expected_avd_name='ControlAvd';expected_avd_path=$avdPath}
+    $avdInventory=[pscustomobject]@{data=[pscustomobject]@{testlab_root=$avdRoot;testlab_avds=@([pscustomobject]@{name='ControlAvd';origin='managed';state='unknown';config_path=(Join-Path $avdPath 'config.ini')})}}
+    Assert-ET21Test 'exact managed-root AVD identity accepted despite unknown inventory state' { $selected=Assert-ET21ManagedControlAvd $avdInventory $avdAuthority $avdRoot; if($selected.name -cne 'ControlAvd'){throw 'Wrong managed AVD selected.'} }
+    Assert-ET21Test 'wrong managed-root AVD identity rejected' { $bad=$avdInventory|Select-Object *;$bad.data=[pscustomobject]@{testlab_root='C:\synthetic\other';testlab_avds=$avdInventory.data.testlab_avds};Assert-ET21Throws { Assert-ET21ManagedControlAvd $bad $avdAuthority $avdRoot } 'managed root' }
     Assert-ET21Test 'unexpected scenario rejected' { $bad=$plan | Select-Object *; $bad.scenarios=@([pscustomobject]@{id='RESET';launches=1;dependencies=@()}); Assert-ET21Throws { Assert-ET21ControlPlan $bad $auth } 'exact one-launch' }
     Assert-ET21Test 'wrong launch budget rejected' { $bad=$auth | Select-Object *; $bad.launch_count=2; Assert-ET21Throws { Assert-ET21ControlPlan $plan $bad } 'launch_count=1' }
     Assert-ET21Test 'complete executor requires affirmative owner authorization' {

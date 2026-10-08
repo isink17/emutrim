@@ -113,14 +113,14 @@ function Get-ET21ManagedRootFromOutput([string] $Output) {
 }
 
 function Invoke-ET21RecordedCommand {
-    param([scriptblock] $Runner, [string] $File, [string[]] $CommandArguments, [string] $LogPath, [int] $TimeoutSeconds, $Environment, [bool] $Lifecycle)
+    param($CommandEvidence, [scriptblock] $Runner, [string] $File, [string[]] $CommandArguments, [string] $LogPath, [int] $TimeoutSeconds, $Environment, [bool] $Lifecycle)
     $started = [DateTime]::UtcNow
     try {
         $result = & $Runner $File $CommandArguments $LogPath $TimeoutSeconds $Environment $Lifecycle
-        $script:Et21ScenarioCommands.Add([ordered]@{executable=$File;arguments=@($CommandArguments);log=$LogPath;timeout_seconds=$TimeoutSeconds;lifecycle=$Lifecycle;started_utc=$started.ToString('o');finished_utc=[DateTime]::UtcNow.ToString('o');exit_code=$result.ExitCode;pid=$result.Pid;creation_ticks=$result.CreationTicks;duration_ms=$result.DurationMs})
+        $CommandEvidence.Add([ordered]@{executable=$File;arguments=@($CommandArguments);log=$LogPath;timeout_seconds=$TimeoutSeconds;lifecycle=$Lifecycle;started_utc=$started.ToString('o');finished_utc=[DateTime]::UtcNow.ToString('o');exit_code=$result.ExitCode;pid=$result.Pid;creation_ticks=$result.CreationTicks;duration_ms=$result.DurationMs})
         return $result
     } catch {
-        $script:Et21ScenarioCommands.Add([ordered]@{executable=$File;arguments=@($CommandArguments);log=$LogPath;timeout_seconds=$TimeoutSeconds;lifecycle=$Lifecycle;started_utc=$started.ToString('o');finished_utc=[DateTime]::UtcNow.ToString('o');exit_code=$null;error=$_.Exception.Message})
+        $CommandEvidence.Add([ordered]@{executable=$File;arguments=@($CommandArguments);log=$LogPath;timeout_seconds=$TimeoutSeconds;lifecycle=$Lifecycle;started_utc=$started.ToString('o');finished_utc=[DateTime]::UtcNow.ToString('o');exit_code=$null;error=$_.Exception.Message})
         throw
     }
 }
@@ -591,6 +591,19 @@ function Assert-ET21Baseline {
     if (-not $approved) { throw 'CONTROL baseline is not the exact owner-approved provisional Emulator 37.2.12.0 build 16428233 executable and managed SDK.' }
 }
 
+function Assert-ET21ManagedControlAvd {
+    param($Inventory, $Authority, [string] $ManagedRoot)
+    if ([IO.Path]::GetFullPath([string]$Inventory.data.testlab_root) -ine [IO.Path]::GetFullPath($ManagedRoot)) { throw 'Production inventory does not bind the authorized managed root.' }
+    $matches = @($Inventory.data.testlab_avds | Where-Object {
+        $_.name -ceq [string]$Authority.expected_avd_name -and
+        $_.origin -ceq 'managed' -and
+        $_.config_path -and
+        [IO.Path]::GetFullPath([IO.Path]::GetDirectoryName([string]$_.config_path)) -ieq [IO.Path]::GetFullPath([string]$Authority.expected_avd_path)
+    })
+    if ($matches.Count -ne 1) { throw 'Managed-root inventory does not prove one exact CONTROL AVD identity and path.' }
+    return $matches[0]
+}
+
 function Assert-ET21ControlPlan {
     param($Plan, $Auth)
     if ($Auth.approved -ne $true -or [string]::IsNullOrWhiteSpace([string]$Auth.authorization_id)) { throw 'Runtime authorization is missing or refused.' }
@@ -844,7 +857,9 @@ function Invoke-ET21ControlScenario {
     $rawCommandRunner = if ($script:Et21CommandRunner) { $script:Et21CommandRunner } else {
         { param($file,$commandArgs,$log,$timeout,$environment,$lifecycle) Invoke-ET21Native $file $commandArgs $log $timeout $null $environment -Lifecycle:$lifecycle }
     }
-    $commandRunner = { param($file,$commandArgs,$log,$timeout,$environment,$lifecycle) Invoke-ET21RecordedCommand $rawCommandRunner $file $commandArgs $log $timeout $environment $lifecycle }.GetNewClosure()
+    $commandEvidence = $script:Et21ScenarioCommands
+    $recordedCommandInvoker = ${function:Invoke-ET21RecordedCommand}
+    $commandRunner = { param($file,$commandArgs,$log,$timeout,$environment,$lifecycle) & $recordedCommandInvoker $commandEvidence $rawCommandRunner $file $commandArgs $log $timeout $environment $lifecycle }.GetNewClosure()
     $script:Et21EvidenceCommandRunner = $commandRunner
     $observers = if ($script:Et21TestMode -and $global:Et21TestRuntimeObserver) { $global:Et21TestRuntimeObserver } elseif ($script:Et21RuntimeObserver) { $script:Et21RuntimeObserver } else { $null }
     $recordName = '5574.lock'
@@ -880,8 +895,7 @@ function Invoke-ET21ControlScenario {
         $inventoryEnvelope = $productionInventory.Output | ConvertFrom-Json -ErrorAction Stop
         if ($inventoryEnvelope.ok -ne $true -or $inventoryEnvelope.data.reservation_error) { throw 'Production observer rejected reservation namespace or registered file identity.' }
         if (@($inventoryEnvelope.data.targets).Count -ne 0) { throw 'Production inventory contains active or unresolved ADB targets.' }
-        $matches = @($inventoryEnvelope.data.avds | Where-Object { $_.name -ceq [string]$Authority.expected_avd_name -and $_.ownership -ceq 'managed' -and $_.state -ceq 'stopped' -and $_.config_path -and [IO.Path]::GetFullPath([IO.Path]::GetDirectoryName([string]$_.config_path)) -ieq [IO.Path]::GetFullPath([string]$Authority.expected_avd_path) })
-        if ($matches.Count -ne 1) { throw 'Production AVD inventory does not prove the exact managed stopped CONTROL AVD path.' }
+        $selectedAvd = Assert-ET21ManagedControlAvd $inventoryEnvelope $Authority $ManagedRoot
         $selectedReservation = @($inventoryEnvelope.data.reservations | Where-Object { [int]$_.console_port -eq 5574 -and [int]$_.adb_port -eq 5575 -and $_.state -ceq 'retired' -and $_.locked -eq $false -and $_.avd_name -ceq [string]$Authority.expected_avd_name -and [IO.Path]::GetFullPath([string]$_.avd_path) -ieq [IO.Path]::GetFullPath([string]$Authority.expected_avd_path) })
         if ($selectedReservation.Count -ne 1) { throw 'Production observer does not prove the exact unlocked RETIRED 5574/5575 AVD pair.' }
         $verifiedSnapshot = Get-ET21ReservationSnapshot (Join-Path (Get-ET21KnownFolderLocalAppData) 'EmuTrim\reservations-v1')
@@ -890,7 +904,7 @@ function Invoke-ET21ControlScenario {
         Assert-ET21PairAuthority $Authority $verifiedSnapshot '5574.lock'
         $Before = $verifiedSnapshot
     }
-    $script:Et21ScenarioHostChecks = [ordered]@{baseline_executable_path=$baselineExe;baseline_executable_sha256=$runtimeEmulatorHash;baseline_version=$baselineVersion.Output.Trim();baseline_version_exit_code=$baselineVersion.ExitCode;whpx_command=@($baselineExe,'-accel-check');whpx_exit_code=$accel.ExitCode;whpx_output=$accel.Output.Trim();managed_sdk_path=$managedSdk;managed_adb_path=$adb;managed_adb_sha256=(Get-ET21Hash $adb);managed_adb_version=$adbVersion.Output.Trim();managed_adb_version_exit_code=$adbVersion.ExitCode;adb_inventory=$adbInventory.Output;adb_inventory_exit_code=$adbInventory.ExitCode;avd_doctor=$doctorJson;production_inventory_before=$inventoryEnvelope}
+    $script:Et21ScenarioHostChecks = [ordered]@{baseline_executable_path=$baselineExe;baseline_executable_sha256=$runtimeEmulatorHash;baseline_version=$baselineVersion.Output.Trim();baseline_version_exit_code=$baselineVersion.ExitCode;whpx_command=@($baselineExe,'-accel-check');whpx_exit_code=$accel.ExitCode;whpx_output=$accel.Output.Trim();managed_sdk_path=$managedSdk;managed_adb_path=$adb;managed_adb_sha256=(Get-ET21Hash $adb);managed_adb_version=$adbVersion.Output.Trim();managed_adb_version_exit_code=$adbVersion.ExitCode;adb_inventory=$adbInventory.Output;adb_inventory_exit_code=$adbInventory.ExitCode;avd_doctor=$doctorJson;selected_managed_avd=$selectedAvd;production_inventory_before=$inventoryEnvelope}
     $observer = if ($observers) { $observers } elseif ($script:Et21TestMode) { { param($phase,$context) if($phase -eq 'prestart'){$script:Et21SyntheticPreflight}elseif($phase -eq 'started'){$script:Et21SyntheticRuntime}elseif($phase -eq 'negative-control'){$script:Et21SyntheticNegativeControl}else{$script:Et21SyntheticPostflight} }.GetNewClosure() } else { { param($phase,$context) Get-ET21ControlRuntimeObservation $phase $context }.GetNewClosure() }
     $pre = & $observer 'prestart' ([pscustomobject]@{ authority=$Authority; before=$Before; baseline=$Auth.baseline_identity; adb=$adb; production_inventory=$inventoryEnvelope })
     $script:Et21ControlPreflight = $pre
@@ -970,7 +984,7 @@ function Invoke-ET21Acceptance {
         $script:Et21NativeObserverEvidence = Initialize-ET21NativeObserver $evidence
         $report.native_observer = $script:Et21NativeObserverEvidence
         $packageCommandRunner = if($script:Et21TestMode -and $script:Et21CommandRunner){$script:Et21CommandRunner}else{{param($file,$args,$log,$timeout,$environment,$lifecycle) Invoke-ET21Native $file $args $log $timeout $null $environment -Lifecycle:$lifecycle}}
-        $version = Invoke-ET21RecordedCommand $packageCommandRunner $exe @('--version') (Join-Path $evidence 'package-version.log') 30 @{} $false
+        $version = Invoke-ET21RecordedCommand $script:Et21ScenarioCommands $packageCommandRunner $exe @('--version') (Join-Path $evidence 'package-version.log') 30 @{} $false
         if ($version.ExitCode -ne 0 -or $version.Output -notmatch '^emutrim 0\.7\.0(\s|$)') { throw "Extracted package is not the expected provisional 0.7.0 package: exit=$($version.ExitCode) output=[$($version.Output)]" }
         $report.package_version = '0.7.0 PROVISIONAL_DEVELOPMENT_PACKAGE; not v1.0 release candidate'
         $sourceSha = $auth.source_sha
@@ -1002,7 +1016,7 @@ function Invoke-ET21Acceptance {
         $script:Et21AcceptanceInitialSnapshot = $before
         Assert-ET21CompleteNamespaceSnapshot $before
         Assert-ET21PairAuthority $authority $before '5574.lock'
-        $managedResult = Invoke-ET21RecordedCommand $packageCommandRunner $exe @('managed','root') (Join-Path $evidence 'managed-root.log') 30 @{EMUTRIM_HOME=[string]$auth.managed_root} $false
+        $managedResult = Invoke-ET21RecordedCommand $script:Et21ScenarioCommands $packageCommandRunner $exe @('managed','root') (Join-Path $evidence 'managed-root.log') 30 @{EMUTRIM_HOME=[string]$auth.managed_root} $false
         if ($managedResult.ExitCode -ne 0) { throw 'Packaged CLI could not resolve authorized managed root.' }
         $managedRoot = Get-ET21ManagedRootFromOutput $managedResult.Output
         if ([IO.Path]::GetFullPath($managedRoot) -ine [IO.Path]::GetFullPath([string]$auth.managed_root)) { throw 'Packaged managed root differs from authorized managed root.' }
