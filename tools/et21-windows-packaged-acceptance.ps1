@@ -366,6 +366,10 @@ function Get-ET21NativeJobObservation([string] $Generation) { Invoke-ET21NativeO
 function Get-ET21NativeJobProcesses([string] $Generation) { Invoke-ET21NativeObserver @('job-processes',$Generation) }
 function Get-ET21NativePairLockObservation([string] $Path) { Invoke-ET21NativeObserver @('pair-lock',[IO.Path]::GetFullPath($Path)) }
 
+function Test-ET21PairLockState($Observation, [bool] $ExpectedLocked) {
+    return ($Observation.ok -is [bool] -and $Observation.ok -eq $true -and $Observation.locked -is [bool] -and $Observation.locked -eq $ExpectedLocked)
+}
+
 function Get-ET21ExactActiveControlOwnership {
     param([string] $Executable, [string] $ManagedRoot, $Authority, $ExpectedRuntime, [scriptblock] $CommandRunner, [string] $EvidenceRoot)
     $snapshot=Get-ET21ReservationSnapshot (Join-Path (Get-ET21KnownFolderLocalAppData) 'EmuTrim\reservations-v1')
@@ -418,7 +422,7 @@ function Get-ET21ControlPrestartObservation {
         $recordPath = Join-Path $Context.before.root '5574.lock'
         $lock = Get-ET21NativePairLockObservation $recordPath
         $result.selected_pair_locked = $lock.locked
-        if ($lock.locked -ne $false) { throw 'Selected 5574 reservation pair is locked or lock state is unknown.' }
+        if (-not (Test-ET21PairLockState $lock $false)) { throw 'Selected 5574 reservation pair is locked or lock state is unknown.' }
 
         $oldRecord = $Context.before.files['5574.lock'].record
         $priorProcess = Get-ET21NativeProcessObservation ([uint32]$oldRecord.windows_job.process_id) ([string]$oldRecord.windows_job.generation) ([uint64]$oldRecord.windows_job.process_creation_ticks)
@@ -497,7 +501,8 @@ function Get-ET21ControlRuntimeObservation {
             if ($deviceResult.ExitCode -ne 0) { throw 'Packaged production devices inventory failed after start.' }
             $inventory = $deviceResult.Output | ConvertFrom-Json -ErrorAction Stop
     if ($inventory.ok -ne $true -or $inventory.data.reservation_error -or @($inventory.data.targets | Where-Object { $_.serial -ceq 'emulator-5574' -and $_.identity -ceq 'emulator' }).Count -ne 1) { throw 'Production inventory does not prove the exact selected emulator target.' }
-            if (@($inventory.data.reservations | Where-Object { [int]$_.console_port -eq 5574 -and [int]$_.adb_port -eq 5575 -and $_.state -ceq 'verified-active' -and $_.locked -eq $true -and $_.avd_name -ceq [string]$Context.authority.expected_avd_name -and (Get-ET21CanonicalPath ([string]$_.avd_path)) -ieq (Get-ET21CanonicalPath ([string]$Context.authority.expected_avd_path)) }).Count -ne 1) { throw 'Production reservation observer does not prove the exact locked active 5574/5575 AVD pair.' }
+            if (@($inventory.data.reservations | Where-Object { [int]$_.console_port -eq 5574 -and [int]$_.adb_port -eq 5575 -and $_.state -ceq 'verified-active' -and $_.avd_name -ceq [string]$Context.authority.expected_avd_name -and (Get-ET21CanonicalPath ([string]$_.avd_path)) -ieq (Get-ET21CanonicalPath ([string]$Context.authority.expected_avd_path)) }).Count -ne 1) { throw 'Production reservation observer does not prove the exact active 5574/5575 AVD pair.' }
+            if (-not (Test-ET21PairLockState $lock $true)) { throw 'Native selected-pair lock observation did not prove the active pair is held.' }
             $memberList = Get-ET21NativeJobProcesses ([string]$job.generation)
             if (-not $memberList.ok -or [string]$memberList.generation -cne [string]$job.generation -or [uint32]$memberList.active_processes -ne [uint32]$process.active_processes) { throw 'Could not enumerate a stable complete selected Job process list.' }
             $memberPids = @($memberList.process_ids | ForEach-Object { [uint32]$_ })
@@ -547,13 +552,14 @@ function Get-ET21ControlRuntimeObservation {
             $inventoryResult = & $Context.command_runner $Context.executable @('devices','--json') (Join-Path $script:Et21ObserverEvidenceRoot 'control-devices-after-stop.json') 30 @{EMUTRIM_HOME=$Context.managed_root} $false
             if ($inventoryResult.ExitCode -ne 0) { throw 'Production reservation observer failed after authenticated stop.' }
             $inventory = $inventoryResult.Output | ConvertFrom-Json -ErrorAction Stop
-            $retired = @($inventory.data.reservations | Where-Object { [int]$_.console_port -eq 5574 -and [int]$_.adb_port -eq 5575 -and $_.state -ceq 'retired' -and $_.locked -eq $false -and $_.avd_name -ceq [string]$Context.authority.expected_avd_name -and (Get-ET21CanonicalPath ([string]$_.avd_path)) -ieq (Get-ET21CanonicalPath ([string]$Context.authority.expected_avd_path)) })
+            $retired = @($inventory.data.reservations | Where-Object { [int]$_.console_port -eq 5574 -and [int]$_.adb_port -eq 5575 -and $_.state -ceq 'retired' -and $_.avd_name -ceq [string]$Context.authority.expected_avd_name -and (Get-ET21CanonicalPath ([string]$_.avd_path)) -ieq (Get-ET21CanonicalPath ([string]$Context.authority.expected_avd_path)) })
             if ($inventory.ok -ne $true -or $inventory.data.reservation_error -or $retired.Count -ne 1) { throw 'Production inventory does not confirm the exact unlocked RETIRED selected pair.' }
             $consoleClean = Test-ET21TcpPortQuiescent 5574
             $adbPortClean = Test-ET21TcpPortQuiescent 5575
             $unrelated = $Context.preflight.unrelated_process_survival_identity
             $unrelatedAfter = Get-ET21NativeProcessObservation ([uint32]$unrelated.pid) '' ([uint64]$unrelated.creation_ticks)
-            $pairUnlocked = -not (Get-ET21NativePairLockObservation $recordPath).locked
+            $lockAfterStop = Get-ET21NativePairLockObservation $recordPath
+            $pairUnlocked = Test-ET21PairLockState $lockAfterStop $false
             return [ordered]@{ready=($processClean -and $jobClean -and $adbClean -and $consoleClean -and $adbPortClean -and $pairUnlocked -and $unrelatedAfter.state -eq 'running');owned_processes_terminated=$processClean;process_observation=$process;owned_process_observations=$ownedProcessProof;job_active_processes=$job.active_processes;job_absent=$job.job_absent;job_observation=$job;console_quiescent=$consoleClean;adb_quiescent=$adbClean;adb_port_quiescent=$adbPortClean;ports_quiescent=($consoleClean -and $adbPortClean);pair_lock_unlocked=$pairUnlocked;reservation_state=$record.state;final_record=$snapshot.files['5574.lock'];production_inventory=$inventory;nonselected_reservations_unchanged=$true;unrelated_process_survived=($unrelatedAfter.state -eq 'running');unrelated_process_observation=$unrelatedAfter}
         }
         default { throw "Unknown CONTROL observer phase: $Phase" }
@@ -842,8 +848,8 @@ function Assert-ET21RetiredPairInventory {
     if (@($Inventory.data.targets).Count -ne 0) { throw 'Production inventory contains an active, physical, or ambiguous ADB target.' }
     $avd = Assert-ET21ManagedControlAvd $Inventory $Authority $ManagedRoot
     if ($avd.state -cne 'stopped') { throw 'Exact authority-bound managed AVD is not stopped.' }
-    $selected = @($Inventory.data.reservations | Where-Object { [int]$_.console_port -eq 5574 -and [int]$_.adb_port -eq 5575 -and $_.state -ceq 'retired' -and $_.locked -eq $false -and $_.avd_name -ceq [string]$Authority.expected_avd_name -and (Get-ET21CanonicalPath ([string]$_.avd_path)) -ieq (Get-ET21CanonicalPath ([string]$Authority.expected_avd_path)) })
-    if ($selected.Count -ne 1) { throw 'Production inventory does not prove the exact unlocked RETIRED 5574/5575 AVD pair.' }
+    $selected = @($Inventory.data.reservations | Where-Object { [int]$_.console_port -eq 5574 -and [int]$_.adb_port -eq 5575 -and $_.state -ceq 'retired' -and $_.avd_name -ceq [string]$Authority.expected_avd_name -and (Get-ET21CanonicalPath ([string]$_.avd_path)) -ieq (Get-ET21CanonicalPath ([string]$Authority.expected_avd_path)) })
+    if ($selected.Count -ne 1) { throw 'Production inventory does not prove the exact RETIRED 5574/5575 AVD pair.' }
     return [ordered]@{avd=$avd;reservation=$selected[0];active_targets=@($Inventory.data.targets)}
 }
 
