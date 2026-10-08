@@ -5,6 +5,9 @@
 #include <stdlib.h>
 #include <wchar.h>
 
+// ponytail: 4096 Job members; fail closed and raise only if observed topology reaches the cap.
+#define ET21_MAX_JOB_PROCESS_IDS 4096u
+
 static int invalid(void) { fwprintf(stderr, L"invalid arguments\n"); return 2; }
 static int parse_u64(const wchar_t *text, uint64_t *value) {
     wchar_t *end = NULL;
@@ -45,6 +48,44 @@ static int job_fields(const wchar_t *generation, HANDLE process, int *member, DW
         printf("{\"ok\":false,\"stage\":\"IsProcessInJob\",\"win32_error\":%lu}\n", error); return 0;
     }
     CloseHandle(job); return 1;
+}
+static JOBOBJECT_BASIC_PROCESS_ID_LIST *query_job_process_ids(HANDLE job, DWORD expected_active, DWORD *count) {
+    const size_t bytes = sizeof(JOBOBJECT_BASIC_PROCESS_ID_LIST) +
+        (ET21_MAX_JOB_PROCESS_IDS - 1u) * sizeof(ULONG_PTR);
+    JOBOBJECT_BASIC_PROCESS_ID_LIST *ids = (JOBOBJECT_BASIC_PROCESS_ID_LIST *)calloc(1, bytes);
+    if (!ids) { SetLastError(ERROR_NOT_ENOUGH_MEMORY); return NULL; }
+    if (!QueryInformationJobObject(job, JobObjectBasicProcessIdList, ids, (DWORD)bytes, NULL)) {
+        DWORD error = GetLastError(); free(ids); SetLastError(error); return NULL;
+    }
+    if (ids->NumberOfAssignedProcesses != expected_active ||
+        ids->NumberOfProcessIdsInList != expected_active ||
+        ids->NumberOfProcessIdsInList > ET21_MAX_JOB_PROCESS_IDS) {
+        free(ids); SetLastError(ERROR_RETRY); return NULL;
+    }
+    *count = ids->NumberOfProcessIdsInList;
+    return ids;
+}
+static int job_processes(const wchar_t *generation) {
+    HANDLE job = open_job(generation);
+    if (!job) {
+        printf("{\"ok\":false,\"stage\":\"OpenJobObject\",\"win32_error\":%lu}\n", GetLastError());
+        return 0;
+    }
+    JOBOBJECT_BASIC_ACCOUNTING_INFORMATION accounting;
+    if (!QueryInformationJobObject(job, JobObjectBasicAccountingInformation, &accounting, sizeof(accounting), NULL)) {
+        DWORD error = GetLastError(); CloseHandle(job);
+        printf("{\"ok\":false,\"stage\":\"QueryInformationJobObject\",\"win32_error\":%lu}\n", error); return 0;
+    }
+    DWORD count = 0;
+    JOBOBJECT_BASIC_PROCESS_ID_LIST *ids = query_job_process_ids(job, accounting.ActiveProcesses, &count);
+    if (!ids) {
+        DWORD error = GetLastError(); CloseHandle(job);
+        printf("{\"ok\":false,\"stage\":\"JobObjectBasicProcessIdList\",\"win32_error\":%lu}\n", error); return 0;
+    }
+    printf("{\"ok\":true,\"generation\":\"%ls\",\"active_processes\":%lu,\"process_ids\":[", generation, accounting.ActiveProcesses);
+    for (DWORD i = 0; i < count; i++) printf("%s%llu", i ? "," : "", (unsigned long long)ids->ProcessIdList[i]);
+    puts("]}");
+    free(ids); CloseHandle(job); return 0;
 }
 static int process_observation(DWORD pid, uint64_t expected, const wchar_t *generation) {
     HANDLE process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE, FALSE, pid);
@@ -91,6 +132,12 @@ static int job_smoke(const wchar_t *generation) {
     SetLastError(ERROR_SUCCESS);
     HANDLE job = CreateJobObjectW(NULL, job_name);
     if (!job || GetLastError() == ERROR_ALREADY_EXISTS) { if (job) CloseHandle(job); puts("{\"ok\":false,\"stage\":\"CreateJobObjectW\"}"); return 0; }
+    JOBOBJECT_EXTENDED_LIMIT_INFORMATION limits = {0};
+    limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+    if (!SetInformationJobObject(job, JobObjectExtendedLimitInformation, &limits, sizeof(limits))) {
+        DWORD error = GetLastError(); CloseHandle(job);
+        printf("{\"ok\":false,\"stage\":\"SetInformationJobObject\",\"win32_error\":%lu}\n", error); return 0;
+    }
     wchar_t system_dir[MAX_PATH]; UINT length = GetSystemDirectoryW(system_dir, _countof(system_dir));
     if (!length || length >= _countof(system_dir) || swprintf_s(command, _countof(command), L"\"%ls\\cmd.exe\" /d /c ping -n 30 127.0.0.1 > nul", system_dir) < 0) { CloseHandle(job); return invalid(); }
     STARTUPINFOW startup = {0}; startup.cb = sizeof(startup); PROCESS_INFORMATION child = {0};
@@ -111,10 +158,29 @@ static int job_smoke(const wchar_t *generation) {
         TerminateJobObject(job, 4); WaitForSingleObject(child.hProcess, 5000); CloseHandle(child.hThread); CloseHandle(child.hProcess); CloseHandle(job);
         puts("{\"ok\":false,\"stage\":\"job-membership-smoke\"}"); return 0;
     }
+    DWORD process_count = 0;
+    JOBOBJECT_BASIC_PROCESS_ID_LIST *process_ids = query_job_process_ids(job, active, &process_count);
+    int child_listed = 0;
+    DWORD process_list_error = 0;
+    if (process_ids) {
+        for (DWORD i = 0; i < process_count; i++) if (process_ids->ProcessIdList[i] == child.dwProcessId) child_listed = 1;
+        free(process_ids);
+        if (!child_listed) process_list_error = ERROR_INVALID_DATA;
+    } else process_list_error = GetLastError();
+    if (!child_listed) {
+        BOOL terminated = TerminateJobObject(job, 5);
+        DWORD termination_error = terminated ? 0 : GetLastError();
+        DWORD wait_result = WaitForSingleObject(child.hProcess, 5000);
+        CloseHandle(child.hThread); CloseHandle(child.hProcess); CloseHandle(job);
+        printf("{\"ok\":false,\"stage\":\"job-process-list-smoke\",\"win32_error\":%lu,\"job_termination_ok\":%s,\"job_termination_error\":%lu,\"child_wait_result\":%lu}\n", process_list_error, terminated ? "true" : "false", termination_error, wait_result); return 0;
+    }
     DWORD before = active;
-    if (!TerminateJobObject(job, 0) || WaitForSingleObject(child.hProcess, 5000) != WAIT_OBJECT_0) {
-        DWORD error = GetLastError(); CloseHandle(child.hThread); CloseHandle(child.hProcess); CloseHandle(job);
-        printf("{\"ok\":false,\"stage\":\"TerminateJobObject\",\"win32_error\":%lu}\n", error); return 0;
+    BOOL terminated = TerminateJobObject(job, 0);
+    DWORD termination_error = terminated ? 0 : GetLastError();
+    DWORD child_wait = WaitForSingleObject(child.hProcess, 5000);
+    if (!terminated || child_wait != WAIT_OBJECT_0) {
+        CloseHandle(child.hThread); CloseHandle(child.hProcess); CloseHandle(job);
+        printf("{\"ok\":false,\"stage\":\"TerminateJobObject\",\"win32_error\":%lu,\"child_wait_result\":%lu}\n", termination_error, child_wait); return 0;
     }
     JOBOBJECT_BASIC_ACCOUNTING_INFORMATION info;
     if (!QueryInformationJobObject(job, JobObjectBasicAccountingInformation, &info, sizeof(info), NULL)) {
@@ -122,7 +188,7 @@ static int job_smoke(const wchar_t *generation) {
         printf("{\"ok\":false,\"stage\":\"QueryInformationJobObject\",\"win32_error\":%lu}\n", error); return 0;
     }
     CloseHandle(child.hThread); CloseHandle(child.hProcess); CloseHandle(job);
-    printf("{\"ok\":true,\"generation\":\"%ls\",\"job_member\":true,\"active_before\":%lu,\"active_after\":%lu}\n", generation, before, (unsigned long)info.ActiveProcesses); return 0;
+    printf("{\"ok\":true,\"generation\":\"%ls\",\"job_member\":true,\"active_before\":%lu,\"active_after\":%lu,\"process_count\":%lu,\"child_process_listed\":true}\n", generation, before, (unsigned long)info.ActiveProcesses, process_count); return 0;
 }
 static int pair_lock_observation(const wchar_t *path) {
     HANDLE file = CreateFileW(path, GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, NULL);
@@ -143,6 +209,7 @@ int wmain(int argc, wchar_t **argv) {
         return process_observation((DWORD)pid, expected, argc == 5 ? argv[4] : NULL);
     }
     if (argc == 3 && _wcsicmp(argv[1], L"job") == 0 && valid_generation(argv[2])) return job_observation(argv[2]);
+    if (argc == 3 && _wcsicmp(argv[1], L"job-processes") == 0 && valid_generation(argv[2])) return job_processes(argv[2]);
     if (argc == 3 && _wcsicmp(argv[1], L"job-smoke") == 0 && valid_generation(argv[2])) return job_smoke(argv[2]);
     if (argc == 3 && _wcsicmp(argv[1], L"pair-lock") == 0) return pair_lock_observation(argv[2]);
     return invalid();

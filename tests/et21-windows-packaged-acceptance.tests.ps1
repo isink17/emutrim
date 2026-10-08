@@ -110,7 +110,7 @@ try {
     $script:Et21SnapshotProvider = { $before }.GetNewClosure()
     $script:Et21SyntheticAuthorityPath = $authorityPath
     $script:Et21SyntheticPreflight = [pscustomobject]@{ready=$true;unrelated_process_survival_identity=[pscustomobject]@{pid=700;creation_ticks=7000}}
-    $script:Et21SyntheticRuntime = [pscustomobject]@{ready=$true;serial='emulator-5574';boot_complete=$true;job_generation=('b'*32);processes=@(@{pid=900;creation_ticks=1000;job_member=$true});guest_modified=$false}
+    $script:Et21SyntheticRuntime = [pscustomobject]@{ready=$true;serial='emulator-5574';boot_complete=$true;job_generation=('b'*32);active_processes=1;processes=@(@{pid=900;creation_ticks=1000;job_member=$true});guest_modified=$false}
     $script:Et21SyntheticNegativeControl = [pscustomobject]@{match=$false}
     $script:Et21SyntheticPostflight = [pscustomobject]@{ready=$true;owned_processes_terminated=$true;job_active_processes=0;job_absent=$true;console_quiescent=$true;adb_quiescent=$true;ports_quiescent=$true;reservation_state='RETIRED';unrelated_process_survived=$true}
     $syntheticPreflight=$script:Et21SyntheticPreflight; $syntheticRuntime=$script:Et21SyntheticRuntime; $syntheticNegative=$script:Et21SyntheticNegativeControl; $syntheticPostflight=$script:Et21SyntheticPostflight
@@ -167,6 +167,12 @@ try {
         $old=$global:Et21TestRuntimeObserver
         $global:Et21TestRuntimeObserver={param($phase,$context) switch($phase){'prestart'{$global:Et21SyntheticPreflight};'started'{$x=$global:Et21SyntheticRuntime | Select-Object *;$x.processes=@();$x};'negative-control'{$global:Et21SyntheticNegativeControl};'poststop'{$global:Et21SyntheticPostflight}}}
         try{$parent=Join-Path $temp 'evidence-incomplete';[IO.Directory]::CreateDirectory($parent)|Out-Null;$report=Test-ET21AcceptanceControlFlow $plan $auth $packageZip "$packageZip.sha256" $exeHash $parent;if($report.result -ne 'ET21_SYNTHETIC_EXECUTOR_FAIL' -or $report.emulator_launches -ne 1){throw "Incomplete evidence result=$($report.result), errors=$($report.errors -join '; ')"}}finally{$global:Et21TestRuntimeObserver=$old}
+    }
+    Assert-ET21Test 'started observer failure after owner identity triggers authenticated cleanup' {
+        $old=$global:Et21TestRuntimeObserver;$oldRunner=$script:Et21CommandRunner;$baseRunner=New-ET21SyntheticCommandRunner '';$calls=[pscustomobject]@{stops=0};$script:Et21CommandRunner={param($file,$arguments,$log,$timeout,$environment,$lifecycle)if($arguments[0] -ceq 'stop'){$calls.stops++};& $baseRunner $file $arguments $log $timeout $environment $lifecycle}.GetNewClosure()
+        $global:Et21TestRuntimeObserver={param($phase,$context) switch($phase){'prestart'{$global:Et21SyntheticPreflight};'started'{$script:Et21ControlRuntime=$global:Et21SyntheticRuntime;throw 'synthetic topology observer failure'};'negative-control'{$global:Et21SyntheticNegativeControl};'poststop'{$global:Et21SyntheticPostflight}}}
+        try{$parent=Join-Path $temp 'evidence-started-observer-failure';[IO.Directory]::CreateDirectory($parent)|Out-Null;$report=Test-ET21AcceptanceControlFlow $plan $auth $packageZip "$packageZip.sha256" $exeHash $parent;if($report.result -ne 'ET21_SYNTHETIC_EXECUTOR_FAIL' -or $report.emulator_launches -ne 1 -or -not $report.failure_cleanup.attempted -or $report.failure_cleanup.exit_code -ne 0 -or $calls.stops -ne 1){throw "Observer failure cleanup incomplete: result=$($report.result), cleanup=$($report.failure_cleanup | ConvertTo-Json -Compress -Depth 5), stopCount=$($calls.stops)"}}
+        finally{$global:Et21TestRuntimeObserver=$old;$script:Et21CommandRunner=$oldRunner}
     }
     Assert-ET21Test 'full executor rejects unexpected nonselected reservation mutation' {
         $old=$script:Et21SnapshotProvider;$calls=[pscustomobject]@{count=0};$stableBefore=$before

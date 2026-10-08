@@ -341,7 +341,7 @@ function Initialize-ET21NativeObserver {
     $absent=Invoke-ET21NativeObserver @('process','4294967294','0')
     if ($absent.state -cne 'absent') { throw 'Native observer did not classify absent PID.' }
     $jobSmoke=Invoke-ET21NativeObserver @('job-smoke',[guid]::NewGuid().ToString('N'))
-    if ($jobSmoke.job_member -ne $true -or [uint32]$jobSmoke.active_before -lt 1 -or [uint32]$jobSmoke.active_after -ne 0) { throw 'Native named-Job membership/accounting smoke test failed.' }
+    if ($jobSmoke.job_member -ne $true -or [uint32]$jobSmoke.active_before -lt 1 -or [uint32]$jobSmoke.active_after -ne 0 -or $jobSmoke.child_process_listed -ne $true -or [uint32]$jobSmoke.process_count -lt 1) { throw 'Native named-Job membership, process-list, or accounting smoke test failed.' }
     $lockPath=Join-Path $evidence 'synthetic-pair-lock.bin'
     [IO.File]::WriteAllBytes($lockPath,[byte[]]@(0))
     $unlocked=Invoke-ET21NativeObserver @('pair-lock',$lockPath)
@@ -352,6 +352,7 @@ function Initialize-ET21NativeObserver {
 }
 
 function Get-ET21NativeJobObservation([string] $Generation) { Invoke-ET21NativeObserver @('job',$Generation) }
+function Get-ET21NativeJobProcesses([string] $Generation) { Invoke-ET21NativeObserver @('job-processes',$Generation) }
 function Get-ET21NativePairLockObservation([string] $Path) { Invoke-ET21NativeObserver @('pair-lock',[IO.Path]::GetFullPath($Path)) }
 
 function Get-ET21ExactActiveControlOwnership {
@@ -443,22 +444,36 @@ function Get-ET21ControlRuntimeObservation {
             if (-not $job -or [string]$job.generation -notmatch '^[0-9a-f]{32}$' -or [uint32]$job.process_id -eq 0 -or [uint64]$job.process_creation_ticks -eq 0) { throw 'Active CONTROL record lacks exact process and Job identity.' }
             $process = Get-ET21NativeProcessObservation ([uint32]$job.process_id) ([string]$job.generation) ([uint64]$job.process_creation_ticks)
             if ($process.state -cne 'running' -or $process.job_member -ne $true -or [uint32]$process.active_processes -eq 0) { throw 'Selected CONTROL process is not running in its exact nonempty Job.' }
+            $script:Et21ControlRuntime = [ordered]@{ready=$false;serial='emulator-5574';job_generation=$job.generation;process_id=$job.process_id;creation_ticks=$job.process_creation_ticks;active_processes=$process.active_processes;processes=@();reservation=$snapshot.files['5574.lock'];guest_modified=$false;topology_capture='in_progress'}
             $deviceResult = & $Context.command_runner $Context.executable @('devices','--json') (Join-Path $script:Et21ObserverEvidenceRoot 'control-devices-started.json') 30 @{EMUTRIM_HOME=$Context.managed_root} $false
             if ($deviceResult.ExitCode -ne 0) { throw 'Packaged production devices inventory failed after start.' }
             $inventory = $deviceResult.Output | ConvertFrom-Json -ErrorAction Stop
     if ($inventory.ok -ne $true -or $inventory.data.reservation_error -or @($inventory.data.targets | Where-Object { $_.serial -ceq 'emulator-5574' -and $_.identity -ceq 'emulator' }).Count -ne 1) { throw 'Production inventory does not prove the exact selected emulator target.' }
             if (@($inventory.data.reservations | Where-Object { [int]$_.console_port -eq 5574 -and [int]$_.adb_port -eq 5575 -and $_.state -ceq 'verified-active' -and $_.locked -eq $true -and $_.avd_name -ceq [string]$Context.authority.expected_avd_name -and [IO.Path]::GetFullPath([string]$_.avd_path) -ieq [IO.Path]::GetFullPath([string]$Context.authority.expected_avd_path) }).Count -ne 1) { throw 'Production reservation observer does not prove the exact locked active 5574/5575 AVD pair.' }
+            $memberList = Get-ET21NativeJobProcesses ([string]$job.generation)
+            if (-not $memberList.ok -or [string]$memberList.generation -cne [string]$job.generation -or [uint32]$memberList.active_processes -ne [uint32]$process.active_processes) { throw 'Could not enumerate a stable complete selected Job process list.' }
+            $memberPids = @($memberList.process_ids | ForEach-Object { [uint32]$_ })
+            if ($memberPids.Count -eq 0 -or $memberPids.Count -ne [uint32]$memberList.active_processes -or @($memberPids | Select-Object -Unique).Count -ne $memberPids.Count) { throw 'Selected Job process list is empty, duplicated, or incomplete.' }
+            $allProcesses = @(Get-CimInstance Win32_Process)
             $processes = @()
-            foreach ($candidate in @(Get-CimInstance Win32_Process | Where-Object { $_.Name -match '(?i)^(emulator|qemu).*\.exe$' })) {
-                $candidateObservation = Get-ET21NativeProcessObservation ([uint32]$candidate.ProcessId) ([string]$job.generation) 0
-                if ($candidateObservation.job_member -eq $true) {
-                    if ($candidateObservation.state -cne 'running' -or [uint64]$candidateObservation.creation_ticks -eq 0) { throw 'Captured Emulator/QEMU process identity is not positively running.' }
-                    $processes += [ordered]@{pid=$candidate.ProcessId;creation_ticks=$candidateObservation.creation_ticks;name=$candidate.Name;state=$candidateObservation.state;job_member=$true}
-                }
+            foreach ($processId in $memberPids) {
+                $candidateObservation = Get-ET21NativeProcessObservation $processId ([string]$job.generation) 0
+                if (-not $candidateObservation.ok -or [uint32]$candidateObservation.pid -ne $processId -or $candidateObservation.generation -cne [string]$job.generation -or $candidateObservation.state -cne 'running' -or [uint64]$candidateObservation.creation_ticks -eq 0 -or $candidateObservation.job_member -ne $true) { throw "Captured Job process identity is not positively running and owned: PID $processId." }
+                $candidate = @($allProcesses | Where-Object { [uint32]$_.ProcessId -eq $processId })
+                if ($candidate.Count -ne 1) { throw "Could not uniquely identify selected Job process PID $processId." }
+                $processes += [ordered]@{pid=$processId;creation_ticks=$candidateObservation.creation_ticks;parent_pid=$candidate[0].ParentProcessId;name=$candidate[0].Name;executable_path=$candidate[0].ExecutablePath;command_line=$candidate[0].CommandLine;state=$candidateObservation.state;job_member=$true}
+                $script:Et21ControlRuntime.processes = $processes
             }
-            if (@($processes).Count -eq 0) { throw 'No Emulator/QEMU process is observed in the selected Windows Job.' }
+            $memberListAfter = Get-ET21NativeJobProcesses ([string]$job.generation)
+            $memberPidsAfter = @($memberListAfter.process_ids | ForEach-Object { [uint32]$_ } | Sort-Object)
+            if (-not $memberListAfter.ok -or [uint32]$memberListAfter.active_processes -ne $processes.Count -or (($memberPids | Sort-Object) -join ',') -cne ($memberPidsAfter -join ',')) { throw 'Selected Job membership changed during complete process identity capture.' }
+            if (@($processes | Where-Object { $_.name -match '(?i)^qemu.*\.exe$' }).Count -eq 0) { throw 'No QEMU process is observed in the complete selected Windows Job topology.' }
             if (@($processes | Where-Object { [uint32]$_.pid -eq [uint32]$job.process_id -and [uint64]$_.creation_ticks -eq [uint64]$job.process_creation_ticks }).Count -ne 1) { throw 'Captured process topology does not include exactly the authenticated Job owner process.' }
             $serial = $inventory.data.targets | Where-Object { $_.serial -ceq 'emulator-5574' } | Select-Object -First 1
+            if (@($processes).Count -ne [uint32]$process.active_processes) { throw 'Captured process identities do not cover every active selected Job member.' }
+            $script:Et21ControlRuntime.processes = $processes
+            $script:Et21ControlRuntime.ready = $true
+            $script:Et21ControlRuntime.topology_capture = 'complete'
             return [ordered]@{ ready=$true; serial=$serial.serial; boot_complete=$false; job_generation=$job.generation; process_id=$job.process_id; creation_ticks=$job.process_creation_ticks; active_processes=$process.active_processes; processes=$processes; reservation=$snapshot.files['5574.lock']; guest_modified=$false; production_inventory=$inventory }
         }
         'negative-control' {
@@ -922,7 +937,7 @@ function Invoke-ET21ControlScenario {
     if ($start.ExitCode -ne 0) { throw "Packaged CONTROL start failed with exit $($start.ExitCode)." }
     $runtime = & $observer 'started' ([pscustomobject]@{ authority=$Authority; before=$Before; start=$start; executable=$Executable; baseline=$Auth.baseline_identity; managed_root=$ManagedRoot; command_runner=$commandRunner })
     $script:Et21ControlRuntime = $runtime
-    if ($runtime.ready -ne $true -or $runtime.serial -cne 'emulator-5574' -or -not $runtime.job_generation -or @($runtime.processes).Count -eq 0) { throw 'CONTROL start lacks exact serial, Job, or process topology proof.' }
+    if ($runtime.ready -ne $true -or $runtime.serial -cne 'emulator-5574' -or -not $runtime.job_generation -or @($runtime.processes).Count -eq 0 -or @($runtime.processes).Count -ne [uint32]$runtime.active_processes) { throw 'CONTROL start lacks exact serial, Job, or complete process topology proof.' }
     if ($runtime.guest_modified -ne $false) { throw 'CONTROL mode must not modify guest state.' }
     $statusArgs = @('status','emulator-5574','--json')
     $status = & $commandRunner $Executable $statusArgs (Join-Path $EvidenceRoot 'control-status.json') 60 @{ EMUTRIM_HOME=$ManagedRoot } $false
