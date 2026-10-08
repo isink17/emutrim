@@ -250,6 +250,7 @@ fn run_reserved_launch(
     ))
 }
 
+#[cfg(any(windows, all(target_os = "macos", target_arch = "aarch64")))]
 fn reservation_candidates(requested_port: Option<u16>) -> Vec<u16> {
     requested_port.map_or_else(
         || {
@@ -916,6 +917,7 @@ mod tests {
     use std::cell::RefCell;
 
     #[test]
+    #[cfg(any(windows, all(target_os = "macos", target_arch = "aarch64")))]
     fn explicit_reservation_port_is_the_only_candidate() {
         assert_eq!(reservation_candidates(Some(5574)), [5574]);
         let automatic = reservation_candidates(None);

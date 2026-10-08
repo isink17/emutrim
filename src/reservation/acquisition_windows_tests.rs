@@ -470,7 +470,7 @@ fn authorized_acquisition_refuses_hash_avd_or_state_mismatch_without_write() {
 }
 
 #[test]
-fn authorized_acquisition_rejects_bad_hash_and_nonquiescent_prior_job_without_write() {
+fn authorized_acquisition_rejects_bad_hash_and_running_prior_process_without_write() {
     use crate::platform::PersistentJob;
 
     let fixture = Fixture::new();
@@ -485,8 +485,13 @@ fn authorized_acquisition_rejects_bad_hash_and_nonquiescent_prior_job_without_wr
         state: State::Retired,
         windows_job: Some(crate::reservation_schema::WindowsJobIdentity {
             generation: job.generation().into(),
-            process_id: Some(u32::MAX),
-            process_creation_ticks: Some(67890),
+            process_id: Some(std::process::id()),
+            process_creation_ticks: Some(
+                job.process_identity(std::process::id())
+                    .unwrap()
+                    .unwrap()
+                    .creation_ticks(),
+            ),
         }),
     };
     write_pair_record(&fixture.0, &record);
@@ -507,6 +512,62 @@ fn authorized_acquisition_rejects_bad_hash_and_nonquiescent_prior_job_without_wr
         fs::read(fixture.0.join(format!("{port}.lock"))).unwrap(),
         original
     );
+}
+
+#[test]
+fn authorized_acquisition_rejects_nonquiescent_prior_job_without_write() {
+    use crate::platform::{spawn_in_job, PersistentJob};
+    use std::process::Command;
+
+    let fixture = Fixture::new();
+    drop(fixture.open());
+    let port = 5678;
+    let job = PersistentJob::create_unique().unwrap();
+    let mut command = Command::new(std::env::current_exe().unwrap());
+    command
+        .args([
+            "--exact",
+            "platform::windows::tests::persistent_job_descendant_helper",
+            "--nocapture",
+        ])
+        .env("ET22_JOB_DESCENDANT", "1")
+        .env("ET22_JOB_SLEEP_MS", "30000");
+    let child = spawn_in_job(command, &job, false).unwrap();
+    assert!(job.active_process_count().unwrap() > 0);
+    let record = Record {
+        schema_version: 1,
+        port,
+        serial: format!("emulator-{port}"),
+        avd: Some(fixture.avd()),
+        state: State::Retired,
+        windows_job: Some(crate::reservation_schema::WindowsJobIdentity {
+            generation: job.generation().into(),
+            process_id: Some(u32::MAX),
+            process_creation_ticks: Some(67890),
+        }),
+    };
+    write_pair_record(&fixture.0, &record);
+    let original = fs::read(fixture.0.join(format!("{port}.lock"))).unwrap();
+    let expected = super::sha256_hex(&original).unwrap();
+    let namespace = fixture.open();
+    let error = match namespace.acquire_authorized(port, fixture.avd(), &expected) {
+        Ok(_) => panic!("non-quiescent prior Job was accepted"),
+        Err(error) => error,
+    };
+    assert!(error.to_string().contains("prior Job is still active"));
+    assert_eq!(
+        fs::read(fixture.0.join(format!("{port}.lock"))).unwrap(),
+        original
+    );
+    job.terminate(1).unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while child.try_wait().unwrap().is_none() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "prior Job child did not exit after termination"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
 }
 
 #[test]
