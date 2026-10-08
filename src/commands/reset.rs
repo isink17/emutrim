@@ -131,11 +131,15 @@ impl ResetOps for SystemResetOps<'_> {
         lifecycle::launch_and_wait(
             self.target.name().as_str(),
             None,
-            SnapshotMode::Reset,
-            false,
-            true,
-            true,
-            false,
+            lifecycle::LaunchOptions {
+                snapshot: SnapshotMode::Reset,
+                headless: false,
+                managed: true,
+                verify_process: true,
+                timings: false,
+                reservation_port: None,
+                reservation_sha256: None,
+            },
         )
     }
     fn guest_state_absent(&self, serial: &str) -> io::Result<bool> {

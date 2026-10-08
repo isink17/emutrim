@@ -30,15 +30,30 @@ pub(crate) struct VerifiedEmulator {
     pub timing: crate::StartupTiming,
 }
 
+pub(crate) struct LaunchOptions {
+    pub snapshot: avd::SnapshotMode,
+    pub headless: bool,
+    pub managed: bool,
+    pub verify_process: bool,
+    pub timings: bool,
+    pub reservation_port: Option<u16>,
+    pub reservation_sha256: Option<String>,
+}
+
 pub(crate) fn launch_and_wait(
     name: &str,
     requested_ram: Option<u32>,
-    snapshot: avd::SnapshotMode,
-    headless: bool,
-    managed: bool,
-    verify_process: bool,
-    timings: bool,
+    options: LaunchOptions,
 ) -> io::Result<VerifiedEmulator> {
+    let LaunchOptions {
+        snapshot,
+        headless,
+        managed,
+        verify_process,
+        timings,
+        reservation_port,
+        reservation_sha256,
+    } = options;
     let info = avd::inspect_mode(name, managed)?;
     let ram = requested_ram.unwrap_or(info.ram_mb);
     if (verify_process || cfg!(all(target_os = "macos", target_arch = "aarch64")))
@@ -66,10 +81,29 @@ pub(crate) fn launch_and_wait(
                     format!("AVD reservation identity failed before intent: {error}"),
                 )
             })?;
-        run_reserved_launch(prepared, name, &config_path, timings)
+        run_reserved_launch(
+            prepared,
+            name,
+            &config_path,
+            timings,
+            reservation_port,
+            reservation_sha256.as_deref(),
+        )
     }
     #[cfg(not(any(windows, all(target_os = "macos", target_arch = "aarch64"))))]
     {
+        if reservation_port.is_some() {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "exact reservation-port selection requires the native reservation backend",
+            ));
+        }
+        if reservation_sha256.is_some() {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "reservation record hash authorization requires the Windows backend",
+            ));
+        }
         let port = avd::available_console_port()?;
         let serial = format!("emulator-{port}");
         run_owned_launch(
@@ -101,6 +135,8 @@ fn run_reserved_launch(
     name: &str,
     config_path: &std::path::Path,
     timings: bool,
+    requested_port: Option<u16>,
+    expected_record_sha256: Option<&str>,
 ) -> io::Result<VerifiedEmulator> {
     use crate::reservation_acquisition::{native_namespace_path, Namespace};
     use crate::reservation_schema::AvdIdentity;
@@ -126,12 +162,31 @@ fn run_reserved_launch(
     };
     let mut unavailable = 0usize;
     let mut occupied = 0usize;
-    for port in (crate::reservation_schema::FIRST_CONSOLE_PORT
-        ..=crate::reservation_schema::LAST_CONSOLE_PORT)
-        .step_by(2)
-    {
-        let mut reservation = match namespace.acquire(port, identity.clone()) {
+    for port in reservation_candidates(requested_port) {
+        #[cfg(windows)]
+        let acquisition = match expected_record_sha256 {
+            Some(hash) => namespace.acquire_authorized(port, identity.clone(), hash),
+            None => namespace.acquire(port, identity.clone()),
+        };
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        let acquisition = if expected_record_sha256.is_some() {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "reservation record hash authorization requires the Windows backend",
+            ));
+        } else {
+            namespace.acquire(port, identity.clone())
+        };
+        let mut reservation = match acquisition {
             Ok(reservation) => reservation,
+            Err(error) if expected_record_sha256.is_some() => {
+                return Err(io::Error::new(
+                    error.kind(),
+                    format!(
+                        "authorized exact-pair acquisition refused; no fallback attempted: {error}"
+                    ),
+                ));
+            }
             Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
                 unavailable += 1;
                 continue;
@@ -191,8 +246,20 @@ fn run_reserved_launch(
     }
     Err(io::Error::new(
         io::ErrorKind::AddrNotAvailable,
-        format!("no safe Emulator console/ADB reservation available in supported pool ({} pairs; {unavailable} reserved or quarantined, {occupied} socket-occupied)", crate::reservation_schema::CONSOLE_PORT_COUNT),
+        format!("no safe Emulator console/ADB reservation available in {} ({} pair(s); {unavailable} unavailable, {occupied} socket-occupied)", if requested_port.is_some() { "the explicitly requested pair" } else { "the supported pool" }, reservation_candidates(requested_port).len()),
     ))
+}
+
+fn reservation_candidates(requested_port: Option<u16>) -> Vec<u16> {
+    requested_port.map_or_else(
+        || {
+            (crate::reservation_schema::FIRST_CONSOLE_PORT
+                ..=crate::reservation_schema::LAST_CONSOLE_PORT)
+                .step_by(2)
+                .collect()
+        },
+        |port| vec![port],
+    )
 }
 
 #[cfg(windows)]
@@ -847,6 +914,14 @@ fn with_job_diagnostic_tail(
 mod tests {
     use super::*;
     use std::cell::RefCell;
+
+    #[test]
+    fn explicit_reservation_port_is_the_only_candidate() {
+        assert_eq!(reservation_candidates(Some(5574)), [5574]);
+        let automatic = reservation_candidates(None);
+        assert!(automatic.len() > 1);
+        assert_eq!(automatic[0], crate::reservation_schema::FIRST_CONSOLE_PORT);
+    }
 
     #[test]
     fn job_transport_wait_keeps_a_running_process_running() {

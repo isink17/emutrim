@@ -111,7 +111,16 @@
       "runtime_required": true
     }
   ],
-  "et19_failure_scenarios": [
+  "control_acceptance_plan": {
+    "id": "ET4_CONTROL_START_STOP",
+    "status": "authorized_for_one_future_CONTROL_only",
+    "provisional_baseline": "beta-37.2.11.0-build-16416033",
+    "selection": { "console_port": 5574, "adb_port": 5575, "serial": "emulator-5574", "record_sha256": "must_be_captured_afresh_before_runtime" },
+    "launches": 1,
+    "command": ["emutrim", "start", "${CONTROL_AVD}", "--managed", "--no-slim", "--reservation-port=5574", "--reservation-sha256=${CURRENT_5574_SHA256}", "--timings"],
+    "evidence": ["source_sha", "package_sha256", "executable_sha256", "reservation_manifest_and_all_65_record_hashes", "selected_record_sha256_and_file_identity", "baseline_executable_sha256", "exact_launcher_job_process_topology", "boot_complete", "status_json", "negative_control", "authenticated_stop", "final_reservation_hashes", "immutable_sha256_manifest"],
+    "required_postconditions": { "guest_modified": false, "all_owned_processes_terminated": true, "job_quiescent_or_absent": true, "console_adb_ports_quiescent": true, "final_reservation_state": "RETIRED", "nonselected_records_unchanged": true }
+  },  "et19_failure_scenarios": [
     {
       "id": "et19-beta-forced-r2-failure",
       "historical_acceptance_recovered": true,

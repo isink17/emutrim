@@ -1973,6 +1973,37 @@ fn process_creation_ticks(process: &OwnedHandle) -> io::Result<u64> {
     Ok(filetime_ticks(&creation))
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum PriorProcessState {
+    Absent,
+    Reused,
+    Exited,
+    Running,
+}
+
+pub(crate) fn observe_prior_process(
+    pid: u32,
+    creation_ticks: u64,
+) -> io::Result<PriorProcessState> {
+    if pid == 0 || creation_ticks == 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "prior process identity is incomplete",
+        ));
+    }
+    let Some(process) = open_process(pid, PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE)? else {
+        return Ok(PriorProcessState::Absent);
+    };
+    if process_creation_ticks(&process)? != creation_ticks {
+        return Ok(PriorProcessState::Reused);
+    }
+    match unsafe { WaitForSingleObject(process.0, 0) } {
+        0 => Ok(PriorProcessState::Exited),
+        0x102 => Ok(PriorProcessState::Running),
+        _ => Err(io::Error::last_os_error()),
+    }
+}
+
 fn process_identity_matches(
     expected_pid: u32,
     expected_creation: u64,

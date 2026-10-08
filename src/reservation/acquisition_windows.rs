@@ -51,6 +51,37 @@ const FOLDERID_LOCAL_APP_DATA: Guid = Guid {
     data4: [0x9D, 0x55, 0x7B, 0x8E, 0x7F, 0x15, 0x70, 0x91],
 };
 
+#[link(name = "bcrypt")]
+unsafe extern "system" {
+    fn BCryptOpenAlgorithmProvider(
+        algorithm: *mut Handle,
+        algorithm_id: *const u16,
+        implementation: *const u16,
+        flags: u32,
+    ) -> i32;
+    fn BCryptGetProperty(
+        object: Handle,
+        property: *const u16,
+        output: *mut u8,
+        output_len: u32,
+        result_len: *mut u32,
+        flags: u32,
+    ) -> i32;
+    fn BCryptCreateHash(
+        algorithm: Handle,
+        hash: *mut Handle,
+        object: *mut u8,
+        object_len: u32,
+        secret: *mut u8,
+        secret_len: u32,
+        flags: u32,
+    ) -> i32;
+    fn BCryptHashData(hash: Handle, input: *mut u8, input_len: u32, flags: u32) -> i32;
+    fn BCryptFinishHash(hash: Handle, output: *mut u8, output_len: u32, flags: u32) -> i32;
+    fn BCryptDestroyHash(hash: Handle) -> i32;
+    fn BCryptCloseAlgorithmProvider(algorithm: Handle, flags: u32) -> i32;
+}
+
 #[repr(C)]
 #[derive(Clone, Copy)]
 struct Guid {
@@ -466,6 +497,87 @@ fn invalid(message: &str) -> io::Error {
 
 fn context(error: io::Error, stage: &str) -> io::Error {
     io::Error::new(error.kind(), format!("{stage}: {error}"))
+}
+
+fn sha256_hex(bytes: &[u8]) -> io::Result<String> {
+    let mut algorithm = ptr::null_mut();
+    let algorithm_name: Vec<u16> = "SHA256\0".encode_utf16().collect();
+    let status = unsafe {
+        BCryptOpenAlgorithmProvider(&mut algorithm, algorithm_name.as_ptr(), ptr::null(), 0)
+    };
+    if status < 0 {
+        return Err(io::Error::other(format!(
+            "BCryptOpenAlgorithmProvider(SHA256) failed ({status:#010x})"
+        )));
+    }
+    let result = (|| {
+        let object_length_name: Vec<u16> = "ObjectLength\0".encode_utf16().collect();
+        let mut object_length = 0u32;
+        let mut result_length = 0u32;
+        let status = unsafe {
+            BCryptGetProperty(
+                algorithm,
+                object_length_name.as_ptr(),
+                (&mut object_length as *mut u32).cast(),
+                std::mem::size_of::<u32>() as u32,
+                &mut result_length,
+                0,
+            )
+        };
+        if status < 0 || result_length != std::mem::size_of::<u32>() as u32 || object_length == 0 {
+            return Err(io::Error::other(format!(
+                "BCryptGetProperty(ObjectLength) failed ({status:#010x})"
+            )));
+        }
+        let mut object = vec![0u8; object_length as usize];
+        let mut hash = ptr::null_mut();
+        let status = unsafe {
+            BCryptCreateHash(
+                algorithm,
+                &mut hash,
+                object.as_mut_ptr(),
+                object_length,
+                ptr::null_mut(),
+                0,
+                0,
+            )
+        };
+        if status < 0 {
+            return Err(io::Error::other(format!(
+                "BCryptCreateHash(SHA256) failed ({status:#010x})"
+            )));
+        }
+        let digest_result = (|| {
+            if bytes.len() > u32::MAX as usize {
+                return Err(invalid("reservation record exceeds SHA256 input limit"));
+            }
+            if !bytes.is_empty() {
+                let status = unsafe {
+                    BCryptHashData(hash, bytes.as_ptr().cast_mut(), bytes.len() as u32, 0)
+                };
+                if status < 0 {
+                    return Err(io::Error::other(format!(
+                        "BCryptHashData(SHA256) failed ({status:#010x})"
+                    )));
+                }
+            }
+            let mut digest = [0u8; 32];
+            let status = unsafe { BCryptFinishHash(hash, digest.as_mut_ptr(), 32, 0) };
+            if status < 0 {
+                return Err(io::Error::other(format!(
+                    "BCryptFinishHash(SHA256) failed ({status:#010x})"
+                )));
+            }
+            Ok(digest
+                .iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect::<String>())
+        })();
+        unsafe { BCryptDestroyHash(hash) };
+        digest_result
+    })();
+    unsafe { BCryptCloseAlgorithmProvider(algorithm, 0) };
+    result
 }
 
 pub(crate) fn native_namespace_path() -> io::Result<PathBuf> {
@@ -1282,6 +1394,31 @@ impl Namespace {
     }
 
     pub(crate) fn acquire(&self, port: u16, avd: AvdIdentity) -> io::Result<Reservation<'_>> {
+        self.acquire_inner(port, avd, None)
+    }
+
+    pub(crate) fn acquire_authorized(
+        &self,
+        port: u16,
+        avd: AvdIdentity,
+        expected_record_sha256: &str,
+    ) -> io::Result<Reservation<'_>> {
+        if expected_record_sha256.len() != 64
+            || !expected_record_sha256
+                .bytes()
+                .all(|byte| byte.is_ascii_hexdigit())
+        {
+            return Err(invalid("invalid expected reservation SHA256"));
+        }
+        self.acquire_inner(port, avd, Some(expected_record_sha256))
+    }
+
+    fn acquire_inner(
+        &self,
+        port: u16,
+        avd: AvdIdentity,
+        expected_record_sha256: Option<&str>,
+    ) -> io::Result<Reservation<'_>> {
         if !valid_port(port) {
             return Err(invalid("invalid reservation port pair"));
         }
@@ -1317,11 +1454,57 @@ impl Namespace {
                 Err(context(error, "LockFileEx pair lock"))
             };
         }
-        let previous = Record::parse(
-            &bounded_read(&mut file, 16 * 1024)
-                .map_err(|error| context(error, "read pair record after lock"))?,
-            port,
-        )?;
+        let previous_bytes = bounded_read(&mut file, 16 * 1024)
+            .map_err(|error| context(error, "read pair record after lock"))?;
+        if let Some(expected) = expected_record_sha256 {
+            if !sha256_hex(&previous_bytes)?.eq_ignore_ascii_case(expected) {
+                return Err(io::Error::new(
+                    io::ErrorKind::WouldBlock,
+                    "authorized reservation record SHA256 changed before acquisition",
+                ));
+            }
+        }
+        let previous = Record::parse(&previous_bytes, port)?;
+        if expected_record_sha256.is_some() {
+            if previous.state != State::Retired || previous.avd.as_ref() != Some(&avd) {
+                return Err(io::Error::new(
+                    io::ErrorKind::WouldBlock,
+                    "authorized acquisition requires the same RETIRED AVD identity",
+                ));
+            }
+            let prior_job = previous
+                .windows_job
+                .as_ref()
+                .filter(|job| job.process_id.is_some() && job.process_creation_ticks.is_some())
+                .ok_or_else(|| {
+                    invalid("authorized RETIRED record has no complete prior Job identity")
+                })?;
+            match crate::platform::observe_prior_process(
+                prior_job.process_id.unwrap(),
+                prior_job.process_creation_ticks.unwrap(),
+            )? {
+                crate::platform::PriorProcessState::Running => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::WouldBlock,
+                        "authorized prior Job owner process is still running",
+                    ));
+                }
+                crate::platform::PriorProcessState::Absent
+                | crate::platform::PriorProcessState::Reused
+                | crate::platform::PriorProcessState::Exited => {}
+            }
+            match crate::platform::PersistentJob::open_existing(&prior_job.generation) {
+                Ok(job) if job.active_process_count()? == 0 => {}
+                Ok(_) => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::WouldBlock,
+                        "authorized prior Job is still active",
+                    ));
+                }
+                Err(error) if error.raw_os_error() == Some(2) => {}
+                Err(error) => return Err(context(error, "verify authorized prior Job")),
+            }
+        }
         let mut reservation = Reservation {
             namespace: self,
             file,
