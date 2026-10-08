@@ -850,14 +850,25 @@ function Assert-ET21RetiredPairInventory {
 function Assert-ET21ManagedControlAvd {
     param($Inventory, $Authority, [string] $ManagedRoot)
     if ([IO.Path]::GetFullPath([string]$Inventory.data.testlab_root) -ine [IO.Path]::GetFullPath($ManagedRoot)) { throw 'Production inventory does not bind the authorized managed root.' }
-    $matches = @($Inventory.data.testlab_avds | Where-Object {
+    $managedMatches = @($Inventory.data.testlab_avds | Where-Object {
         $_.name -ceq [string]$Authority.expected_avd_name -and
         $_.origin -ceq 'managed' -and
         $_.config_path -and
         (Get-ET21CanonicalPath ([IO.Path]::GetDirectoryName([string]$_.config_path))) -ieq (Get-ET21CanonicalPath ([string]$Authority.expected_avd_path))
     })
-    if ($matches.Count -ne 1) { throw 'Managed-root inventory does not prove one exact CONTROL AVD identity and path.' }
-    return $matches[0]
+    if ($managedMatches.Count -ne 1) { throw 'Managed-root inventory does not prove one exact CONTROL AVD identity and path.' }
+    $runtimeMatches = @($Inventory.data.avds | Where-Object {
+        $_.name -ceq [string]$Authority.expected_avd_name -and
+        $_.origin -ceq 'managed' -and
+        $_.config_path -and
+        (Get-ET21CanonicalPath ([IO.Path]::GetDirectoryName([string]$_.config_path))) -ieq (Get-ET21CanonicalPath ([string]$Authority.expected_avd_path))
+    })
+    if ($runtimeMatches.Count -ne 1) { throw 'Runtime inventory does not prove one exact managed CONTROL AVD state and path.' }
+    foreach ($candidate in @($managedMatches[0],$runtimeMatches[0])) {
+        if ([string]::IsNullOrWhiteSpace([string]$candidate.api) -or $null -eq $candidate.ram_mb -or [uint32]$candidate.ram_mb -eq 0) { throw 'Managed-root or runtime AVD inventory has incomplete API or RAM identity.' }
+    }
+    if ([string]$managedMatches[0].api -cne [string]$runtimeMatches[0].api -or [uint32]$managedMatches[0].ram_mb -ne [uint32]$runtimeMatches[0].ram_mb) { throw 'Managed-root and runtime AVD inventories disagree on API or RAM identity.' }
+    return $runtimeMatches[0]
 }
 
 function Assert-ET21ControlPlan {
