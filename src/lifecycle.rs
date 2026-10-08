@@ -765,6 +765,7 @@ fn wait_for_job_transport_with(
     }
 }
 
+#[cfg(any(windows, test))]
 fn job_launch_exit_error(serial: &str, exit_code: u32) -> io::Error {
     io::Error::new(
         io::ErrorKind::NotFound,
@@ -807,6 +808,7 @@ fn wait_for_job_boot_with(
     }
 }
 
+#[cfg(any(windows, test))]
 fn job_boot_exit_error(serial: &str, exit_code: u32) -> io::Error {
     io::Error::new(
         io::ErrorKind::NotFound,
