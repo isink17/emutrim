@@ -1,0 +1,132 @@
+{
+  "schema": 1,
+  "baseline_identity_required": true,
+  "selected_baseline": null,
+  "baselines": [
+    {
+      "id": "stable-37.1.11",
+      "emulator_version": "37.1.11",
+      "status": "historical known WHPX failures",
+      "official_release_baseline_approved": false
+    },
+    {
+      "id": "beta-37.2.11.0-build-16416033",
+      "emulator_version": "37.2.11.0",
+      "build": "16416033",
+      "status": "prior successful reset evidence; provisional testing approval only",
+      "official_release_baseline_approved": false
+    }
+  ],
+  "scenarios": [
+    {
+      "id": "et4-managed-discovery",
+      "command": ["emutrim", "list-avds", "--managed", "--json"],
+      "expected": { "exit_code": 0, "ownership": "managed", "ambiguous_targets": 0 },
+      "dependencies": [],
+      "evidence": ["command", "exit_code", "managed_avd_inventory", "ownership"],
+      "timeout_seconds": 60,
+      "launches": 0,
+      "runtime_required": false
+    },
+    {
+      "id": "et4-doctor",
+      "command": ["emutrim", "doctor", "--json"],
+      "expected": { "exit_code": 0, "required_checks": "all configured required checks pass" },
+      "dependencies": ["et4-managed-discovery"],
+      "evidence": ["command", "exit_code", "doctor_json", "warnings", "failures"],
+      "timeout_seconds": 120,
+      "launches": 0,
+      "runtime_required": false
+    },
+    {
+      "id": "et4-reset",
+      "command": ["emutrim", "reset", "${MANAGED_AVD}", "--yes"],
+      "expected": { "exit_code": 0, "avd_stopped": true, "guest_state_absent": true, "snapshot_save_proof": "required when original acceptance requires it; missing is unresolved", "restore_proof": "required when original acceptance requires it; missing is unresolved" },
+      "dependencies": ["et4-managed-discovery", "et4-doctor"],
+      "evidence": ["avd_identity", "launch_pid", "job_generation", "guest_state", "stop", "reservation_before_after", "snapshot_save", "restore"],
+      "timeout_seconds": 900,
+      "launches": 1,
+      "runtime_required": true
+    },
+    {
+      "id": "et4-control-start",
+      "command": ["emutrim", "start", "${CONTROL_AVD}", "--no-slim"],
+      "expected": { "exit_code": 0, "boot_complete": true, "guest_mutation": false },
+      "dependencies": ["et4-doctor"],
+      "evidence": ["avd_identity", "serial", "launch_pid", "job_generation", "boot_complete", "reservation_before_after"],
+      "timeout_seconds": 900,
+      "launches": 1,
+      "runtime_required": true
+    },
+    {
+      "id": "et4-control-stop",
+      "command": ["emutrim", "stop", "${CONTROL_SERIAL}"],
+      "expected": { "exit_code": 0, "console_absent": true, "job_active_processes": 0 },
+      "dependencies": ["et4-control-start"],
+      "evidence": ["command", "exit_code", "stop_timing", "process_creation_ticks", "job_membership", "post_stop_job_accounting", "console_cleanup", "adb_cleanup"],
+      "timeout_seconds": 180,
+      "launches": 0,
+      "runtime_required": true
+    },
+    {
+      "id": "et4-slim-start",
+      "command": ["emutrim", "start", "${SLIM_AVD}"],
+      "expected": { "exit_code": 0, "boot_complete": true, "guest_slimming": "completed and reversible state recorded" },
+      "dependencies": ["et4-doctor"],
+      "evidence": ["avd_identity", "serial", "launch_pid", "job_generation", "boot_complete", "slim_output", "reversible_state"],
+      "timeout_seconds": 900,
+      "launches": 1,
+      "runtime_required": true
+    },
+    {
+      "id": "et4-offline-install-debug",
+      "command": ["${GRADLEW}", "--offline", "installDebug"],
+      "expected": { "exit_code": 0, "installed_package_verified": true },
+      "dependencies": ["et4-slim-start"],
+      "evidence": ["gradle_version", "offline_mode", "command", "exit_code", "target_serial", "installed_package"],
+      "timeout_seconds": 1200,
+      "launches": 0,
+      "runtime_required": true,
+      "unresolved": "Android project path and historical package identity must be supplied by current acceptance authority."
+    },
+    {
+      "id": "et4-offline-connected-debug-android-test",
+      "command": ["${GRADLEW}", "--offline", "connectedDebugAndroidTest"],
+      "expected": { "exit_code": 0, "tests_passed": 4, "tests_total": 4 },
+      "dependencies": ["et4-offline-install-debug"],
+      "evidence": ["gradle_version", "offline_mode", "command", "exit_code", "test_result_xml", "tests_passed", "tests_total", "target_serial"],
+      "timeout_seconds": 1800,
+      "launches": 0,
+      "runtime_required": true,
+      "unresolved": "Android project path and authoritative 4/4 test identifiers must be supplied."
+    },
+    {
+      "id": "et4-slim-stop",
+      "command": ["emutrim", "stop", "${SLIM_SERIAL}"],
+      "expected": { "exit_code": 0, "console_absent": true, "job_active_processes": 0 },
+      "dependencies": ["et4-offline-connected-debug-android-test"],
+      "evidence": ["command", "exit_code", "stop_timing", "process_creation_ticks", "job_membership", "post_stop_job_accounting", "console_cleanup", "adb_cleanup"],
+      "timeout_seconds": 180,
+      "launches": 0,
+      "runtime_required": true
+    }
+  ],
+  "et19_failure_scenarios": [
+    {
+      "id": "et19-beta-forced-r2-failure",
+      "historical_acceptance_recovered": true,
+      "failure_stage": "forced R2 launch failure",
+      "expected": { "primary_error_preserved": true, "exact_owned_job_processes_cleaned": true, "unrelated_process_survives": true, "no_emulator_qemu_listener_or_transport_remains": true, "reservation_postcondition": "production-defined and read back" },
+      "evidence": ["failure_stage", "primary_error", "owned_job_generation", "process_pid_and_creation_ticks", "cleanup_result", "reservation_before_after", "unrelated_process_identity", "listener_inventory", "transport_inventory", "immutable_artifact_sha256"],
+      "timeout_seconds": 300,
+      "launches": 1,
+      "runtime_required": true,
+      "status": "unresolved_pending_current_plane_authority_and_safe_failure-injection_definition"
+    }
+  ],
+  "et20_helper_observation": {
+    "observer": "ET-22 native process and exact named-Job observation design",
+    "fields": ["helper_pid", "creation_ticks", "exact_job_generation", "job_membership", "running_or_terminated", "stop_timing", "post_stop_job_active_processes", "console_cleanup", "adb_cleanup"],
+    "status": "infrastructure fields specified; Beta-specific runtime acceptance remains open"
+  }
+}
