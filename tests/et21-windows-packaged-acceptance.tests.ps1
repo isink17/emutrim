@@ -7,10 +7,11 @@ function New-ET21SyntheticCommandRunner([string] $Fault) {
         param($file,$arguments,$log,$timeout,$environment,$lifecycle)
         $output=''; $exit=0
         if ($arguments[0] -ceq '--version') { $output='emutrim 0.7.0' }
-        elseif ($arguments[0] -ceq '-version') { $output='Android Emulator 37.2.11.0 build 16416033' }
+        elseif ($arguments[0] -ceq '-version') { $output='Android Emulator 37.2.12.0 build 16428233' }
         elseif ($arguments[0] -ceq '-accel-check') { $output='WHPX is usable' }
         elseif ($arguments[0] -ceq 'version') { $output='Android Debug Bridge version 1.0.41' }
         elseif ($arguments[0] -ceq 'devices') { $output='List of devices attached' }
+        elseif ($arguments[0] -ceq 'doctor') { $output=@{ok=$true;data=@{failures=0;checks=@(@{name='avd_config';status='ok'},@{name='system_image';status='ok'},@{name='image';status='ok'},@{name='ram';status='ok';message='RAM: 4096 MB compatible'})}} | ConvertTo-Json -Compress -Depth 6 }
         elseif ($arguments[0] -ceq 'start' -and $Fault -ceq 'start-timeout') { throw 'Command timed out; synthetic unresolved child identity preserved.' }
         elseif ($arguments[0] -ceq 'start' -and $Fault -ceq 'start-failure') { $exit=7; $output='synthetic start failure' }
         elseif ($arguments[0] -ceq 'status') { $output=@{ok=($Fault -cne 'status-failure');data=@{serial='emulator-5574';identity='emulator';boot_complete=$true}} | ConvertTo-Json -Compress; if($Fault -ceq 'status-failure'){$exit=9} }
@@ -52,13 +53,19 @@ try {
     Assert-ET21Test 'sidecar mismatch refused' { Assert-ET21Throws { Assert-ET21Sidecar $zip $sidecar | Out-Null } 'does not match' }
     Assert-ET21Test 'mode exclusivity enforced' { Assert-ET21Throws { Assert-ET21Mode $true $true $false } 'exactly one mode' }
 
-    $baseline = [pscustomobject]@{ emulator_version='37.2.11.0'; build='16416033'; executable_sha256='70aa0abdac246f7a8639a79e8ea7d29e010650c7fe62349a1ae5f76a53ee10c4'; executable_path='C:\synthetic\emulator.exe' }
-    $auth = [pscustomobject]@{ approved=$true; authorization_id='synthetic-owner-authorization'; baseline_identity=$baseline; scenarios=@('ET4_CONTROL_START_STOP'); launch_count=1; managed_root=(Join-Path $temp 'managed') }
+    $baseline = [pscustomobject]@{ emulator_version='37.2.12.0'; build='16428233'; executable_sha256='653dfa9797ea524723c3eef98fd532776de9a056a1de2ef389dce782ab92037d'; executable_path='C:\Users\Ivan\.emutrim-testlab\managed\sdk\emulator\emulator.exe'; managed_sdk_path='C:\Users\Ivan\.emutrim-testlab\managed\sdk' }
+    $auth = [pscustomobject]@{ approved=$true; authorization_id='synthetic-owner-authorization'; owner_authorization_id='owner-approved-2026-10-08-emulator-37.2.12-control'; owner_authorization_scope='provisional-only'; owner_approved_scenarios=@('ET4_CONTROL_START_STOP'); owner_launch_budget=1; baseline_identity=$baseline; scenarios=@('ET4_CONTROL_START_STOP'); launch_count=1; managed_root=(Join-Path $temp 'managed') }
     $plan = [pscustomobject]@{ baseline_identity=$baseline; max_launch_count=1; scenarios=@([pscustomobject]@{id='ET4_CONTROL_START_STOP';launches=1;dependencies=@()}) }
     $auth | Add-Member -NotePropertyName source_sha -NotePropertyValue ((git -C $script:Et21RepoRoot rev-parse HEAD).Trim())
     $plan | Add-Member -NotePropertyName source_sha -NotePropertyValue ((git -C $script:Et21RepoRoot rev-parse HEAD).Trim())
     Assert-ET21Test 'exact CONTROL authorization and plan accepted' { Assert-ET21ControlPlan $plan $auth }
-    Assert-ET21Test 'wrong Beta baseline rejected' { $bad=$auth | Select-Object *; $bad.baseline_identity=[pscustomobject]@{emulator_version='37.2.12.0';build='16428233';executable_sha256='653dfa9797ea524723c3eef98fd532776de9a056a1de2ef389dce782ab92037d';executable_path='C:\synthetic\emulator.exe'}; Assert-ET21Throws { Assert-ET21ControlPlan $plan $bad } 'baseline' }
+    Assert-ET21Test 'approved 37.2.12 baseline accepted' { Assert-ET21Baseline $baseline }
+    Assert-ET21Test 'arbitrary executable hash rejected' { $bad=$baseline | Select-Object *; $bad.executable_sha256='0'*64; Assert-ET21Throws { Assert-ET21Baseline $bad } 'baseline' }
+    Assert-ET21Test 'wrong build rejected' { $bad=$baseline | Select-Object *; $bad.build='16416033'; Assert-ET21Throws { Assert-ET21Baseline $bad } 'baseline' }
+    Assert-ET21Test 'wrong version rejected' { $bad=$baseline | Select-Object *; $bad.emulator_version='37.2.11.0'; Assert-ET21Throws { Assert-ET21Baseline $bad } 'baseline' }
+    Assert-ET21Test 'wrong executable path rejected' { $bad=$baseline | Select-Object *; $bad.executable_path='C:\synthetic\emulator.exe'; Assert-ET21Throws { Assert-ET21Baseline $bad } 'baseline' }
+    Assert-ET21Test 'wrong managed SDK identity rejected' { $bad=$baseline | Select-Object *; $bad.managed_sdk_path='C:\synthetic\sdk'; Assert-ET21Throws { Assert-ET21Baseline $bad } 'baseline' }
+    Assert-ET21Test 'caller supplied arbitrary owner approval rejected' { $bad=$auth | Select-Object *; $bad.owner_authorization_id='caller-invented-approval'; Assert-ET21Throws { Assert-ET21ControlPlan $plan $bad } 'Owner authorization' }
     Assert-ET21Test 'unexpected scenario rejected' { $bad=$plan | Select-Object *; $bad.scenarios=@([pscustomobject]@{id='RESET';launches=1;dependencies=@()}); Assert-ET21Throws { Assert-ET21ControlPlan $bad $auth } 'exact one-launch' }
     Assert-ET21Test 'wrong launch budget rejected' { $bad=$auth | Select-Object *; $bad.launch_count=2; Assert-ET21Throws { Assert-ET21ControlPlan $plan $bad } 'launch_count=1' }
     Assert-ET21Test 'complete executor requires affirmative owner authorization' {
@@ -98,7 +105,7 @@ try {
     $script:Et21SnapshotProvider = { $before }.GetNewClosure()
     $script:Et21SyntheticAuthorityPath = $authorityPath
     $script:Et21SyntheticPreflight = [pscustomobject]@{ready=$true;unrelated_process_survival_identity=[pscustomobject]@{pid=700;creation_ticks=7000}}
-    $script:Et21SyntheticRuntime = [pscustomobject]@{ready=$true;serial='emulator-5574';boot_complete=$true;job_generation=('b'*32);processes=@(@{pid=900;creation_ticks=1000});guest_modified=$false}
+    $script:Et21SyntheticRuntime = [pscustomobject]@{ready=$true;serial='emulator-5574';boot_complete=$true;job_generation=('b'*32);processes=@(@{pid=900;creation_ticks=1000;job_member=$true});guest_modified=$false}
     $script:Et21SyntheticNegativeControl = [pscustomobject]@{match=$false}
     $script:Et21SyntheticPostflight = [pscustomobject]@{ready=$true;owned_processes_terminated=$true;job_active_processes=0;job_absent=$true;console_quiescent=$true;adb_quiescent=$true;ports_quiescent=$true;reservation_state='RETIRED';unrelated_process_survived=$true}
     $syntheticPreflight=$script:Et21SyntheticPreflight; $syntheticRuntime=$script:Et21SyntheticRuntime; $syntheticNegative=$script:Et21SyntheticNegativeControl; $syntheticPostflight=$script:Et21SyntheticPostflight
@@ -111,7 +118,7 @@ try {
     Assert-ET21Test 'full CONTROL executor follows synthetic start/status/stop proof flow' {
         $evidenceParent=Join-Path $temp 'evidence-pass';[IO.Directory]::CreateDirectory($evidenceParent)|Out-Null
         $report=Test-ET21AcceptanceControlFlow $plan $auth $packageZip "$packageZip.sha256" $exeHash $evidenceParent
-        if($report.result -ne 'ET21_SYNTHETIC_EXECUTOR_PASS' -or $report.emulator_launches -ne 1 -or $report.scenario.commands.Count -ne 3){throw "Synthetic executor incomplete: $($report.result) errors=$($report.errors -join "; ") at $($report.failure_location) pre=$($report.preflight_observation | ConvertTo-Json -Compress -Depth 4)"}
+        if($report.result -ne 'ET21_SYNTHETIC_EXECUTOR_PASS' -or $report.emulator_launches -ne 1 -or $report.scenario.commands.Count -lt 10 -or @($report.scenario.commands | Where-Object { $_.arguments -contains 'start' }).Count -ne 1){throw "Synthetic executor incomplete or command evidence missing: $($report.result) count=$($report.scenario.commands.Count) startCount=$(@($report.scenario.commands | Where-Object { $_.arguments -contains 'start' }).Count) errors=$($report.errors -join "; ")"}
     }
     Assert-ET21Test 'full CONTROL executor rejects package SHA256 sidecar mismatch before commands' {
         $badSidecar=Join-Path $temp 'bad-package.sha256';[IO.File]::WriteAllText($badSidecar,('0'*64)+'  package.zip')
@@ -201,6 +208,12 @@ try {
     Write-Output 'PASS native observation failure rejected'
     if ((Get-ET21PostStopProcessState $running 41 900) -ne 'running_after_stop') { throw 'Exact running process was accepted as stopped.' }
     Write-Output 'PASS exact process still running rejected'
+    $capturedProcesses = @(@{pid=41;creation_ticks=900;job_member=$true},@{pid=42;creation_ticks=901;job_member=$true})
+    $proof = Get-ET21OwnedProcessStopProof $capturedProcesses 'generation-a' { param($processId,$generation,$ticks) [pscustomobject]@{ok=$true;pid=$processId;generation=$generation;creation_ticks=$ticks;state='exited'} }
+    if (-not $proof.verified -or $proof.count -ne 2) { throw 'Every captured owned process was not checked.' }
+    Assert-ET21Throws { Get-ET21OwnedProcessStopProof $capturedProcesses 'generation-a' { param($processId,$generation,$ticks) [pscustomobject]@{ok=$true;pid=$processId;generation=$generation;creation_ticks=$ticks;state=$(if($processId -eq 42){'running'}else{'exited'})} } } 'remains active'
+    Assert-ET21Throws { Get-ET21OwnedProcessStopProof @(@{pid=41;creation_ticks=900;job_member=$false}) 'generation-a' { param($processId,$generation,$ticks) $terminated } } 'Job membership'
+    Write-Output 'PASS every captured owned process verified after stop'
     $jobBefore = [pscustomobject]@{ok=$true;generation='generation-a';pid=41;creation_ticks='900';job_member=$true}
     $jobAfter = [pscustomobject]@{ok=$true;pid=41;creation_ticks='900';state='exited';active_processes=0}
     $stopProof = Assert-ET21HelperStopProof $jobBefore $jobAfter ([DateTime]::UtcNow) ([DateTime]::UtcNow) $true $true

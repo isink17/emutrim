@@ -15,6 +15,16 @@
       "build": "16416033",
       "status": "prior successful reset evidence; provisional testing approval only",
       "official_release_baseline_approved": false
+    },
+    {
+      "id": "beta-37.2.12.0-build-16428233",
+      "emulator_version": "37.2.12.0",
+      "build": "16428233",
+      "executable_sha256": "653dfa9797ea524723c3eef98fd532776de9a056a1de2ef389dce782ab92037d",
+      "executable_path": "C:\\Users\\Ivan\\.emutrim-testlab\\managed\\sdk\\emulator\\emulator.exe",
+      "managed_sdk_path": "C:\\Users\\Ivan\\.emutrim-testlab\\managed\\sdk",
+      "status": "owner-approved provisional candidate for one ET4_CONTROL_START_STOP lifecycle only",
+      "official_release_baseline_approved": false
     }
   ],
   "scenarios": [
@@ -114,7 +124,7 @@
   "control_acceptance_plan": {
     "id": "ET4_CONTROL_START_STOP",
     "status": "authorized_for_one_future_CONTROL_only",
-    "provisional_baseline": "beta-37.2.11.0-build-16416033",
+    "provisional_baseline": "beta-37.2.12.0-build-16428233",
     "selection": { "console_port": 5574, "adb_port": 5575, "serial": "emulator-5574", "record_sha256": "must_be_captured_afresh_before_runtime" },
     "launches": 1,
     "command": ["emutrim", "start", "${CONTROL_AVD}", "--managed", "--no-slim", "--reservation-port=5574", "--reservation-sha256=${CURRENT_5574_SHA256}", "--timings"],
