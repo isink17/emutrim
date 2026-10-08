@@ -157,6 +157,11 @@ try {
             foreach($name in $names){if($saved[$name]){Set-Item "Function:\$name" -Value $saved[$name]}else{Remove-Item "Function:\$name" -ErrorAction SilentlyContinue}}
         }
     }
+    Assert-ET21Test 'native command runner forwards environment hashtable and lifecycle flag' {
+        $runner=New-ET21NativeCommandRunner;$log=Join-Path $temp 'native-runner-environment.log';$environment=@{ET21_SYNTHETIC_RUNNER_TOKEN='bound'}
+        $result=& $runner $env:ComSpec @('/d','/c','echo %ET21_SYNTHETIC_RUNNER_TOKEN%') $log 10 $environment $false
+        if($result.ExitCode -ne 0 -or $result.Output.Trim() -cne 'bound'){throw "Native runner argument binding failed: exit=$($result.ExitCode), output='$($result.Output)'"}
+    }
     $auth.baseline_identity.managed_sdk_path = $syntheticSdk
     $auth.baseline_identity.executable_path = Join-Path $syntheticSdk 'emulator\emulator.exe'
     $auth.baseline_identity.executable_sha256 = Get-ET21Hash $auth.baseline_identity.executable_path

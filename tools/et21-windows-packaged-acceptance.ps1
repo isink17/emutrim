@@ -162,6 +162,10 @@ function Invoke-ET21Native {
     return [pscustomobject]@{ ExitCode=$process.ExitCode; Output=$stdout; Error=$stderr; Pid=$processId; CreationTicks=$creationTicks; DurationMs=$process.ExitTime.Subtract($process.StartTime).TotalMilliseconds }
 }
 
+function New-ET21NativeCommandRunner {
+    return { param($file,$commandArgs,$log,$timeout,$environment,$lifecycle) Invoke-ET21Native $file $commandArgs $log $timeout $null $environment -Lifecycle:$lifecycle }.GetNewClosure()
+}
+
 function New-ET21EvidenceRoot {
     param([string] $Parent, [string] $Mode)
     if (-not $Parent) { $Parent = Join-Path $env:LOCALAPPDATA 'EmuTrim\ET-21-evidence' }
@@ -962,6 +966,7 @@ function Get-ET21PreflightObservation {
     $managedRootOverride = if ($authority -and $authority.mode -eq 'AuthorizedRetiredPair' -and -not [string]::IsNullOrWhiteSpace([string]$authority.managed_root)) { [IO.Path]::GetFullPath([string]$authority.managed_root) } else { [string]$env:EMUTRIM_HOME }
     if ($authority -and $authority.mode -eq 'AuthorizedRetiredPair' -and -not $managedRootOverride) { $blockers.Add('Read-only pair authority must specify its exact managed_root.') }
     $cliEnvironment = if ($managedRootOverride) { @{EMUTRIM_HOME=$managedRootOverride} } else { $null }
+    $commandRunner = New-ET21NativeCommandRunner
     $devices = Invoke-ET21Native $Executable @('devices','--json') (Join-Path $EvidenceRoot 'devices-json.log') 60 $null $cliEnvironment
     if ($devices.ExitCode -ne 0) { throw 'Packaged devices inventory failed; reservation/ADB ownership is unknown.' }
     $envelope = $devices.Output | ConvertFrom-Json -ErrorAction Stop
@@ -988,14 +993,14 @@ function Get-ET21PreflightObservation {
     $avdEvidence = $null
     if ($avd) {
         if ($avd.state -cne 'stopped') { $blockers.Add('Exact authority-bound managed AVD is not stopped.') }
-        $avdEvidence = Get-ET21ManagedAvdAcceptanceEvidence ${function:Invoke-ET21Native} $Executable $avd $managedRoot $sdk $EvidenceRoot
+        $avdEvidence = Get-ET21ManagedAvdAcceptanceEvidence $commandRunner $Executable $avd $managedRoot $sdk $EvidenceRoot
         foreach ($reason in $avdEvidence.blockers) { $blockers.Add([string]$reason) }
     } else { $blockers.Add('Exact managed AVD identity is unavailable for image and RAM validation.') }
     $baseline = $null
     if ($authority -and $authority.mode -eq 'AuthorizedRetiredPair' -and $authority.baseline_identity) {
         $expectedSdk = [IO.Path]::GetFullPath((Join-Path $managedRoot 'managed\sdk'))
         if ([IO.Path]::GetFullPath([string]$authority.baseline_identity.managed_sdk_path) -ine $expectedSdk) { $blockers.Add('Approved baseline SDK path differs from production managed SDK.') }
-        $baseline = Get-ET21ApprovedBaselineObservation $authority.baseline_identity ${function:Invoke-ET21Native} $EvidenceRoot
+        $baseline = Get-ET21ApprovedBaselineObservation $authority.baseline_identity $commandRunner $EvidenceRoot
         foreach ($reason in $baseline.blockers) { $blockers.Add([string]$reason) }
     } else { $blockers.Add('No exact owner-approved Emulator baseline identity was supplied.') }
     $adbVersion = $null
@@ -1072,9 +1077,7 @@ function Invoke-ET21ScenarioPlan {
 function Invoke-ET21ControlScenario {
     param($Scenario, $Auth, $Plan, [string] $Executable, [string] $EvidenceRoot, $Before, $Authority, [string] $ManagedRoot)
     if (-not $script:Et21ScenarioCommands) { $script:Et21ScenarioCommands = [Collections.Generic.List[object]]::new() }
-    $rawCommandRunner = if ($script:Et21CommandRunner) { $script:Et21CommandRunner } else {
-        { param($file,$commandArgs,$log,$timeout,$environment,$lifecycle) Invoke-ET21Native $file $commandArgs $log $timeout $null $environment -Lifecycle:$lifecycle }
-    }
+    $rawCommandRunner = if ($script:Et21CommandRunner) { $script:Et21CommandRunner } else { New-ET21NativeCommandRunner }
     $commandEvidence = $script:Et21ScenarioCommands
     $recordedCommandInvoker = ${function:Invoke-ET21RecordedCommand}
     $commandRunner = { param($file,$commandArgs,$log,$timeout,$environment,$lifecycle) & $recordedCommandInvoker $commandEvidence $rawCommandRunner $file $commandArgs $log $timeout $environment $lifecycle }.GetNewClosure()
