@@ -38,6 +38,7 @@ $report = [ordered]@{
     managed_root = $ManagedRoot
     sdk_root = $null
     initial_inventory = $null
+    preflight_target_inventory = $null
     avd = $null
     adb = $null
     emulator = $null
@@ -548,6 +549,23 @@ try {
         if (Test-Path -LiteralPath $adb) { $report.adb = ((Invoke-NativeCaptured -File $adb -Arguments @('version')).Output -join "`n").Trim() }
 
         if ($PreflightOnly -or (-not $RunRuntime -and -not $RunReuseRuntime)) {
+            if (-not (Test-Path -LiteralPath $adb -PathType Leaf)) { throw "ADB executable unavailable for authoritative preflight target observation: $adb" }
+            $adbDevices = Invoke-NativeCaptured -File $adb -Arguments @('devices')
+            $adbDevices.Output | Set-Content -LiteralPath (Join-Path $evidenceRoot 'preflight-adb-devices.log') -Encoding utf8
+            if ($adbDevices.ExitCode -ne 0) { throw "ADB target observation failed ($($adbDevices.ExitCode))." }
+            $freshInventory = ConvertFrom-EmuTrimJson (Invoke-EmuTrim -Arguments @('devices', '--json') -Name 'preflight-confirmed-devices')
+            if ($freshInventory.reservation_error) { throw "Preflight reservation/security validation failed: $($freshInventory.reservation_error)" }
+            if (-not $freshInventory.adb_available -or @($freshInventory.targets).Count -ne 0) { throw 'Preflight did not prove an available ADB observation with zero targets.' }
+            $preflightName = $AvdName
+            if (-not $preflightName) {
+                if (@($freshInventory.testlab_avds).Count -ne 1) { throw 'Preflight requires exactly one managed AVD or an explicit -AvdName.' }
+                $preflightName = [string]$freshInventory.testlab_avds[0].name
+            }
+            $preflightAvd = @($freshInventory.avds | Where-Object { $_.name -eq $preflightName -and $_.origin -eq 'managed' -and $_.ownership -eq 'managed' })
+            if ($preflightAvd.Count -ne 1 -or $preflightAvd[0].state -ne 'stopped') { throw 'Preflight did not positively prove the selected managed AVD is stopped.' }
+            if (@(Get-CimInstance Win32_Process | Where-Object { $_.Name -match '(?i)^(emulator|qemu).*\.exe$' -and $_.CommandLine -match [regex]::Escape($preflightName) }).Count -gt 0) { throw 'Matching Emulator/QEMU process exists during preflight.' }
+            $report.preflight_target_inventory = [ordered]@{ adb_available=$freshInventory.adb_available; target_count=@($freshInventory.targets).Count; avd_name=$preflightName; avd_state=$preflightAvd[0].state }
+            $report.initial_inventory.devices = $freshInventory
             Initialize-JobProbe
             $report.result = 'PREFLIGHT_ONLY_PASS'
             return
