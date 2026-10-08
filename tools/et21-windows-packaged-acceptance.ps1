@@ -778,7 +778,7 @@ function Get-ET21ManagedAvdConfiguration {
     if ($ramMatch.Groups[2].Value -match '(?i)^g$') { $ram *= 1024 }
     if ($ram -lt 1536 -or $ram -gt 8192) { throw 'Managed AVD RAM configuration is outside supported bounds.' }
     $image = Resolve-ET21ManagedSystemImage $SdkRoot $configuredImage
-    if ($image.identity.api -cne $apiMatch.Groups[1].Value -or $image.identity.abi -cne $abi -or [IO.Path]::GetFileName($image.path) -cne $abi) { throw 'Managed AVD and system image API/ABI identities are ambiguous or inconsistent.' }
+    if ($image.identity.api -cne $apiMatch.Groups[1].Value -or $image.identity.abi -cne $abi -or [IO.Path]::GetFileName($image.path.TrimEnd('\')) -cne $abi) { throw 'Managed AVD and system image API/ABI identities are ambiguous or inconsistent.' }
     $pathParts = @($image.path.TrimEnd('\') -split '\\')
     if ($pathParts.Count -lt 3 -or $pathParts[-2] -cne $image.identity.tag -or ($tag -and $tag -cne $image.identity.tag)) { throw 'Managed AVD and system image tag identities are ambiguous or inconsistent.' }
     return [ordered]@{config_path=$configPath;config_sha256=(Get-ET21Hash $configPath);configured_image_path=$configuredImage;image_path=$image.path;image_identity=$image.identity;image_metadata_source=$image.metadata_source;api=$apiMatch.Groups[1].Value;abi=$abi;tag=$image.identity.tag;ram_mb=$ram;ram_source='AVD config.ini hw.ramSize';configured_tag=$tag;guest_page_size_bytes=$null;page_size_metadata_source='not exposed by source.properties'}
@@ -800,7 +800,7 @@ function Get-ET21ManagedAvdDoctorEvidence {
     if ($systemCheck -and $AvdConfiguration) {
         $reportedPath = ([string]$systemCheck.message -replace '^system image:\s*','').Trim()
         try { $resolvedReported = [IO.Path]::GetFullPath($reportedPath) } catch { $resolvedReported = '' }
-        if ($resolvedReported -ine [string]$AvdConfiguration.image_path) { $blockers.Add('Packaged doctor system-image path differs from the safely resolved AVD image path.') }
+        if (-not $resolvedReported -or (Get-ET21CanonicalPath $resolvedReported) -ine (Get-ET21CanonicalPath ([string]$AvdConfiguration.image_path))) { $blockers.Add('Packaged doctor system-image path differs from the safely resolved AVD image path.') }
     } elseif (-not $AvdConfiguration) { $blockers.Add('Managed AVD system image identity was not established from config and source.properties.') }
     if ($AvdConfiguration -and -not (Test-Path -LiteralPath ([string]$AvdConfiguration.image_path) -PathType Container)) { $blockers.Add('Resolved managed system image directory is missing.') }
     $imageCheck = @($checks | Where-Object { $_.name -ceq 'image' } | Select-Object -First 1)
