@@ -2259,6 +2259,24 @@ mod tests {
 
     #[test]
     fn persistent_job_creation_and_reopen_close_all_handles() {
+        const NAME: &str =
+            "platform::windows::tests::persistent_job_creation_and_reopen_close_all_handles";
+        const CHILD_ENV: &str = "EMUTRIM_TEST_ISOLATED_JOB_HANDLE_COUNT";
+        if std::env::var_os(CHILD_ENV).is_none() {
+            let output = Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", NAME, "--test-threads=1", "--nocapture"])
+                .env(CHILD_ENV, "1")
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "isolated handle-count test failed:\n{}{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            print!("{}", String::from_utf8_lossy(&output.stdout));
+            return;
+        }
         let process = unsafe { GetCurrentProcess() };
         let mut baseline = 0;
         assert_ne!(unsafe { GetProcessHandleCount(process, &mut baseline) }, 0);

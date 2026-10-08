@@ -12,10 +12,31 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
+$syntheticOnly = $env:ET22_SYNTHETIC_TESTS -eq '1'
+$script:attemptId = [guid]::NewGuid().ToString('N')
+$script:mode = if ($syntheticOnly) { 'synthetic' } elseif ($PreflightOnly) { 'preflight' } elseif ($RunReuseRuntime) { 'reuse-runtime' } elseif ($RunRuntime) { 'runtime' } else { 'inspection' }
 $repo = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
+$report = $null
+function Get-PostStopProcessClassification {
+    param([uint32] $ExpectedPid, [uint64] $ExpectedCreationTicks, $Observation)
+    if ($null -eq $Observation -or $null -eq $Observation.ok) { return 'malformed_native_json' }
+    if (-not $Observation.ok) {
+        if ($Observation.stage -eq 'OpenProcess' -and $null -ne $Observation.win32_error -and [uint32]$Observation.win32_error -eq 87) { return 'absent' }
+        return 'observation_error'
+    }
+    if ($null -eq $Observation.pid -or $null -eq $Observation.creation_ticks -or $null -eq $Observation.state) { return 'malformed_native_json' }
+    if ([uint32]$Observation.pid -ne $ExpectedPid -or [uint64]$Observation.creation_ticks -eq 0) { return 'malformed_native_json' }
+    if ([uint64]$Observation.creation_ticks -ne $ExpectedCreationTicks) { return 'pid_reused' }
+    switch ([string]$Observation.state) {
+        'running' { return 'EXACT_OWNED_PROCESS_STILL_RUNNING_AFTER_RETIREMENT' }
+        'exited' { return 'exited_object_still_observable' }
+        default { return 'malformed_native_json' }
+    }
+}
 $binary = Join-Path $repo 'target\release\emutrim.exe'
-$evidenceRoot = Join-Path $ManagedRoot 'evidence'
-$null = New-Item -ItemType Directory -Path $evidenceRoot -Force
+$evidenceRoot = Join-Path (Join-Path $ManagedRoot 'evidence') "$script:mode-$ExpectedSha-$script:attemptId"
+if (Test-Path -LiteralPath $evidenceRoot) { throw "Unique evidence path already exists: $evidenceRoot" }
+$null = New-Item -ItemType Directory -Path $evidenceRoot
 $started = $false
 $script:activeLogPrefix = ''
 $report = [ordered]@{
@@ -53,9 +74,12 @@ $report = [ordered]@{
     reservation_inventory = $null
     reservation = $null
     reuse_cycles = @()
+    starting_pair_authorities = @()
+    current_starting_authority = $null
     launch_process = $null
     job_active_processes = $null
     process_topology = @()
+    post_stop_process_observations = @()
     topology_observation_attempts = @()
     job_active_processes_after_topology = $null
     negative_control = $null
@@ -68,6 +92,8 @@ $report = [ordered]@{
     job_quiescence = 'not_checked'
     result = 'preflight_incomplete'
     errors = [System.Collections.Generic.List[string]]::new()
+    evidence_mode = $script:mode
+    attempt_id = $script:attemptId
 }
 
 function Invoke-NativeCaptured {
@@ -145,11 +171,11 @@ function ConvertTo-ComparableLocalWindowsPath {
 
 function Save-Evidence {
     $report.finished_utc = [DateTime]::UtcNow.ToString('o')
-    New-Item -ItemType Directory -Path $evidenceRoot -Force | Out-Null
     $json = $report | ConvertTo-Json -Depth 12
-    $jsonName = if ($RunReuseRuntime) { 'et22-reuse-runtime-evidence.json' } else { 'et22-runtime-evidence.json' }
-    $markdownName = if ($RunReuseRuntime) { 'et22-reuse-runtime-evidence.md' } else { 'et22-runtime-evidence.md' }
-    Set-Content -LiteralPath (Join-Path $evidenceRoot $jsonName) -Value $json -Encoding utf8
+    $archivePair = 'unselected'
+    if ($report.reuse_cycles.Count -gt 0) { $archivePair = [string]$report.reuse_cycles[0].console_port }
+    elseif ($report.serial -match '^emulator-(\d+)$') { $archivePair = $Matches[1] }
+    $archivePrefix = "et22-$script:mode-$ExpectedSha-$archivePair-$script:attemptId"
     $lines = @(
         '# ET-22 Windows runtime evidence',
         '',
@@ -181,7 +207,15 @@ function Save-Evidence {
         if ($report.reuse_cycles.Count -eq 2) { $lines += "- Reuse generation inequality: $($report.reuse_cycles[1].job_generation) != $($report.reuse_cycles[0].job_generation)" }
         $lines += '- The harness did not sample transient RESERVED; proof is RETIRED generation A before cycle 2 and VERIFIED_ACTIVE generation B after successful start, with B different from A.'
     }
-    Set-Content -LiteralPath (Join-Path $evidenceRoot $markdownName) -Value $lines -Encoding utf8
+    Write-CreateOnlyEvidence -Path (Join-Path $evidenceRoot "$archivePrefix.json") -Text $json
+    Write-CreateOnlyEvidence -Path (Join-Path $evidenceRoot "$archivePrefix.md") -Text ($lines -join "`r`n")
+}
+
+function Write-CreateOnlyEvidence {
+    param([string] $Path, [string] $Text)
+    $bytes = [Text.UTF8Encoding]::new($false).GetBytes($Text)
+    $stream = [IO.File]::Open($Path, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write, [IO.FileShare]::None)
+    try { $stream.Write($bytes, 0, $bytes.Length) } finally { $stream.Dispose() }
 }
 
 function Read-ExactReservationRecord {
@@ -192,6 +226,20 @@ function Read-ExactReservationRecord {
     if ([int]$record.port -ne $Port -or [string]$record.serial -cne $Serial) { throw "Reservation identity mismatch for exact pair $Port." }
     if ($ExpectedAvdName -and [string]$record.avd.name -cne $ExpectedAvdName) { throw "Reservation AVD identity mismatch for exact pair $Port." }
     return [pscustomobject]@{ Record=$record; Sha256=(Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash; Path=$path }
+}
+
+function Get-ReservationNamespaceSnapshot {
+    $root = Join-Path $env:LOCALAPPDATA 'EmuTrim\reservations-v1'
+    $manifestPath = Join-Path $root 'manifest.json'
+    if (-not (Test-Path -LiteralPath $manifestPath -PathType Leaf)) { throw 'Reservation manifest is missing during failure snapshot.' }
+    $snapshot = [ordered]@{manifest_sha256=(Get-FileHash -LiteralPath $manifestPath -Algorithm SHA256).Hash;records=@{}}
+    foreach ($port in 5554..5682 | Where-Object { $_ % 2 -eq 0 }) {
+        $path = Join-Path $root "$port.lock"
+        if (-not (Test-Path -LiteralPath $path -PathType Leaf)) { throw "Reservation record $port.lock is missing during failure snapshot." }
+        $record = Get-Content -LiteralPath $path -Raw | ConvertFrom-Json -ErrorAction Stop
+        $snapshot.records[[string]$port] = [ordered]@{sha256=(Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash;state=$record.state;serial=$record.serial;windows_job=$record.windows_job}
+    }
+    return $snapshot
 }
 
 function Assert-RetiredRecord {
@@ -210,6 +258,53 @@ function Test-SameLauncherIdentity($A, $B) {
 
 function Assert-SamePair($Cycle1, $Cycle2) {
     if ([int]$Cycle1.console_port -ne [int]$Cycle2.console_port -or [string]$Cycle1.serial -cne [string]$Cycle2.serial) { throw 'Cycle 2 did not reuse the exact cycle 1 pair.' }
+}
+
+function Assert-ModeSelection {
+    param([bool] $Preflight, [bool] $Runtime, [bool] $ReuseRuntime)
+    if (@($Preflight,$Runtime,$ReuseRuntime | Where-Object { $_ }).Count -gt 1) { throw 'Choose exactly one of -PreflightOnly, -RunRuntime, or -RunReuseRuntime.' }
+}
+
+function Assert-NewRuntimeIdentity {
+    param([string] $PreviousGeneration, [string] $NewGeneration, $PreviousLauncher, $NewLauncher)
+    if ([string]::IsNullOrWhiteSpace($NewGeneration) -or $NewGeneration -ceq $PreviousGeneration) { throw 'Runtime reused a previous Job generation.' }
+    if ([uint32]$NewLauncher.pid -eq 0 -or [uint64]$NewLauncher.creation_ticks -eq 0 -or (Test-SameLauncherIdentity $PreviousLauncher $NewLauncher)) { throw 'Runtime reused or failed to establish a new exact launcher identity.' }
+}
+
+function Assert-CycleEntry {
+    param([int] $CycleIndex, [bool] $CycleOneComplete)
+    if ($CycleIndex -eq 2 -and -not $CycleOneComplete) { throw 'Cycle 2 cannot start before cycle 1 completes every acceptance gate.' }
+}
+
+function Assert-Throws {
+    param([scriptblock] $Action, [string] $ExpectedText)
+    try { & $Action; throw 'Synthetic assertion expected an exception.' }
+    catch {
+        if ($_.Exception.Message -eq 'Synthetic assertion expected an exception.') { throw }
+        if ($_.Exception.Message -notlike "*$ExpectedText*") { throw "Synthetic assertion received an unexpected exception: $($_.Exception.Message)" }
+    }
+}
+
+function Assert-PairLockAvailable {
+    param([int] $Port, [string] $Path)
+    $observation = Invoke-NativeJobProbe -Arguments @('pair-lock', $Path)
+    if (-not $observation.ok) { throw "Could not establish current pair lock state for $Port at $($observation.stage) (Win32 $($observation.win32_error))." }
+    if ($null -eq $observation.locked -or $observation.locked -isnot [bool]) { throw "Pair lock observation for $Port is malformed." }
+    if ($observation.locked) { throw "Reservation pair $Port is held by another cooperating process." }
+    return $observation
+}
+
+function Test-AuthenticatedRetiredPreState {
+    param($Record, [string] $Sha256, [string] $AvdPath, $InventoryReservation)
+    $historicalSha = '62763468F321AB86D40745D0A08AB6377175CD4417998648509716A21B2E0C03'
+    return ($Sha256 -ceq $historicalSha -and [int]$Record.schema_version -eq 1 -and $Record.state -ceq 'RETIRED' -and [int]$Record.port -eq 5574 -and
+        [string]$Record.serial -ceq 'emulator-5574' -and [string]$Record.avd.name -ceq 'EmuTrim_Managed' -and
+        (ConvertTo-ComparableLocalWindowsPath ([string]$Record.avd.path)) -ieq (ConvertTo-ComparableLocalWindowsPath $AvdPath) -and
+        [string]$Record.windows_job.generation -ceq '4657515c0bcf47b6040a9b2ff4c8be51' -and [uint32]$Record.windows_job.process_id -eq 28712 -and [uint64]$Record.windows_job.process_creation_ticks -eq [uint64]134359044710715888 -and
+        [int]$InventoryReservation.console_port -eq 5574 -and [int]$InventoryReservation.adb_port -eq 5575 -and
+        $InventoryReservation.state -ceq 'retired' -and $InventoryReservation.quarantined -eq $false -and
+        [string]$InventoryReservation.avd_name -ceq 'EmuTrim_Managed' -and
+        (ConvertTo-ComparableLocalWindowsPath ([string]$InventoryReservation.avd_path)) -ieq (ConvertTo-ComparableLocalWindowsPath $AvdPath))
 }
 
 function Assert-NamespaceDiff($Before, $After, [int] $SelectedPort, $ExpectedRetired) {
@@ -385,7 +480,7 @@ function Invoke-NativeJobProbe {
 
 function Initialize-JobProbe {
     $evidenceFull = [IO.Path]::GetFullPath($evidenceRoot).TrimEnd('\')
-    $basePath = Join-Path $evidenceFull "et22-job-probe-$ExpectedSha"
+    $basePath = Join-Path $evidenceFull "et22-job-probe-$ExpectedSha-$script:attemptId"
     $script:probeSourcePath = [IO.Path]::GetFullPath("$basePath.c")
     $objectPath = [IO.Path]::GetFullPath("$basePath.obj")
     $script:probeExecutablePath = [IO.Path]::GetFullPath("$basePath.exe")
@@ -394,11 +489,7 @@ function Initialize-JobProbe {
         if (-not $path.StartsWith($evidencePrefix, [StringComparison]::OrdinalIgnoreCase) -or [IO.Path]::GetDirectoryName($path) -ine $evidenceFull) { throw "Native probe path escapes evidence root: $path" }
         $systemTemp = [IO.Path]::GetFullPath([IO.Path]::GetTempPath()).TrimEnd('\') + '\'
         if ($path.StartsWith($systemTemp, [StringComparison]::OrdinalIgnoreCase)) { throw "Native probe path is beneath system Temp: $path" }
-        if (Test-Path -LiteralPath $path) {
-            $existing = Get-Item -LiteralPath $path -Force
-            if ($existing.PSIsContainer) { throw "Native probe artifact is not a regular file: $path" }
-            Remove-Item -LiteralPath $path -Force -ErrorAction Stop
-        }
+        if (Test-Path -LiteralPath $path) { throw "Unique native probe artifact already exists: $path" }
     }
     $source = @'
 #define _WIN32_WINNT 0x0601
@@ -409,12 +500,34 @@ function Initialize-JobProbe {
 #include <stdlib.h>
 static int invalid(void) { fwprintf(stderr, L"invalid arguments\n"); return 2; }
 static int process_observation(DWORD pid) {
-    HANDLE process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+    HANDLE process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE, FALSE, pid);
     if (!process) { printf("{\"ok\":false,\"stage\":\"OpenProcess\",\"win32_error\":%lu}\n", GetLastError()); return 0; }
     FILETIME creation, exited, kernel, user;
     if (!GetProcessTimes(process, &creation, &exited, &kernel, &user)) { DWORD e=GetLastError(); CloseHandle(process); printf("{\"ok\":false,\"stage\":\"GetProcessTimes\",\"win32_error\":%lu}\n", e); return 0; }
-    ULARGE_INTEGER ticks; ticks.LowPart=creation.dwLowDateTime; ticks.HighPart=creation.dwHighDateTime; CloseHandle(process);
-    printf("{\"ok\":true,\"pid\":%lu,\"creation_ticks\":\"%llu\"}\n", pid, (unsigned long long)ticks.QuadPart); return 0;
+    ULARGE_INTEGER ticks; ticks.LowPart=creation.dwLowDateTime; ticks.HighPart=creation.dwHighDateTime;
+    DWORD wait=WaitForSingleObject(process,0);
+    if (wait==WAIT_FAILED) { DWORD e=GetLastError(); CloseHandle(process); printf("{\"ok\":false,\"stage\":\"WaitForSingleObject\",\"win32_error\":%lu}\n",e); return 0; }
+    if (wait!=WAIT_TIMEOUT && wait!=WAIT_OBJECT_0) { CloseHandle(process); printf("{\"ok\":false,\"stage\":\"WaitForSingleObject\",\"wait_result\":%lu}\n",wait); return 0; }
+    if (wait==WAIT_OBJECT_0) {
+        DWORD exit_code=0;
+        if (!GetExitCodeProcess(process,&exit_code)) { DWORD e=GetLastError(); CloseHandle(process); printf("{\"ok\":false,\"stage\":\"GetExitCodeProcess\",\"win32_error\":%lu}\n",e); return 0; }
+        CloseHandle(process);
+        printf("{\"ok\":true,\"pid\":%lu,\"creation_ticks\":\"%llu\",\"state\":\"exited\",\"exit_code\":%lu}\n",pid,(unsigned long long)ticks.QuadPart,exit_code); return 0;
+    }
+    CloseHandle(process);
+    printf("{\"ok\":true,\"pid\":%lu,\"creation_ticks\":\"%llu\",\"state\":\"running\"}\n",pid,(unsigned long long)ticks.QuadPart); return 0;
+}
+static int pair_lock_observation(const wchar_t *path) {
+    HANDLE file=CreateFileW(path,GENERIC_READ|GENERIC_WRITE,FILE_SHARE_READ|FILE_SHARE_WRITE|FILE_SHARE_DELETE,NULL,OPEN_EXISTING,FILE_FLAG_OPEN_REPARSE_POINT,NULL);
+    if (file==INVALID_HANDLE_VALUE) { DWORD e=GetLastError(); printf("{\"ok\":false,\"stage\":\"CreateFileW\",\"win32_error\":%lu}\n",e); return 0; }
+    OVERLAPPED overlapped={0};
+    if (!LockFileEx(file,LOCKFILE_FAIL_IMMEDIATELY|LOCKFILE_EXCLUSIVE_LOCK,0,1,0,&overlapped)) {
+        DWORD e=GetLastError(); CloseHandle(file);
+        if (e==ERROR_LOCK_VIOLATION) { printf("{\"ok\":true,\"locked\":true}\n"); return 0; }
+        printf("{\"ok\":false,\"stage\":\"LockFileEx\",\"win32_error\":%lu}\n",e); return 0;
+    }
+    if (!UnlockFileEx(file,0,1,0,&overlapped)) { DWORD e=GetLastError(); CloseHandle(file); printf("{\"ok\":false,\"stage\":\"UnlockFileEx\",\"win32_error\":%lu}\n",e); return 0; }
+    CloseHandle(file); printf("{\"ok\":true,\"locked\":false}\n"); return 0;
 }
 static int parse_pid(const wchar_t *text, DWORD *pid) {
     wchar_t *end=NULL; unsigned long value;
@@ -446,6 +559,7 @@ static int job_process_observation(const wchar_t *generation,DWORD pid) {
 }
 int wmain(int argc,wchar_t **argv) {
     if (argc==3 && _wcsicmp(argv[1],L"process")==0) { DWORD pid; if (!parse_pid(argv[2],&pid)) return invalid(); return process_observation(pid); }
+    if (argc==3 && _wcsicmp(argv[1],L"pair-lock")==0) return pair_lock_observation(argv[2]);
     if (argc==3 && _wcsicmp(argv[1],L"job")==0) { if (!valid_generation(argv[2])) return invalid(); return job_observation(argv[2]); }
     if (argc==4 && _wcsicmp(argv[1],L"job-process")==0) { DWORD pid; if (!valid_generation(argv[2])||!parse_pid(argv[3],&pid)) return invalid(); return job_process_observation(argv[2],pid); }
     return invalid();
@@ -467,14 +581,116 @@ int wmain(int argc,wchar_t **argv) {
     $second = Invoke-NativeJobProbe -Arguments @('process',[string]$PID)
         if (-not $first.ok -or -not $second.ok -or [uint32]$first.pid -ne [uint32]$PID -or [uint32]$second.pid -ne [uint32]$PID) { throw 'Native process smoke test did not observe the current PowerShell PID.' }
     $firstTicks = [uint64]$first.creation_ticks; $secondTicks = [uint64]$second.creation_ticks
-    if ($firstTicks -eq 0 -or $firstTicks -ne $secondTicks) { throw 'Native process smoke test returned zero or unstable creation ticks.' }
+    if ($firstTicks -eq 0 -or $firstTicks -ne $secondTicks -or $first.state -cne 'running' -or $second.state -cne 'running') { throw 'Native process smoke test did not return running with stable nonzero creation ticks.' }
     $report.probe_smoke_first = $first
     $report.probe_smoke_second = $second
+    $child = [Diagnostics.Process]::new()
+    $child.StartInfo = [Diagnostics.ProcessStartInfo]::new()
+    $child.StartInfo.FileName = $env:ComSpec
+    $child.StartInfo.Arguments = '/d /c exit 0'
+    $child.StartInfo.UseShellExecute = $false
+    $child.StartInfo.CreateNoWindow = $true
+    if (-not $child.Start()) { throw 'Native exited-process smoke child did not start.' }
+    try {
+        $child.WaitForExit()
+        $exitedFirst = Invoke-NativeJobProbe -Arguments @('process',[string]$child.Id)
+        if ($exitedFirst.ok) {
+            $exitedSecond = Invoke-NativeJobProbe -Arguments @('process',[string]$child.Id)
+            if ($exitedFirst.state -cne 'exited' -or $exitedSecond.state -cne 'exited' -or
+                [uint64]$exitedFirst.creation_ticks -eq 0 -or [uint64]$exitedFirst.creation_ticks -ne [uint64]$exitedSecond.creation_ticks) {
+                throw 'Native exited-process smoke test did not preserve the same signaled process identity.'
+            }
+            $report.probe_exited_smoke = @($exitedFirst,$exitedSecond)
+        } elseif ($exitedFirst.stage -eq 'OpenProcess' -and [uint32]$exitedFirst.win32_error -eq 87) {
+            $report.probe_exited_smoke = [ordered]@{ result='process object disappeared'; observation=$exitedFirst }
+        } else { throw "Native exited-process smoke observation failed at $($exitedFirst.stage) (Win32 $($exitedFirst.win32_error))." }
+    } finally { $child.Dispose() }
     $report.job_probe = 'PASS'; $report.probe_process_pid = [int]$PID; $report.probe_creation_ticks = $firstTicks
 }
 
+if ($syntheticOnly) {
+    try {
+        Assert-ModeSelection -Preflight $false -Runtime $false -ReuseRuntime $false
+        Assert-Throws { Assert-ModeSelection -Preflight $true -Runtime $true -ReuseRuntime $false } 'Choose exactly one'
+        Assert-CycleEntry -CycleIndex 1 -CycleOneComplete $false
+        Assert-Throws { Assert-CycleEntry -CycleIndex 2 -CycleOneComplete $false } 'cannot start before cycle 1'
+        Assert-CycleEntry -CycleIndex 2 -CycleOneComplete $true
+        $oldLauncher = [pscustomobject]@{pid=77;creation_ticks=[uint64]100}
+        $newLauncher = [pscustomobject]@{pid=77;creation_ticks=[uint64]101}
+        Assert-NewRuntimeIdentity -PreviousGeneration ('a' * 32) -NewGeneration ('b' * 32) -PreviousLauncher $oldLauncher -NewLauncher $newLauncher
+        Assert-Throws { Assert-NewRuntimeIdentity -PreviousGeneration ('a' * 32) -NewGeneration ('a' * 32) -PreviousLauncher $oldLauncher -NewLauncher $newLauncher } 'Job generation'
+        Assert-Throws { Assert-NewRuntimeIdentity -PreviousGeneration ('a' * 32) -NewGeneration ('b' * 32) -PreviousLauncher $oldLauncher -NewLauncher $oldLauncher } 'launcher identity'
+
+        $running = [pscustomobject]@{ok=$true;pid=42;creation_ticks='100';state='running'}
+        $exited = [pscustomobject]@{ok=$true;pid=42;creation_ticks='100';state='exited';exit_code=0}
+        $assertions = @(
+            @([pscustomobject]@{ok=$false;stage='OpenProcess';win32_error=87},'absent'),
+            @($running,'EXACT_OWNED_PROCESS_STILL_RUNNING_AFTER_RETIREMENT'),
+            @($exited,'exited_object_still_observable'),
+            @([pscustomobject]@{ok=$true;pid=42;creation_ticks='101';state='running'},'pid_reused'),
+            @([pscustomobject]@{ok=$false;stage='OpenProcess';win32_error=5},'observation_error'),
+            @([pscustomobject]@{ok=$false;stage='GetProcessTimes';win32_error=5},'observation_error'),
+            @([pscustomobject]@{ok=$false;stage='WaitForSingleObject';win32_error=6},'observation_error'),
+            @([pscustomobject]@{ok=$false;stage='WaitForSingleObject';wait_result=128},'observation_error'),
+            @([pscustomobject]@{ok=$true;pid=42},'malformed_native_json')
+        )
+        foreach ($assertion in $assertions) {
+            $actual = Get-PostStopProcessClassification -ExpectedPid 42 -ExpectedCreationTicks 100 -Observation $assertion[0]
+            if ($actual -cne $assertion[1]) { throw "Synthetic classifier mismatch: expected $($assertion[1]), got $actual." }
+        }
+        Assert-Throws { $null = '{"ok":' | ConvertFrom-Json -ErrorAction Stop } ''
+
+        $avdPath = '\\?\C:\Users\Ivan\.emutrim-testlab\managed\avd\EmuTrim_Managed.avd'
+        $retiredRecord = [pscustomobject]@{schema_version=1;state='RETIRED';port=5574;serial='emulator-5574';avd=[pscustomobject]@{name='EmuTrim_Managed';path=$avdPath};windows_job=[pscustomobject]@{generation='4657515c0bcf47b6040a9b2ff4c8be51';process_id=28712;process_creation_ticks=[uint64]134359044710715888}}
+        $inventoryRetired = [pscustomobject]@{console_port=5574;adb_port=5575;state='retired';quarantined=$false;avd_name='EmuTrim_Managed';avd_path=$avdPath}
+        $retiredSha = '62763468F321AB86D40745D0A08AB6377175CD4417998648509716A21B2E0C03'
+        if (-not (Test-AuthenticatedRetiredPreState -Record $retiredRecord -Sha256 $retiredSha -AvdPath $avdPath -InventoryReservation $inventoryRetired)) { throw 'Synthetic current RETIRED authority was refused.' }
+        if (Test-AuthenticatedRetiredPreState -Record $retiredRecord -Sha256 ('0' * 64) -AvdPath $avdPath -InventoryReservation $inventoryRetired) { throw 'Synthetic mismatched RETIRED hash was accepted.' }
+        $activeRecord = [pscustomobject]@{port=5574;serial='emulator-5574';avd=[pscustomobject]@{name='EmuTrim_Managed';path=$avdPath};windows_job=$retiredRecord.windows_job}
+        Assert-RetiredRecord -Read ([pscustomobject]@{Record=$retiredRecord}) -ActiveRecord $activeRecord
+        $retiredRecord.state = 'SAFE_ABORT'
+        Assert-Throws { Assert-RetiredRecord -Read ([pscustomobject]@{Record=$retiredRecord}) -ActiveRecord $activeRecord } 'Post-stop RETIRED'
+        $retiredRecord.state = 'RETIRED'
+        $before = [pscustomobject]@{manifest='m';records=@{'5574'=[pscustomobject]@{sha256='old'};'5572'=[pscustomobject]@{sha256='same'}}}
+        $after = [pscustomobject]@{manifest='m';records=@{'5574'=[pscustomobject]@{sha256='new';state='RETIRED';serial=$activeRecord.serial;avd_name='EmuTrim_Managed';avd_path=$avdPath;windows_job=$activeRecord.windows_job};'5572'=[pscustomobject]@{sha256='same'}}}
+        $expected = [pscustomobject]@{Record=$retiredRecord;Sha256='new'}
+        Assert-NamespaceDiff -Before $before -After $after -SelectedPort 5574 -ExpectedRetired $expected
+        $after.records['5572'].sha256 = 'changed'
+        Assert-Throws { Assert-NamespaceDiff -Before $before -After $after -SelectedPort 5574 -ExpectedRetired $expected } 'Unselected reservation record changed'
+
+        $report.msvc = Initialize-MsvcEnvironment
+        Initialize-JobProbe
+        if ((Get-PostStopProcessClassification -ExpectedPid $report.probe_process_pid -ExpectedCreationTicks $report.probe_creation_ticks -Observation $report.probe_smoke_first) -ne 'EXACT_OWNED_PROCESS_STILL_RUNNING_AFTER_RETIREMENT') { throw 'Compiled native probe running-process fixture failed.' }
+        $exitedObservation = @($report.probe_exited_smoke | Where-Object { $_.ok }) | Select-Object -First 1
+        if ($exitedObservation -and (Get-PostStopProcessClassification -ExpectedPid $exitedObservation.pid -ExpectedCreationTicks ([uint64]$exitedObservation.creation_ticks) -Observation $exitedObservation) -ne 'exited_object_still_observable') { throw 'Compiled native probe exited-process fixture failed.' }
+
+        $lockFixturePath = Join-Path $evidenceRoot 'pair-lock-fixture.lock'
+        $fixtureStream = [IO.File]::Open($lockFixturePath,[IO.FileMode]::CreateNew,[IO.FileAccess]::ReadWrite,([IO.FileShare]::ReadWrite -bor [IO.FileShare]::Delete))
+        try {
+            $freeObservation = Invoke-NativeJobProbe -Arguments @('pair-lock',$lockFixturePath)
+            if (-not $freeObservation.ok -or $freeObservation.locked) { throw 'Compiled pair-lock probe failed the unlocked fixture.' }
+            $fixtureStream.Lock(0,1)
+            $heldObservation = Invoke-NativeJobProbe -Arguments @('pair-lock',$lockFixturePath)
+            if (-not $heldObservation.ok -or -not $heldObservation.locked) { throw 'Compiled pair-lock probe failed the held fixture.' }
+            $fixtureStream.Unlock(0,1)
+        } finally { $fixtureStream.Dispose() }
+        $report.harness_self_checks = @('mode exclusivity','running/exited process classification','PID reuse','unavailable PID','query/wait errors','malformed native JSON','exact running process rejection','current RETIRED authority identity','prior Job generation inequality','launcher PID and creation tick inequality','post-stop RETIRED identity','reservation namespace diff','cycle 2 blocked after cycle 1 failure','pair lock free/held fixtures')
+        $report.pair_lock_fixtures = [ordered]@{unheld=$freeObservation;held=$heldObservation}
+        $report.result = 'ET22_SYNTHETIC_CLASSIFIER_PASS'
+        Write-Output $report.result
+    } catch {
+        $report.result = 'ET22_SYNTHETIC_FAILED'
+        $report.errors.Add($_.Exception.Message)
+        Write-Error $_
+    } finally {
+        try { Save-Evidence } catch { Write-Warning "Could not save synthetic evidence: $($_.Exception.Message)" }
+    }
+    if ($report.result -ne 'ET22_SYNTHETIC_CLASSIFIER_PASS') { exit 1 }
+    exit 0
+}
+
 try {
-    if (@([bool]$PreflightOnly,[bool]$RunRuntime,[bool]$RunReuseRuntime | Where-Object { $_ }).Count -gt 1) { throw 'Choose exactly one of -PreflightOnly, -RunRuntime, or -RunReuseRuntime.' }
+    Assert-ModeSelection -Preflight ([bool]$PreflightOnly) -Runtime ([bool]$RunRuntime) -ReuseRuntime ([bool]$RunReuseRuntime)
     if (-not [Environment]::Is64BitOperatingSystem -or $env:PROCESSOR_ARCHITECTURE -ne 'AMD64') {
         throw 'ET-22 runtime acceptance requires Windows x86_64 / AMD64.'
     }
@@ -663,13 +879,14 @@ try {
         $physical = @($inventory.targets | Where-Object { $_.identity -eq 'physical' -and $_.state -in @('device','offline','unauthorized') })
         if ($physical.Count -gt 0) { throw 'Physical ADB target present; runtime mutation refused. Disconnect it before acceptance.' }
         if ($inventory.targets | Where-Object identity -in @('unknown') ) { throw 'Unknown ADB target present; runtime mutation refused.' }
+        if (@($inventory.targets).Count -ne 0) { throw 'Runtime acceptance requires zero ADB targets before launch.' }
         if ($report.avd.state -eq 'running') { throw 'Selected managed AVD is already running; script will not adopt it.' }
         if (-not (Test-Path -LiteralPath $managedAdb)) { throw "Managed ADB missing: $managedAdb" }
         if ($report.adb -notmatch 'Android Debug Bridge version') { $report.adb = ((Invoke-NativeCaptured -File $adb -Arguments @('version')).Output -join "`n").Trim() }
         $devicesResult = Invoke-NativeCaptured -File $managedAdb -Arguments @('devices')
         if ($devicesResult.ExitCode -ne 0) { throw "Managed ADB server/device query failed ($($devicesResult.ExitCode))." }
         $devices = $devicesResult.Output -join "`n"
-        if ($devices -match '(?m)^emulator-\d+\s+device\s*$') { throw 'An emulator transport is already online; runtime mutation refused.' }
+        if ($devices -match '(?m)^\S+\s+(device|offline|unauthorized|bootloader|recovery|sideload|no permissions|connecting)\s*$') { throw 'An ADB transport is already online or unresolved; runtime mutation refused.' }
 
         $reusePort = $null
         $cycleCount = if ($RunReuseRuntime) { 2 } else { 1 }
@@ -680,22 +897,80 @@ try {
             if (-not (Test-Path -LiteralPath $pairPath -PathType Leaf)) { throw "Registered reservation file missing during namespace snapshot: $pairPath" }
             $pairRecord = Get-Content -LiteralPath $pairPath -Raw | ConvertFrom-Json -ErrorAction Stop
             if ([int]$pairRecord.port -ne $pairPort -or [string]$pairRecord.serial -cne "emulator-$pairPort") { throw "Invalid exact reservation record in namespace snapshot: $pairPath" }
-            $namespaceBefore.records[[string]$pairPort] = [ordered]@{ sha256=(Get-FileHash -LiteralPath $pairPath -Algorithm SHA256).Hash; state=$pairRecord.state; serial=$pairRecord.serial; avd_name=$pairRecord.avd.name; avd_path=$pairRecord.avd.path; windows_job=$pairRecord.windows_job }
+            $namespaceBefore.records[[string]$pairPort] = [ordered]@{ sha256=(Get-FileHash -LiteralPath $pairPath -Algorithm SHA256).Hash; state=$pairRecord.state; serial=$pairRecord.serial; avd_name=$pairRecord.avd.name; avd_path=$pairRecord.avd.path; windows_job=$pairRecord.windows_job; record=$pairRecord }
         }
         $report.namespace_before = $namespaceBefore
+        $authenticatedPreRetired = $null
+        $cycleOneComplete = $false
+        $startingPairAuthorities = @{}
+        if ($RunReuseRuntime) {
+            $eligiblePairs = @($inventory.reservations | Where-Object { $_.state -in @('retired','safe-abort','safe_abort') })
+            if ($eligiblePairs.Count -eq 0) { throw 'Production inventory has no SAFE_ABORT or RETIRED pair eligible for reuse acceptance.' }
+            foreach ($eligible in $eligiblePairs) {
+                $candidatePort = [int]$eligible.console_port
+                $candidate = $namespaceBefore.records[[string]$candidatePort]
+                if ($null -eq $candidate -or [string]$candidate.serial -cne "emulator-$candidatePort") { throw "Production eligible pair $candidatePort is absent from the exact namespace snapshot." }
+                $candidatePath = Join-Path $namespaceRoot "$candidatePort.lock"
+                $candidateRead = Read-ExactReservationRecord -Port $candidatePort -Serial "emulator-$candidatePort"
+                if ($candidateRead.Sha256 -cne $candidate.sha256 -or $eligible.quarantined -ne $false -or [int]$eligible.adb_port -ne ($candidatePort + 1)) { throw "Production eligibility and exact record binding disagree for pair $candidatePort." }
+                if ($candidate.record.avd.name -and [string]$candidate.record.avd.name -cne $AvdName) { throw "Eligible pair $candidatePort is bound to a different AVD." }
+                if ($candidate.record.avd.path -and (ConvertTo-ComparableLocalWindowsPath ([string]$candidate.record.avd.path)) -ine (ConvertTo-ComparableLocalWindowsPath (Split-Path $selectedAvd.config_path -Parent))) { throw "Eligible pair $candidatePort has a different AVD path." }
+                if ($candidate.state -ceq 'RETIRED') {
+                    if ($candidatePort -ne 5574 -or -not (Test-AuthenticatedRetiredPreState -Record $candidate.record -Sha256 $candidate.sha256 -AvdPath (Split-Path $selectedAvd.config_path -Parent) -InventoryReservation $eligible)) { throw "RETIRED pair $candidatePort does not match the specifically authorized current durable authority." }
+                    $generation = [string]$candidate.record.windows_job.generation
+                    $previousJob = Invoke-NativeJobProbe -Arguments @('job', $generation)
+                    if ($previousJob.ok) {
+                        if ([uint32]$previousJob.active_processes -ne 0) { throw "Previous RETIRED Job $generation still has active processes." }
+                    } elseif ($previousJob.stage -ne 'OpenJobObject' -or [uint32]$previousJob.win32_error -ne 2) {
+                        throw "Previous RETIRED Job $generation could not be proven absent or quiescent."
+                    }
+                } elseif ($candidate.state -cne 'SAFE_ABORT') { throw "Production eligible pair $candidatePort has unsupported exact record state $($candidate.state)." }
+                $listeners = @(Get-NetTCPConnection -State Listen -LocalPort @($candidatePort,($candidatePort + 1)) -ErrorAction SilentlyContinue)
+                if ($listeners.Count -gt 0) { throw "Console or ADB listener exists for eligible pair $candidatePort." }
+                $lockObservation = Assert-PairLockAvailable -Port $candidatePort -Path $candidatePath
+                $startingAuthority = [ordered]@{
+                    port=$candidatePort; serial="emulator-$candidatePort"; state=$candidate.state
+                    record_sha256=$candidate.sha256; pair_lock=$lockObservation
+                    previous_job_generation=$candidate.record.windows_job.generation
+                    previous_launcher_pid=$candidate.record.windows_job.process_id
+                    previous_launcher_creation_ticks=[string]$candidate.record.windows_job.process_creation_ticks
+                    classification=if ($candidate.state -ceq 'RETIRED') {'CURRENT_DURABLE_RETIRED_AUTHORITY_VERIFIED'} else {'SAFE_ABORT'}
+                }
+                $startingPairAuthorities[[string]$candidatePort] = [pscustomobject]$startingAuthority
+                $report.starting_pair_authorities += [pscustomobject]$startingAuthority
+            }
+        }
         for ($cycleIndex = 1; $cycleIndex -le $cycleCount; $cycleIndex++) {
+        Assert-CycleEntry -CycleIndex $cycleIndex -CycleOneComplete $cycleOneComplete
         $script:activeLogPrefix = if ($RunReuseRuntime) { "reuse-cycle$cycleIndex-" } else { '' }
         $report.process_topology = @(); $report.topology_observation_attempts = @(); $report.reservation = $null; $report.stop_output = $null; $report.status_output = $null; $report.serial = $null
         $report.start_output = $null; $report.start_cli_exited = $false
         if ($RunReuseRuntime -and $cycleIndex -eq 2) {
             $retiredBefore = Read-ExactReservationRecord -Port $reusePort -Serial "emulator-$reusePort" -ExpectedAvdName $AvdName
             if ($retiredBefore.Sha256 -cne $report.reuse_cycles[0].post_stop_record_sha256 -or $retiredBefore.Record.state -cne 'RETIRED' -or $retiredBefore.Record.windows_job.generation -cne $report.reuse_cycles[0].job_generation) { throw 'Cycle 1 RETIRED authority changed before cycle 2.' }
+            $betweenNamespace = Get-ReservationNamespaceSnapshot
+            if ($betweenNamespace.manifest_sha256 -cne $namespaceBefore.manifest) { throw 'Reservation manifest changed between reuse cycles.' }
+            foreach ($key in $namespaceBefore.records.Keys) {
+                $expectedHash = if ([int]$key -eq $reusePort) { $report.reuse_cycles[0].post_stop_record_sha256 } else { $namespaceBefore.records[$key].sha256 }
+                if ($betweenNamespace.records[$key].sha256 -cne $expectedHash) { throw "Reservation record $key.lock changed unexpectedly between reuse cycles." }
+            }
+            $report.between_cycle_namespace = $betweenNamespace
             $between = ConvertFrom-EmuTrimJson (Invoke-EmuTrim -Arguments @('devices', '--json') -Name 'between-cycle-devices')
             if (-not $between.adb_available -or $between.targets.Count -ne 0) { throw 'Between-cycle ADB inventory is unavailable or nonempty.' }
             if (Get-NetTCPConnection -State Listen -LocalPort $reusePort -ErrorAction SilentlyContinue) { throw 'Between-cycle console listener remains.' }
+            $betweenJob = Invoke-NativeJobProbe -Arguments @('job', [string]$report.reuse_cycles[0].job_generation)
+            if ($betweenJob.ok) {
+                if ([uint32]$betweenJob.active_processes -ne 0) { throw 'Cycle 1 Job has active processes between reuse cycles.' }
+            } elseif ($betweenJob.stage -ne 'OpenJobObject' -or [uint32]$betweenJob.win32_error -ne 2) { throw 'Cycle 1 Job is neither absent nor positively quiescent between reuse cycles.' }
+            $report.between_cycle_job = $betweenJob
+            foreach ($captured in $report.reuse_cycles[0].process_topology) {
+                $observation = Invoke-NativeJobProbe -Arguments @('process', [string]$captured.pid)
+                $classification = Get-PostStopProcessClassification -ExpectedPid ([uint32]$captured.pid) -ExpectedCreationTicks ([uint64]$captured.creation_ticks) -Observation $observation
+                if ($classification -in @('EXACT_OWNED_PROCESS_STILL_RUNNING_AFTER_RETIREMENT','observation_error','malformed_native_json')) { throw "Cycle 1 captured process $($captured.pid) is not proven stopped between reuse cycles: $classification." }
+            }
             $managedAdbNow = Join-Path (Join-Path $ManagedRoot 'managed\sdk') 'platform-tools\adb.exe'
             $adbNow = Invoke-NativeCaptured -File $managedAdbNow -Arguments @('devices')
-            if ($adbNow.ExitCode -ne 0 -or ($adbNow.Output -join "`n") -match '(?m)^emulator-\d+\s+device\s*$') { throw 'Between-cycle managed ADB observation failed or found an emulator target.' }
+            if ($adbNow.ExitCode -ne 0 -or ($adbNow.Output -join "`n") -match '(?m)^\S+\s+(device|offline|unauthorized|bootloader|recovery|sideload|no permissions|connecting)\s*$') { throw 'Between-cycle managed ADB observation failed or found an ADB target.' }
             if (@(Get-CimInstance Win32_Process | Where-Object { $_.Name -match '(?i)^(emulator|qemu).*\.exe$' -and $_.CommandLine -match [regex]::Escape($AvdName) }).Count -gt 0) { throw 'Between-cycle matching Emulator/QEMU process remains.' }
             $managedBetween = ConvertFrom-EmuTrimJson (Invoke-EmuTrim -Arguments @('devices', '--json') -Name 'between-cycle-managed-state')
             $managedState = @($managedBetween.avds | Where-Object { $_.name -eq $AvdName -and $_.origin -eq 'managed' -and $_.ownership -eq 'managed' })
@@ -713,10 +988,27 @@ try {
 
         $port = [int]$serialMatch.Groups[1].Value
         if ($RunReuseRuntime) {
+            $oldPrefix = $script:activeLogPrefix
+            $script:activeLogPrefix = "reuse-cycle$cycleIndex-port$port-"
+            foreach ($log in @(Get-ChildItem -LiteralPath $evidenceRoot -File -Filter "$oldPrefix*")) {
+                $newName = $log.Name.Replace($oldPrefix, $script:activeLogPrefix)
+                $newPath = Join-Path $evidenceRoot $newName
+                if (Test-Path -LiteralPath $newPath) { throw "Port-specific cycle log already exists: $newPath" }
+                Move-Item -LiteralPath $log.FullName -Destination $newPath
+            }
+        }
+        if ($RunReuseRuntime) {
             if ($cycleIndex -eq 1) {
                 $reusePort = $port
                 $prior = $namespaceBefore.records[[string]$port]
-                if ($prior.state -cne 'SAFE_ABORT') { throw "Cycle 1 selected pair $port was $($prior.state), expected SAFE_ABORT; no historical or unexplained RETIRED state is accepted." }
+                if ($null -eq $prior -or -not $startingPairAuthorities.ContainsKey([string]$port)) { throw "Cycle 1 selected pair $port without a fully verified eligible starting authority." }
+                if ($prior.state -ceq 'SAFE_ABORT') { $authenticatedPreRetired = $null }
+                elseif ($prior.state -ceq 'RETIRED') {
+                    $authority = $startingPairAuthorities[[string]$port]
+                    if ($authority.classification -cne 'CURRENT_DURABLE_RETIRED_AUTHORITY_VERIFIED') { throw 'Cycle 1 RETIRED pre-state was not classified as current durable authority.' }
+                    $authenticatedPreRetired = [pscustomobject]@{ generation=[string]$prior.record.windows_job.generation; launcher_identity=[pscustomobject]@{pid=[uint32]$prior.record.windows_job.process_id;creation_ticks=[uint64]$prior.record.windows_job.process_creation_ticks}; sha256=$prior.sha256; classification=$authority.classification }
+                    $report.current_starting_authority = $authority.classification
+                } else { throw "Cycle 1 selected pair $port was $($prior.state); only SAFE_ABORT or the specifically authenticated 5574 RETIRED authority is eligible." }
             } elseif ($port -ne $reusePort -or $serial -cne "emulator-$reusePort") {
                 try { $null = Invoke-EmuTrim -Arguments @('stop', $serial) -Name 'wrong-pair-cleanup-stop'; $started = $false } catch { $report.errors.Add("Exact-serial cleanup of wrong cycle-2 pair failed: $($_.Exception.Message)") }
                 throw "Same-pair reuse failed: cycle 2 selected $port/$serial after cycle 1 selected $reusePort."
@@ -742,10 +1034,13 @@ try {
         $recordedAvdPath = ConvertTo-ComparableLocalWindowsPath ([string]$record.avd.path)
         if (-not [string]::Equals($recordedAvdPath, $expectedAvdPath, [StringComparison]::OrdinalIgnoreCase)) { throw 'Durable reservation AVD path does not match selected managed AVD.' }
         $report.reservation = $record
+        if ($RunReuseRuntime -and $cycleIndex -eq 1 -and $authenticatedPreRetired) {
+            $launcherA = [pscustomobject]@{pid=[uint32]$record.windows_job.process_id;creation_ticks=[uint64]$record.windows_job.process_creation_ticks}
+            Assert-NewRuntimeIdentity -PreviousGeneration $authenticatedPreRetired.generation -NewGeneration $record.windows_job.generation -PreviousLauncher $authenticatedPreRetired.launcher_identity -NewLauncher $launcherA
+        }
         if ($RunReuseRuntime -and $cycleIndex -eq 2) {
-            if ($record.windows_job.generation -ceq $report.reuse_cycles[0].job_generation) { throw 'Cycle 2 reused cycle 1 Job generation.' }
             $launcherB = [pscustomobject]@{ pid=[uint32]$record.windows_job.process_id; creation_ticks=[uint64]$record.windows_job.process_creation_ticks }
-            if (Test-SameLauncherIdentity $report.reuse_cycles[0].launcher_identity $launcherB) { throw 'Cycle 2 reused the exact cycle 1 launcher identity.' }
+            Assert-NewRuntimeIdentity -PreviousGeneration $report.reuse_cycles[0].job_generation -NewGeneration $record.windows_job.generation -PreviousLauncher $report.reuse_cycles[0].launcher_identity -NewLauncher $launcherB
         }
 
         $generation = [string]$record.windows_job.generation
@@ -872,16 +1167,17 @@ try {
         if (-not $after.adb_available) { throw 'ADB observation unavailable after stop; serial disappearance is unknown.' }
         if ($after.targets | Where-Object serial -eq $serial) { throw 'Exact ADB serial remains after stop.' }
         if (Get-NetTCPConnection -State Listen -LocalPort $port -ErrorAction SilentlyContinue) { throw "Console listener remains on port $port after stop." }
-        $stillAlive = @()
+        $postStopProcesses = @()
         foreach ($captured in $report.process_topology) {
             $capturedPid = [uint32]$captured.pid
             $capturedTicks = [uint64]$captured.creation_ticks
             $observation = Invoke-NativeJobProbe -Arguments @('process', [string]$capturedPid)
-            if (-not $observation.ok) { if ($observation.stage -eq 'OpenProcess' -and [uint32]$observation.win32_error -eq 87) { continue }; throw "Could not observe captured process PID $capturedPid after stop at $($observation.stage) (Win32 $($observation.win32_error))." }
-            if ([uint32]$observation.pid -ne $capturedPid -or [uint64]$observation.creation_ticks -eq 0) { throw "Malformed process identity observation for captured PID $capturedPid after stop." }
-            if ([uint64]$observation.creation_ticks -eq $capturedTicks) { $stillAlive += $capturedPid }
+            $classification = Get-PostStopProcessClassification -ExpectedPid $capturedPid -ExpectedCreationTicks $capturedTicks -Observation $observation
+            $postStopProcesses += [pscustomobject][ordered]@{pid=$capturedPid;expected_creation_ticks=[string]$capturedTicks;actual_creation_ticks=if ($observation.ok) {[string]$observation.creation_ticks} else {$null};state=if ($observation.ok) {[string]$observation.state} else {$null};stage=if ($observation.ok) {$null} else {[string]$observation.stage};win32_error=if ($observation.ok -or $null -eq $observation.win32_error) {$null} else {[uint32]$observation.win32_error};wait_result=if ($null -eq $observation.wait_result) {$null} else {[uint32]$observation.wait_result};classification=$classification}
+            $report.post_stop_process_observations = @($postStopProcesses)
+            if ($classification -eq 'EXACT_OWNED_PROCESS_STILL_RUNNING_AFTER_RETIREMENT') { throw 'EXACT_OWNED_PROCESS_STILL_RUNNING_AFTER_RETIREMENT' }
+            if ($classification -in @('observation_error','malformed_native_json')) { throw "Could not safely classify captured process PID $capturedPid after stop: $classification." }
         }
-        if ($stillAlive.Count -gt 0) { throw "Owned process(es) remain after stop: $($stillAlive -join ', ')." }
         $jobAfterStop = Invoke-NativeJobProbe -Arguments @('job', $generation)
         if (-not $jobAfterStop.ok) {
             if ($jobAfterStop.stage -ne 'OpenJobObject' -or [uint32]$jobAfterStop.win32_error -ne 2) { throw "Exact Job query failed after stop at $($jobAfterStop.stage) (Win32 $($jobAfterStop.win32_error)); quiescence unknown." }
@@ -916,8 +1212,10 @@ try {
             status_output=$report.status_output; stop_output=$report.stop_output; post_stop_record=$retired.Record
             post_stop_record_sha256=$retired.Sha256; post_stop_inventory=$retiredRows[0]
             job_quiescence=$report.job_quiescence; post_stop_adb='exact serial absent'; post_stop_listener='absent'
-            post_stop_processes='all captured identities absent'
+            post_stop_process_observations=$postStopProcesses
+            post_stop_processes='all captured exact processes terminated, absent, or PID-reused'
         }
+        if ($cycleIndex -eq 1) { $cycleOneComplete = $true }
         if (-not $RunReuseRuntime) { $report.result = 'RUNTIME_EVIDENCE_CAPTURED_WITH_RETIREMENT' }
         }
         if ($RunReuseRuntime) {
@@ -940,12 +1238,33 @@ try {
     } finally { Pop-Location }
 } catch {
     if ($report.result -ne 'TOPOLOGY_OBSERVATION_UNSTABLE') { $report.result = if (-not $RunRuntime -and -not $RunReuseRuntime) { 'PREFLIGHT_FAILED' } else { 'BLOCKED' } }
-    $report.errors.Add($_.Exception.Message)
+    $firstFailure = $_.Exception.Message
+    $report.errors.Add($firstFailure)
+    if ($RunRuntime -or $RunReuseRuntime) {
+        try {
+            $report.failure_snapshot_before_cleanup = Get-ReservationNamespaceSnapshot
+            if ($report.serial -match '^emulator-(\d+)$') {
+                $failurePort = [int]$Matches[1]
+                $failureRecord = Read-ExactReservationRecord -Port $failurePort -Serial $report.serial -ExpectedAvdName $AvdName
+                $report.failure_current_record_before_cleanup = [ordered]@{path=$failureRecord.Path;sha256=$failureRecord.Sha256;record=$failureRecord.Record}
+            }
+        } catch { $report.errors.Add("Failure-state snapshot before cleanup failed: $($_.Exception.Message)") }
+    }
     if ($started -and $report.serial -and -not $report.stop_output) {
         try { $report.stop_output = Invoke-EmuTrim -Arguments @('stop', $report.serial) -Name 'cleanup-stop-after-failure' }
         catch { $report.errors.Add("Exact-serial cleanup stop failed: $($_.Exception.Message)") }
     }
-    Write-Host "BLOCKED: $($_.Exception.Message)" -ForegroundColor Red
+    if ($RunRuntime -or $RunReuseRuntime) {
+        try {
+            $report.failure_snapshot_after_cleanup = Get-ReservationNamespaceSnapshot
+            if ($report.serial -match '^emulator-(\d+)$') {
+                $failurePort = [int]$Matches[1]
+                $failureRecord = Read-ExactReservationRecord -Port $failurePort -Serial $report.serial -ExpectedAvdName $AvdName
+                $report.failure_current_record_after_cleanup = [ordered]@{path=$failureRecord.Path;sha256=$failureRecord.Sha256;record=$failureRecord.Record}
+            }
+        } catch { $report.errors.Add("Failure-state snapshot after cleanup failed: $($_.Exception.Message)") }
+    }
+    Write-Host "BLOCKED: $firstFailure" -ForegroundColor Red
 } finally {
     try { Save-Evidence } catch { Write-Warning "Could not save evidence: $($_.Exception.Message)" }
 }
