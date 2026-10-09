@@ -5,7 +5,9 @@ use std::io;
 #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
 use std::net::{Ipv4Addr, SocketAddrV4, TcpListener};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+#[cfg(not(windows))]
+use std::process::Child;
+use std::process::{Command, Stdio};
 
 pub mod console;
 
@@ -621,6 +623,16 @@ impl PreparedLaunch {
 pub(crate) struct PreparedCommand(Command);
 
 impl PreparedCommand {
+    #[cfg(windows)]
+    pub(crate) fn spawn_in_job(
+        self,
+        job: &crate::platform::PersistentJob,
+        capture_output: bool,
+    ) -> io::Result<crate::platform::OwnedProcess> {
+        crate::platform::spawn_in_job(self.0, job, capture_output)
+    }
+
+    #[cfg(not(windows))]
     pub(crate) fn spawn(mut self) -> io::Result<Child> {
         self.0.spawn()
     }

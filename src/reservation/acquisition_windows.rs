@@ -1,6 +1,6 @@
 use crate::reservation_schema::{
-    valid_port, AvdIdentity, Record, State, CONSOLE_PORT_COUNT, FIRST_CONSOLE_PORT,
-    LAST_CONSOLE_PORT,
+    valid_port, AvdIdentity, Record, State, WindowsJobIdentity, CONSOLE_PORT_COUNT,
+    FIRST_CONSOLE_PORT, LAST_CONSOLE_PORT,
 };
 use serde::{Deserialize, Serialize};
 use std::ffi::c_void;
@@ -1110,6 +1110,14 @@ pub(crate) struct Namespace {
 
 impl Namespace {
     pub(crate) fn open(root: &Path) -> io::Result<Self> {
+        Self::open_mode(root, true)
+    }
+
+    pub(crate) fn open_existing(root: &Path) -> io::Result<Self> {
+        Self::open_mode(root, false)
+    }
+
+    fn open_mode(root: &Path, initialize: bool) -> io::Result<Self> {
         let user = NativeUser::current().map_err(|error| context(error, "resolve token SID"))?;
         if !root.is_absolute()
             || root
@@ -1136,8 +1144,10 @@ impl Namespace {
             local_app_data_parent_invariant(&app_data_handle, &user)
                 .map_err(|error| context(error, "validate LocalAppData parent security"))?;
             let app_data_id = file_id(&app_data_handle)?;
-            create_private_directory(parent, &user)
-                .map_err(|error| context(error, "create protected EmuTrim parent"))?;
+            if initialize {
+                create_private_directory(parent, &user)
+                    .map_err(|error| context(error, "create protected EmuTrim parent"))?;
+            }
             no_reparse(local_app_data)?;
             let app_data_after = open_directory(local_app_data, false)?;
             if file_id(&app_data_after)? != app_data_id {
@@ -1153,8 +1163,12 @@ impl Namespace {
         no_reparse(parent)?;
         let parent_handle = open_directory(parent, false)?;
         let parent_id = file_id(&parent_handle)?;
-        let created = create_private_directory(root, &user)
-            .map_err(|error| context(error, "create protected namespace root"))?;
+        let created = if initialize {
+            create_private_directory(root, &user)
+                .map_err(|error| context(error, "create protected namespace root"))?
+        } else {
+            false
+        };
         no_reparse(root)?;
         if file_id(&open_directory(parent, false)?)? != parent_id {
             return Err(invalid(
@@ -1180,6 +1194,7 @@ impl Namespace {
                     serial: format!("emulator-{port}"),
                     avd: None,
                     state: State::SafeAbort,
+                    windows_job: None,
                 };
                 let bytes = serde_json::to_vec(&record)?;
                 Record::parse(&bytes, port)?;
@@ -1280,17 +1295,7 @@ impl Namespace {
         if file_id(&file)? != identity {
             return Err(invalid("registered reservation file was replaced"));
         }
-        let mut overlapped = Overlapped {
-            internal: 0,
-            internal_high: 0,
-            offset: OverlappedOffset {
-                parts: OffsetParts {
-                    low: RESERVATION_LOCK_OFFSET,
-                    high: 0,
-                },
-            },
-            event: ptr::null_mut(),
-        };
+        let mut overlapped = reservation_overlapped();
         if unsafe {
             LockFileEx(
                 file.as_raw_handle().cast(),
@@ -1326,7 +1331,7 @@ impl Namespace {
             record: previous,
         };
         match reservation.record.state {
-            State::SafeAbort | State::Reserved | State::SocketsConfirmed => {}
+            State::SafeAbort | State::Reserved | State::SocketsConfirmed | State::Retired => {}
             _ => {
                 return Err(io::Error::new(
                     io::ErrorKind::WouldBlock,
@@ -1335,8 +1340,80 @@ impl Namespace {
             }
         }
         reservation.record.avd = Some(avd);
+        reservation.record.windows_job = None;
         reservation.persist(State::Reserved)?;
         Ok(reservation)
+    }
+
+    pub(crate) fn open_verified_active_for_retirement(
+        self,
+        port: u16,
+    ) -> io::Result<RetirementReservation> {
+        if !valid_port(port) {
+            return Err(invalid("invalid reservation port pair"));
+        }
+        self.check_namespace()?;
+        let path = self.root.join(format!("{port}.lock"));
+        let mut file = reservation_file(&path)?;
+        security_invariant(&file, &self.user)?;
+        let identity = self.manifest.pairs[usize::from((port - FIRST_CONSOLE_PORT) / 2)];
+        if file_id(&file)? != identity {
+            return Err(invalid("registered reservation file was replaced"));
+        }
+        let mut overlapped = reservation_overlapped();
+        if unsafe {
+            LockFileEx(
+                file.as_raw_handle().cast(),
+                LOCKFILE_FAIL_IMMEDIATELY | LOCKFILE_EXCLUSIVE_LOCK,
+                0,
+                1,
+                0,
+                &mut overlapped,
+            )
+        } == 0
+        {
+            let error = io::Error::last_os_error();
+            return Err(if error.raw_os_error() == Some(33) {
+                io::Error::new(
+                    io::ErrorKind::WouldBlock,
+                    "port pair reserved by cooperating process",
+                )
+            } else {
+                context(error, "LockFileEx retirement pair lock")
+            });
+        }
+        let record = Record::parse(&bounded_read(&mut file, 16 * 1024)?, port)?;
+        if record.state != State::VerifiedActive
+            || record.avd.is_none()
+            || record.windows_job.is_none()
+        {
+            unsafe { UnlockFileEx(file.as_raw_handle().cast(), 0, 1, 0, &mut overlapped) };
+            return Err(invalid(
+                "retirement requires a complete VERIFIED_ACTIVE record",
+            ));
+        }
+        Ok(RetirementReservation {
+            namespace: self,
+            file,
+            path,
+            identity,
+            overlapped,
+            record,
+        })
+    }
+}
+
+fn reservation_overlapped() -> Overlapped {
+    Overlapped {
+        internal: 0,
+        internal_high: 0,
+        offset: OverlappedOffset {
+            parts: OffsetParts {
+                low: RESERVATION_LOCK_OFFSET,
+                high: 0,
+            },
+        },
+        event: ptr::null_mut(),
     }
 }
 
@@ -1385,17 +1462,65 @@ impl Reservation<'_> {
         let _adb = TcpListener::bind(SocketAddrV4::new(Ipv4Addr::LOCALHOST, port + 1))?;
         self.persist(State::SocketsConfirmed)
     }
+    #[cfg(test)]
     pub(crate) fn launch_intent(&mut self) -> io::Result<()> {
         if self.record.state != State::SocketsConfirmed {
             return Err(invalid("launch intent requires SOCKETS_CONFIRMED"));
         }
         self.persist(State::LaunchIntent)
     }
+    pub(crate) fn launch_intent_for_job(&mut self, generation: &str) -> io::Result<()> {
+        if self.record.state != State::SocketsConfirmed {
+            return Err(invalid("launch intent requires SOCKETS_CONFIRMED"));
+        }
+        if generation.len() != 32
+            || !generation
+                .bytes()
+                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+        {
+            return Err(invalid("invalid persistent Job generation"));
+        }
+        let previous = self.record.windows_job.replace(WindowsJobIdentity {
+            generation: generation.to_owned(),
+            process_id: None,
+            process_creation_ticks: None,
+        });
+        if let Err(error) = self.persist(State::LaunchIntent) {
+            self.record.windows_job = previous;
+            return Err(error);
+        }
+        Ok(())
+    }
+    #[cfg(all(test, not(windows)))]
     pub(crate) fn spawned_unverified(&mut self) -> io::Result<()> {
         if self.record.state != State::LaunchIntent {
             return Err(invalid("spawn record requires LAUNCH_INTENT"));
         }
         self.persist(State::SpawnedUnverified)
+    }
+    pub(crate) fn spawned_unverified_with_identity(
+        &mut self,
+        pid: u32,
+        creation_ticks: u64,
+    ) -> io::Result<()> {
+        if self.record.state != State::LaunchIntent || pid == 0 || creation_ticks == 0 {
+            return Err(invalid(
+                "spawn record requires launch identity and LAUNCH_INTENT",
+            ));
+        }
+        let Some(identity) = self.record.windows_job.as_mut() else {
+            return Err(invalid("launch intent has no persistent Job generation"));
+        };
+        let previous = (identity.process_id, identity.process_creation_ticks);
+        identity.process_id = Some(pid);
+        identity.process_creation_ticks = Some(creation_ticks);
+        if let Err(error) = self.persist(State::SpawnedUnverified) {
+            if let Some(identity) = self.record.windows_job.as_mut() {
+                (identity.process_id, identity.process_creation_ticks) = previous;
+            }
+            return Err(error);
+        }
+        Ok(())
     }
     pub(crate) fn verified_active(&mut self) -> io::Result<()> {
         if self.record.state != State::SpawnedUnverified {
@@ -1425,6 +1550,186 @@ impl Drop for Reservation<'_> {
                 &mut self.overlapped,
             )
         };
+    }
+}
+
+pub(crate) struct RetirementReservation {
+    namespace: Namespace,
+    file: File,
+    path: PathBuf,
+    identity: FileId,
+    overlapped: Overlapped,
+    record: Record,
+}
+
+impl RetirementReservation {
+    pub(crate) fn record(&self) -> &Record {
+        &self.record
+    }
+
+    fn check_binding(&self) -> io::Result<()> {
+        self.namespace.check_namespace()?;
+        let path = private_file(&self.path, false)?;
+        if file_id(&path)? != self.identity || file_id(&self.file)? != self.identity {
+            return Err(invalid("reservation file binding changed"));
+        }
+        Ok(())
+    }
+
+    fn persist_retired(&mut self) -> io::Result<()> {
+        if self.record.state != State::VerifiedActive {
+            return Err(invalid("only VERIFIED_ACTIVE may be retired"));
+        }
+        self.check_binding()?;
+        let mut next = self.record.clone();
+        next.state = State::Retired;
+        let bytes = serde_json::to_vec(&next)?;
+        Record::parse(&bytes, next.port)?;
+        self.file.set_len(0)?;
+        self.file.seek(SeekFrom::Start(0))?;
+        self.file.write_all(&bytes)?;
+        self.file.sync_all()?;
+        if Record::parse(&bounded_read(&mut self.file, 16 * 1024)?, next.port)? != next {
+            return Err(invalid("retired reservation read-back mismatch"));
+        }
+        self.check_binding()?;
+        self.record = next;
+        Ok(())
+    }
+
+    pub(crate) fn retire_with_socket_proof(
+        &mut self,
+        job: &crate::platform::PersistentJob,
+    ) -> io::Result<()> {
+        let durable_job = self
+            .record
+            .windows_job
+            .as_ref()
+            .ok_or_else(|| invalid("retirement record has no Job identity"))?;
+        if job.generation() != durable_job.generation {
+            return Err(invalid("retirement Job generation mismatch"));
+        }
+        if job.active_process_count()? != 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "emulator stopped but Job quiescence was not proven",
+            ));
+        }
+        self.check_binding()?;
+        let _console = TcpListener::bind(SocketAddrV4::new(Ipv4Addr::LOCALHOST, self.record.port))?;
+        let _adb = TcpListener::bind(SocketAddrV4::new(Ipv4Addr::LOCALHOST, self.record.port + 1))?;
+        self.persist_retired()
+    }
+}
+
+impl Drop for RetirementReservation {
+    fn drop(&mut self) {
+        unsafe {
+            UnlockFileEx(
+                self.file.as_raw_handle().cast(),
+                0,
+                1,
+                0,
+                &mut self.overlapped,
+            )
+        };
+    }
+}
+
+pub(crate) struct WindowsRetirementAuthority {
+    reservation: RetirementReservation,
+    job: crate::platform::PersistentJob,
+    console_owner: crate::platform::JobProcessIdentity,
+    _launcher: Option<crate::platform::JobProcessIdentity>,
+}
+
+impl WindowsRetirementAuthority {
+    pub(crate) fn recheck_console(&self, port: u16, owner_pid: u32) -> io::Result<()> {
+        if self.console_owner.pid() != owner_pid
+            || !self.job.listener_still_owned(port, &self.console_owner)?
+            || !self.console_owner.belongs_to(&self.job)?
+            || self.job.active_process_count()? == 0
+        {
+            return Err(invalid(
+                "console owner or exact Job identity changed before shutdown",
+            ));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn retire(&mut self) -> io::Result<()> {
+        self.reservation.retire_with_socket_proof(&self.job)
+    }
+}
+
+pub(crate) fn open_retirement_authority(
+    port: u16,
+    serial: &str,
+    avd_name: &str,
+    owner_pid: u32,
+) -> io::Result<Option<WindowsRetirementAuthority>> {
+    let result: io::Result<Option<WindowsRetirementAuthority>> = (|| {
+        let namespace = Namespace::open_existing(&native_namespace_path()?)?;
+        let reservation = namespace.open_verified_active_for_retirement(port)?;
+        let record = reservation.record();
+        let Some(avd) = record.avd.as_ref() else {
+            return Ok(None);
+        };
+        let Some(durable_job) = record.windows_job.as_ref() else {
+            return Ok(None);
+        };
+        if record.serial != serial || avd.name != avd_name {
+            return Ok(None);
+        }
+        let durable_path = avd.path.canonicalize()?;
+        let installed_path_matches = [false, true].into_iter().any(|managed| {
+            crate::avd::config_path_mode(avd_name, managed)
+                .ok()
+                .and_then(|path| path.canonicalize().ok())
+                .and_then(|config| config.parent().map(Path::to_path_buf))
+                .is_some_and(|path| {
+                    path.to_string_lossy()
+                        .eq_ignore_ascii_case(&durable_path.to_string_lossy())
+                })
+        });
+        if !installed_path_matches {
+            return Ok(None);
+        }
+        let job = crate::platform::PersistentJob::open_existing(&durable_job.generation)?;
+        if job.active_process_count()? == 0 {
+            return Ok(None);
+        }
+        let Some(console_owner) = job.listener_identity(port)? else {
+            return Ok(None);
+        };
+        if console_owner.pid() != owner_pid
+            || console_owner.creation_ticks() == 0
+            || !console_owner.belongs_to(&job)?
+        {
+            return Ok(None);
+        }
+        let launcher_pid = durable_job
+            .process_id
+            .ok_or_else(|| invalid("durable launcher PID missing"))?;
+        let launcher_ticks = durable_job
+            .process_creation_ticks
+            .ok_or_else(|| invalid("durable launcher identity missing"))?;
+        let launcher = job.process_identity(launcher_pid)?;
+        if let Some(launcher) = &launcher {
+            if launcher.creation_ticks() != launcher_ticks || !launcher.belongs_to(&job)? {
+                return Ok(None);
+            }
+        }
+        Ok(Some(WindowsRetirementAuthority {
+            reservation,
+            job,
+            console_owner,
+            _launcher: launcher,
+        }))
+    })();
+    match result {
+        Ok(authority) => Ok(authority),
+        Err(_) => Ok(None),
     }
 }
 
