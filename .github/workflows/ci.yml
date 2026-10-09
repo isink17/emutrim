@@ -2,11 +2,15 @@ name: CI
 
 on:
   push:
-    branches: [master]
+    branches:
+      - master
+      - feature/et-22-windows-launch-integration
   pull_request:
     branches:
       - master
       - 'release/**'
+      - feature/et-22-windows-reservation-foundation
+  workflow_dispatch:
 
 permissions:
   contents: read

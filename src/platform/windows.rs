@@ -42,6 +42,9 @@ const ERROR_ALREADY_EXISTS: u32 = 183;
 const ERROR_ACCESS_DENIED: i32 = 5;
 const ERROR_BROKEN_PIPE: u32 = 109;
 const HANDLE_FLAG_INHERIT: u32 = 1;
+const CREATE_SUSPENDED: u32 = 0x0000_0004;
+const CREATE_UNICODE_ENVIRONMENT: u32 = 0x0000_0400;
+const EXTENDED_STARTUPINFO_PRESENT: u32 = 0x0008_0000;
 const DIAGNOSTIC_TAIL_CAPACITY: usize = 64 * 1024;
 const DIAGNOSTIC_RENDER_LIMIT: usize = 12 * 1024;
 #[cfg(test)]
@@ -183,6 +186,7 @@ extern "system" {
     ) -> i32;
     fn GetProcessHandleCount(process: Handle, count: *mut u32) -> i32;
     fn GetExitCodeProcess(process: Handle, code: *mut u32) -> i32;
+    fn ResumeThread(thread: Handle) -> u32;
     fn GetSystemDirectoryW(buffer: *mut u16, size: u32) -> u32;
     fn IsProcessInJob(process: Handle, job: Handle, result: *mut i32) -> i32;
     fn CreatePipe(
@@ -881,7 +885,7 @@ pub(crate) fn spawn_in_job(
             ptr::null(),
             ptr::null(),
             1,
-            0x0008_0000 | 0x0000_0400,
+            EXTENDED_STARTUPINFO_PRESENT | CREATE_UNICODE_ENVIRONMENT | CREATE_SUSPENDED,
             environment.as_ptr().cast(),
             directory.as_ref().map_or(ptr::null(), |path| path.as_ptr()),
             &startup.basic,
@@ -897,21 +901,29 @@ pub(crate) fn spawn_in_job(
     }
     drop(inherited);
     let process = OwnedHandle(info.process);
-    let _thread = OwnedHandle(info.thread);
+    let thread = OwnedHandle(info.thread);
     let creation_ticks = match process_creation_ticks(&process) {
         Ok(ticks) => ticks,
         Err(error) => {
-            let _ = job.terminate(1);
-            return Err(error);
+            return Err(failed_launch_cleanup(error, job, "process identity"));
         }
     };
     let owned_job = match PersistentJob::open_existing(job.generation()) {
         Ok(job) => job,
         Err(error) => {
-            let _ = job.terminate(1);
-            return Err(error);
+            return Err(failed_launch_cleanup(error, job, "Job reopen"));
         }
     };
+    if let Err(error) = resume_suspended_thread(thread.0) {
+        return Err(failed_launch_cleanup(
+            io::Error::new(
+                error.kind(),
+                format!("ResumeThread in persistent Job {}: {error}", job.name()),
+            ),
+            job,
+            "ResumeThread",
+        ));
+    }
     Ok(OwnedProcess {
         process,
         job: owned_job,
@@ -919,6 +931,48 @@ pub(crate) fn spawn_in_job(
         creation_ticks,
         diagnostics,
     })
+}
+
+fn failed_launch_cleanup(primary: io::Error, job: &PersistentJob, phase: &str) -> io::Error {
+    failed_launch_cleanup_with(primary, phase, || job.terminate(1))
+}
+
+fn failed_launch_cleanup_with(
+    primary: io::Error,
+    phase: &str,
+    terminate: impl FnOnce() -> io::Result<()>,
+) -> io::Error {
+    match terminate() {
+        Ok(()) => primary,
+        Err(cleanup) => io::Error::new(
+            primary.kind(),
+            format!("{primary}; Job cleanup uncertain after {phase}: {cleanup}"),
+        ),
+    }
+}
+
+fn resume_suspended_thread(thread: Handle) -> io::Result<()> {
+    resume_suspended_thread_with(|| {
+        let previous = unsafe { ResumeThread(thread) };
+        if previous == u32::MAX {
+            Err(io::Error::last_os_error())
+        } else {
+            Ok(previous)
+        }
+    })
+}
+
+fn resume_suspended_thread_with(resume: impl FnOnce() -> io::Result<u32>) -> io::Result<()> {
+    let previous_suspend_count = resume()?;
+    if previous_suspend_count != 1 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "ResumeThread returned unexpected prior suspend count {previous_suspend_count}"
+            ),
+        ));
+    }
+    Ok(())
 }
 
 fn create_diagnostic_pipe() -> io::Result<(File, OwnedHandle)> {
@@ -2586,6 +2640,96 @@ mod tests {
     }
 
     #[test]
+    fn resume_suspended_thread_accepts_exact_initial_suspend_count() {
+        let calls = std::cell::Cell::new(0);
+        resume_suspended_thread_with(|| {
+            calls.set(calls.get() + 1);
+            Ok(1)
+        })
+        .unwrap();
+        assert_eq!(calls.get(), 1);
+    }
+
+    #[test]
+    fn resume_suspended_thread_rejects_api_failure() {
+        let calls = std::cell::Cell::new(0);
+        let error = resume_suspended_thread_with(|| {
+            calls.set(calls.get() + 1);
+            Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "injected ResumeThread failure",
+            ))
+        })
+        .unwrap_err();
+        assert_eq!(calls.get(), 1);
+        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+        assert_eq!(error.to_string(), "injected ResumeThread failure");
+    }
+
+    #[test]
+    fn resume_suspended_thread_rejects_unexpected_prior_count() {
+        let error = resume_suspended_thread_with(|| Ok(0)).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        assert!(error
+            .to_string()
+            .contains("unexpected prior suspend count 0"));
+        let error = resume_suspended_thread_with(|| Ok(2)).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        assert!(error
+            .to_string()
+            .contains("unexpected prior suspend count 2"));
+    }
+
+    #[test]
+    fn failed_launch_cleanup_preserves_primary_error_after_successful_cleanup() {
+        let calls = std::cell::Cell::new(0);
+        let primary = io::Error::new(io::ErrorKind::TimedOut, "primary failure");
+        let error = failed_launch_cleanup_with(primary, "ResumeThread", || {
+            calls.set(calls.get() + 1);
+            Ok(())
+        });
+        assert_eq!(calls.get(), 1);
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+        assert_eq!(error.to_string(), "primary failure");
+    }
+
+    #[test]
+    fn failed_launch_cleanup_reports_uncertainty_once_without_replacing_primary_error() {
+        let calls = std::cell::Cell::new(0);
+        let primary = io::Error::new(io::ErrorKind::NotFound, "primary failure");
+        let error = failed_launch_cleanup_with(primary, "process identity", || {
+            calls.set(calls.get() + 1);
+            Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "access denied",
+            ))
+        });
+        assert_eq!(calls.get(), 1);
+        assert_eq!(error.kind(), io::ErrorKind::NotFound);
+        assert_eq!(
+            error.to_string(),
+            "primary failure; Job cleanup uncertain after process identity: access denied"
+        );
+    }
+
+    #[test]
+    fn spawn_in_job_resumes_and_completes_owned_synthetic_process() {
+        let job = PersistentJob::create_unique().unwrap();
+        let mut command = Command::new(std::env::current_exe().unwrap());
+        command
+            .args([
+                "--exact",
+                "platform::windows::tests::persistent_job_diagnostic_child",
+                "--nocapture",
+            ])
+            .env("ET22_DIAGNOSTIC_CHILD", "1");
+        let child = spawn_in_job(command, &job, false).unwrap();
+        assert!(job.contains_process(child.pid).unwrap());
+        assert_eq!(wait_for_owned_process(&child), 7);
+        assert_eq!(child.active_job_processes().unwrap(), 0);
+    }
+
+    #[test]
     fn persistent_job_diagnostics_capture_both_streams_and_exact_exit() {
         let job = PersistentJob::create_unique().unwrap();
         let mut command = Command::new(std::env::current_exe().unwrap());
@@ -2634,6 +2778,86 @@ mod tests {
         stderr.write_all(b"ET22_STDERR_SENTINEL\n").unwrap();
         stderr.flush().unwrap();
         std::process::exit(7);
+    }
+
+    #[test]
+    fn persistent_job_unicode_argument_child() {
+        if std::env::var_os("ET22_UNICODE_CHILD").is_none() {
+            return;
+        }
+        let expected = "argument with spaces and quotes: \"雪\"";
+        assert_eq!(std::env::var("ET22_UNICODE_VALUE").unwrap(), "Żółć 東京");
+        assert_eq!(std::env::args().nth(4).as_deref(), Some(expected));
+        std::process::exit(0);
+    }
+
+    #[test]
+    fn spawn_in_job_preserves_unicode_environment_and_quoted_argument() {
+        let job = PersistentJob::create_unique().unwrap();
+        let mut command = Command::new(std::env::current_exe().unwrap());
+        command
+            .args([
+                "--exact",
+                "platform::windows::tests::persistent_job_unicode_argument_child",
+                "--nocapture",
+                "argument with spaces and quotes: \"雪\"",
+            ])
+            .env("ET22_UNICODE_CHILD", "1")
+            .env("ET22_UNICODE_VALUE", "Żółć 東京");
+        let child = spawn_in_job(command, &job, false).unwrap();
+        assert!(job.contains_process(child.pid).unwrap());
+        assert_eq!(wait_for_owned_process(&child), 0);
+        assert_eq!(child.active_job_processes().unwrap(), 0);
+    }
+
+    #[test]
+    fn repeated_spawn_in_job_releases_process_and_job_handles() {
+        fn handle_count() -> u32 {
+            let mut count = 0;
+            assert_ne!(
+                unsafe { GetProcessHandleCount(GetCurrentProcess(), &mut count) },
+                0
+            );
+            count
+        }
+
+        let baseline = handle_count();
+        for _ in 0..8 {
+            let job = PersistentJob::create_unique().unwrap();
+            let mut command = Command::new(std::env::current_exe().unwrap());
+            command
+                .args([
+                    "--exact",
+                    "platform::windows::tests::persistent_job_diagnostic_child",
+                    "--nocapture",
+                ])
+                .env("ET22_DIAGNOSTIC_CHILD", "1");
+            let child = spawn_in_job(command, &job, false).unwrap();
+            assert!(job.contains_process(child.pid).unwrap());
+            assert_eq!(wait_for_owned_process(&child), 7);
+            assert_eq!(child.active_job_processes().unwrap(), 0);
+        }
+        let after = handle_count();
+        assert!(
+            after <= baseline + 4,
+            "synthetic spawn handle count grew from {baseline} to {after}"
+        );
+    }
+
+    #[test]
+    fn spawn_in_job_rejects_invalid_executable_without_creating_a_child() {
+        let job = PersistentJob::create_unique().unwrap();
+        let command = Command::new(
+            std::env::temp_dir().join("emutrim-et22-missing-synthetic-executable.exe"),
+        );
+        let error = match spawn_in_job(command, &job, false) {
+            Ok(_) => panic!("invalid executable unexpectedly launched"),
+            Err(error) => error,
+        };
+        assert!(error
+            .to_string()
+            .contains("CreateProcessW in persistent Job"));
+        assert_eq!(job.active_process_count().unwrap(), 0);
     }
 
     #[test]
