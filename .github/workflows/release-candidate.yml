@@ -30,24 +30,35 @@ jobs:
         shell: pwsh
         run: |
           $sha = (git rev-parse HEAD).Trim()
+          $prHead = "${{ github.event.pull_request.head.sha }}"
+          $runId = "${{ github.run_id }}"
           $version = (cargo metadata --no-deps --format-version 1 | ConvertFrom-Json).packages[0].version
           cargo build --release --locked
           if ((& target/release/emutrim.exe --version) -ne "emutrim $version") { throw 'Windows candidate --version mismatch.' }
           New-Item -ItemType Directory -Force candidate | Out-Null
           Copy-Item target/release/emutrim.exe, README.md, LICENSE, THIRD_PARTY_NOTICES.md candidate
           $sha | Set-Content -NoNewline -Encoding ascii candidate/source-sha.txt
-          Compress-Archive -Path candidate/emutrim.exe,candidate/README.md,candidate/LICENSE,candidate/THIRD_PARTY_NOTICES.md,candidate/source-sha.txt -DestinationPath "emutrim-v$version-windows-x86_64.zip"
+          Push-Location candidate
+          Compress-Archive -Path * -DestinationPath "../emutrim-v$version-windows-x86_64.zip"
+          Pop-Location
           $archiveHash = (Get-FileHash "emutrim-v$version-windows-x86_64.zip" -Algorithm SHA256).Hash.ToLowerInvariant()
           "$archiveHash  emutrim-v$version-windows-x86_64.zip" | Set-Content -Encoding ascii "emutrim-v$version-windows-x86_64.zip.sha256"
           $binaryHash = (Get-FileHash target/release/emutrim.exe -Algorithm SHA256).Hash.ToLowerInvariant()
-          powershell.exe -NoProfile -ExecutionPolicy Bypass -File tools/et21-windows-packaged-acceptance.ps1 -ValidatePackage -PackageZip "emutrim-v$version-windows-x86_64.zip" -PackageSidecar "emutrim-v$version-windows-x86_64.zip.sha256" -ExpectedExecutableSha256 $binaryHash -ExpectedPackageVersion $version -EvidenceParent (Join-Path $PWD 'candidate-evidence')
-          @{schema=1;source_sha=$sha;package_version=$version;platform='windows';architecture='x86_64';binary_sha256=$binaryHash;archive_sha256=$archiveHash;entries=@('LICENSE','README.md','THIRD_PARTY_NOTICES.md','emutrim.exe','source-sha.txt');validation='STAGED_OFFLINE_ONLY';runtime='NOT_RUN'} | ConvertTo-Json -Depth 4 | Set-Content candidate-manifest.json
+          @{schema=1;source_sha=$sha;checked_out_sha=$sha;pull_request_head_sha=$prHead;workflow_run_id=$runId;package_version=$version;platform='windows';architecture='x86_64';binary_sha256=$binaryHash;archive_sha256=$archiveHash;entries=@('LICENSE','README.md','THIRD_PARTY_NOTICES.md','emutrim.exe','source-sha.txt');validation='STAGED_OFFLINE_ONLY';runtime='NOT_RUN'} | ConvertTo-Json -Depth 4 | Set-Content candidate-manifest.json
+          $validationLog = Join-Path $PWD 'candidate-validation.log'
+          & powershell.exe -NoProfile -ExecutionPolicy Bypass -File tools/et21-windows-packaged-acceptance.ps1 -ValidatePackage -PackageZip "emutrim-v$version-windows-x86_64.zip" -PackageSidecar "emutrim-v$version-windows-x86_64.zip.sha256" -ExpectedExecutableSha256 $binaryHash -ExpectedPackageVersion $version -EvidenceParent (Join-Path $PWD 'candidate-evidence') 2>&1 | Tee-Object -FilePath $validationLog
+          $validationExit = $LASTEXITCODE
+          if ($validationExit -ne 0) { throw "Candidate package validation failed with exit code $validationExit. See candidate-validation.log and candidate-evidence." }
       - uses: actions/upload-artifact@v4
+        if: ${{ always() }}
         with:
           name: windows-release-candidate
           path: |
             emutrim-v*-windows-x86_64.zip*
             candidate-manifest.json
+            candidate-validation.log
+            candidate-evidence
+          if-no-files-found: warn
 
   macos-arm64:
     name: Stage macOS arm64 candidate
@@ -62,6 +73,8 @@ jobs:
         run: |
           set -euo pipefail
           sha="$(git rev-parse HEAD)"
+          pr_head="${{ github.event.pull_request.head.sha }}"
+          run_id="${{ github.run_id }}"
           version="$(cargo metadata --no-deps --format-version 1 | ruby -rjson -e 'puts JSON.parse(STDIN.read)["packages"][0]["version"]')"
           cargo build --release --locked
           test "$(target/release/emutrim --version)" = "emutrim $version"
@@ -73,7 +86,7 @@ jobs:
           archive_hash="$(shasum -a 256 "$name.tar.gz" | cut -d ' ' -f 1)"
           printf '%s  %s\n' "$archive_hash" "$name.tar.gz" > "$name.tar.gz.sha256"
           binary_hash="$(shasum -a 256 target/release/emutrim | cut -d ' ' -f 1)"
-          ruby -rjson -e 'puts JSON.generate({schema:1,source_sha:ARGV[0],package_version:ARGV[1],platform:"macos",architecture:"arm64",binary_sha256:ARGV[2],archive_sha256:ARGV[3],entries:["LICENSE","README.md","THIRD_PARTY_NOTICES.md","emutrim","source-sha.txt"],validation:"STAGED_OFFLINE_ONLY",runtime:"NOT_RUN"})' "$sha" "$version" "$binary_hash" "$archive_hash" > candidate-manifest.json
+          ruby -rjson -e 'puts JSON.generate({schema:1,source_sha:ARGV[0],checked_out_sha:ARGV[0],pull_request_head_sha:ARGV[1],workflow_run_id:ARGV[2],package_version:ARGV[3],platform:"macos",architecture:"arm64",binary_sha256:ARGV[4],archive_sha256:ARGV[5],entries:["LICENSE","README.md","THIRD_PARTY_NOTICES.md","emutrim","source-sha.txt"],validation:"STAGED_OFFLINE_ONLY",runtime:"NOT_RUN"})' "$sha" "$pr_head" "$run_id" "$version" "$binary_hash" "$archive_hash" > candidate-manifest.json
       - uses: actions/upload-artifact@v4
         with:
           name: macos-arm64-release-candidate
