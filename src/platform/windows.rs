@@ -2027,6 +2027,37 @@ fn process_creation_ticks(process: &OwnedHandle) -> io::Result<u64> {
     Ok(filetime_ticks(&creation))
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum PriorProcessState {
+    Absent,
+    Reused,
+    Exited,
+    Running,
+}
+
+pub(crate) fn observe_prior_process(
+    pid: u32,
+    creation_ticks: u64,
+) -> io::Result<PriorProcessState> {
+    if pid == 0 || creation_ticks == 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "prior process identity is incomplete",
+        ));
+    }
+    let Some(process) = open_process(pid, PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE)? else {
+        return Ok(PriorProcessState::Absent);
+    };
+    if process_creation_ticks(&process)? != creation_ticks {
+        return Ok(PriorProcessState::Reused);
+    }
+    match unsafe { WaitForSingleObject(process.0, 0) } {
+        0 => Ok(PriorProcessState::Exited),
+        0x102 => Ok(PriorProcessState::Running),
+        _ => Err(io::Error::last_os_error()),
+    }
+}
+
 fn process_identity_matches(
     expected_pid: u32,
     expected_creation: u64,
@@ -2143,7 +2174,9 @@ pub fn process_stats(pid: u32) -> io::Result<ProcessStats> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::Write;
     use std::ops::Deref;
+    use std::path::Path;
 
     struct TerminateTestJob(PersistentJob);
 
@@ -2420,22 +2453,143 @@ mod tests {
             .unwrap()
     }
 
-    fn wait_for_descendant_pid(name: &str) -> u32 {
-        let path = descendant_pid_path(name);
-        let deadline = Instant::now() + Duration::from_secs(5);
-        loop {
-            if let Ok(pid) = fs::read_to_string(&path) {
-                let _ = fs::remove_file(path);
-                return pid.trim().parse().unwrap();
-            }
-            assert!(Instant::now() < deadline, "descendant PID was not reported");
-            thread::sleep(Duration::from_millis(10));
-        }
-    }
-
     fn descendant_pid_path(name: &str) -> PathBuf {
         let unique = name.rsplit('\\').next().unwrap();
         std::env::temp_dir().join(format!("{unique}.pid"))
+    }
+
+    fn publish_descendant_pid(path: &Path, pid: u32) -> io::Result<()> {
+        if pid == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "PID must be nonzero",
+            ));
+        }
+        let id = HELPER_OUTPUT_ID.fetch_add(1, Ordering::Relaxed);
+        let temp = path.with_extension(format!("pid.{}.{}.tmp", std::process::id(), id));
+        let result = (|| {
+            let mut file = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&temp)?;
+            write!(file, "{pid}")?;
+            file.sync_all()?;
+            drop(file);
+            fs::hard_link(&temp, path)
+        })();
+        let cleanup = fs::remove_file(temp);
+        result.and(cleanup)
+    }
+
+    fn try_read_descendant_pid(path: &Path) -> io::Result<Option<u32>> {
+        let content = match fs::read_to_string(path) {
+            Ok(content) => content,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error),
+        };
+        if content.is_empty() || !content.bytes().all(|byte| byte.is_ascii_digit()) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "published PID marker is malformed",
+            ));
+        }
+        let pid = content
+            .parse::<u32>()
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+        if pid == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "published PID marker is zero",
+            ));
+        }
+        fs::remove_file(path)?;
+        Ok(Some(pid))
+    }
+
+    fn read_descendant_pid(path: &Path, deadline: Instant) -> u32 {
+        loop {
+            match try_read_descendant_pid(path) {
+                Ok(Some(pid)) => return pid,
+                Ok(None) => {}
+                Err(error) => panic!("{error}"),
+            }
+            assert!(
+                Instant::now() < deadline,
+                "descendant PID marker was not published before deadline"
+            );
+            thread::yield_now();
+        }
+    }
+
+    fn unique_marker_dir() -> PathBuf {
+        std::env::temp_dir().join(format!(
+            "emutrim-pid-{}-{}",
+            std::process::id(),
+            HELPER_OUTPUT_ID.fetch_add(1, Ordering::Relaxed)
+        ))
+    }
+
+    #[test]
+    fn descendant_pid_marker_validates_deadline_content_and_cleanup() {
+        let dir = unique_marker_dir();
+        fs::create_dir(&dir).unwrap();
+        let path = dir.join("marker.pid");
+        assert_eq!(try_read_descendant_pid(&path).unwrap(), None);
+        for content in ["", "12x", " 12", "12\n", "not-a-pid", "0"] {
+            fs::write(&path, content).unwrap();
+            assert_eq!(
+                try_read_descendant_pid(&path).unwrap_err().kind(),
+                io::ErrorKind::InvalidData
+            );
+            assert_eq!(fs::read_to_string(&path).unwrap(), content);
+            fs::remove_file(&path).unwrap();
+        }
+        let expired = Instant::now();
+        assert!(std::panic::catch_unwind(|| read_descendant_pid(&path, expired)).is_err());
+        publish_descendant_pid(&path, 42).unwrap();
+        assert_eq!(
+            read_descendant_pid(&path, Instant::now() + Duration::from_secs(1)),
+            42
+        );
+        assert!(!path.exists());
+        fs::remove_dir(dir).unwrap();
+    }
+
+    #[test]
+    fn descendant_pid_marker_refuses_duplicate_publication() {
+        let dir = unique_marker_dir();
+        fs::create_dir(&dir).unwrap();
+        let path = dir.join("marker.pid");
+        publish_descendant_pid(&path, 42).unwrap();
+        assert_eq!(
+            publish_descendant_pid(&path, 43).unwrap_err().kind(),
+            io::ErrorKind::AlreadyExists
+        );
+        assert_eq!(fs::read_to_string(&path).unwrap(), "42");
+        fs::remove_file(&path).unwrap();
+        fs::remove_dir(dir).unwrap();
+    }
+
+    #[test]
+    fn descendant_pid_marker_concurrent_reader_observes_complete_publication() {
+        let dir = unique_marker_dir();
+        fs::create_dir(&dir).unwrap();
+        let path = dir.join("marker.pid");
+        let reader_path = path.clone();
+        let reader = thread::spawn(move || {
+            read_descendant_pid(&reader_path, Instant::now() + Duration::from_secs(5))
+        });
+        publish_descendant_pid(&path, 4242).unwrap();
+        assert_eq!(reader.join().unwrap(), 4242);
+        assert!(!path.exists());
+        fs::remove_dir(dir).unwrap();
+    }
+
+    fn wait_for_descendant_pid(name: &str) -> u32 {
+        read_descendant_pid(
+            &descendant_pid_path(name),
+            Instant::now() + Duration::from_secs(5),
+        )
     }
 
     fn wait_for_owned_process(child: &OwnedProcess) -> u32 {
@@ -2806,7 +2960,7 @@ mod tests {
             .spawn()
             .unwrap();
         let path = descendant_pid_path(&std::env::var("ET22_JOB_NAME").unwrap());
-        fs::write(path, child.id().to_string()).unwrap();
+        publish_descendant_pid(&path, child.id()).unwrap();
         child.wait().unwrap();
     }
 

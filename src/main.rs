@@ -301,27 +301,31 @@ fn tune(args: Vec<String>) -> io::Result<()> {
 fn start(args: Vec<String>) -> io::Result<()> {
     let managed = args.iter().any(|arg| arg == "--managed");
     let args: Vec<String> = args.into_iter().filter(|arg| arg != "--managed").collect();
-    let (name, requested_ram, no_slim, timings, cold_boot, headless) = start_args(args)?;
+    let options = start_args(args)?;
     let layout = managed::Layout::resolve()?;
-    managed::reset::refuse_named(&layout, &name)?;
+    managed::reset::refuse_named(&layout, &options.name)?;
     if managed {
-        managed::resolve_managed_avd(&layout, &name)?;
+        managed::resolve_managed_avd(&layout, &options.name)?;
     }
     let launch = lifecycle::launch_and_wait(
-        &name,
-        requested_ram,
-        if cold_boot {
-            avd::SnapshotMode::ColdBoot
-        } else {
-            avd::SnapshotMode::Normal
+        &options.name,
+        options.ram,
+        lifecycle::LaunchOptions {
+            snapshot: if options.cold_boot {
+                avd::SnapshotMode::ColdBoot
+            } else {
+                avd::SnapshotMode::Normal
+            },
+            headless: options.headless,
+            managed,
+            verify_process: !options.no_slim,
+            timings: options.timings,
+            reservation_port: options.reservation_port,
+            reservation_sha256: options.reservation_sha256,
         },
-        headless,
-        managed,
-        !no_slim,
-        timings,
     )?;
     let serial = launch.serial;
-    let result = if no_slim {
+    let result = if options.no_slim {
         Ok(())
     } else {
         match slim_after_boot(default_adb_addr(), &serial)? {
@@ -335,10 +339,10 @@ fn start(args: Vec<String>) -> io::Result<()> {
             }
         }
     };
-    if no_slim && result.is_ok() {
+    if options.no_slim && result.is_ok() {
         println!("guest was not modified");
     }
-    if result.is_ok() && timings {
+    if result.is_ok() && options.timings {
         let mut timing = launch.timing;
         timing.ready = Some(Instant::now());
         println!("startup timing: {}", timing.format());
@@ -408,9 +412,22 @@ fn slim_after_boot(addr: SocketAddr, serial: &str) -> io::Result<SlimResult> {
     }
 }
 
-fn start_args(args: Vec<String>) -> io::Result<(String, Option<u32>, bool, bool, bool, bool)> {
+struct StartArgs {
+    name: String,
+    ram: Option<u32>,
+    reservation_port: Option<u16>,
+    reservation_sha256: Option<String>,
+    no_slim: bool,
+    timings: bool,
+    cold_boot: bool,
+    headless: bool,
+}
+
+fn start_args(args: Vec<String>) -> io::Result<StartArgs> {
     let mut name = None;
     let mut ram = None;
+    let mut reservation_port = None;
+    let mut reservation_sha256 = None;
     let mut no_slim = false;
     let mut timings = false;
     let mut cold_boot = false;
@@ -436,6 +453,37 @@ fn start_args(args: Vec<String>) -> io::Result<(String, Option<u32>, bool, bool,
                     .parse()
                     .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "invalid --ram"))?,
             );
+        } else if let Some(value) = arg.strip_prefix("--reservation-port=") {
+            if reservation_port.is_some() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "duplicate --reservation-port",
+                ));
+            }
+            let port = value.parse().map_err(|_| {
+                io::Error::new(io::ErrorKind::InvalidInput, "invalid --reservation-port")
+            })?;
+            if !crate::reservation_schema::valid_port(port) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "--reservation-port must be an even supported console port",
+                ));
+            }
+            reservation_port = Some(port);
+        } else if let Some(value) = arg.strip_prefix("--reservation-sha256=") {
+            if reservation_sha256.is_some() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "duplicate --reservation-sha256",
+                ));
+            }
+            if value.len() != 64 || !value.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "--reservation-sha256 must be 64 hexadecimal characters",
+                ));
+            }
+            reservation_sha256 = Some(value.to_ascii_lowercase());
         } else if !arg.starts_with('-') {
             if name.is_some() {
                 return Err(io::Error::new(
@@ -451,14 +499,23 @@ fn start_args(args: Vec<String>) -> io::Result<(String, Option<u32>, bool, bool,
             ));
         }
     }
-    Ok((
-        name.ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "pass an AVD name"))?,
+    if reservation_sha256.is_some() && reservation_port.is_none() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "--reservation-sha256 requires --reservation-port",
+        ));
+    }
+    Ok(StartArgs {
+        name: name
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "pass an AVD name"))?,
         ram,
+        reservation_port,
+        reservation_sha256,
         no_slim,
         timings,
         cold_boot,
         headless,
-    ))
+    })
 }
 
 fn default_adb_addr() -> SocketAddr {
@@ -1643,23 +1700,58 @@ mod start_tests {
 
     #[test]
     fn start_defaults_ram_to_avd_config_and_accepts_no_slim() {
-        assert_eq!(
-            start_args(vec!["Test_AVD".into(), "--no-slim".into()]).unwrap(),
-            ("Test_AVD".into(), None, true, false, false, false)
-        );
-        assert_eq!(
-            start_args(vec!["Test_AVD".into(), "--ram=4096".into()]).unwrap(),
-            ("Test_AVD".into(), Some(4096), false, false, false, false)
-        );
-        assert_eq!(
-            start_args(vec!["Test_AVD".into(), "--timings".into()]).unwrap(),
-            ("Test_AVD".into(), None, false, true, false, false)
-        );
-        assert_eq!(
-            start_args(vec!["Test_AVD".into(), "--cold-boot".into()]).unwrap(),
-            ("Test_AVD".into(), None, false, false, true, false)
-        );
+        let parsed = start_args(vec!["Test_AVD".into(), "--no-slim".into()]).unwrap();
+        assert_eq!(parsed.name, "Test_AVD");
+        assert!(parsed.no_slim);
+        let parsed = start_args(vec!["Test_AVD".into(), "--ram=4096".into()]).unwrap();
+        assert_eq!(parsed.ram, Some(4096));
+        let parsed = start_args(vec!["Test_AVD".into(), "--timings".into()]).unwrap();
+        assert!(parsed.timings);
+        let parsed = start_args(vec!["Test_AVD".into(), "--cold-boot".into()]).unwrap();
+        assert!(parsed.cold_boot);
         assert!(start_args(vec!["Test_AVD".into(), "Other".into()]).is_err());
+    }
+
+    #[test]
+    fn start_exact_reservation_port_is_validated_and_not_retried() {
+        assert_eq!(
+            start_args(vec!["Test_AVD".into(), "--reservation-port=5574".into()])
+                .unwrap()
+                .reservation_port,
+            Some(5574)
+        );
+        for value in ["5575", "5684", "not-a-port"] {
+            assert!(start_args(vec![
+                "Test_AVD".into(),
+                format!("--reservation-port={value}")
+            ])
+            .is_err());
+        }
+        assert!(start_args(vec![
+            "Test_AVD".into(),
+            "--reservation-port=5574".into(),
+            "--reservation-port=5574".into()
+        ])
+        .is_err());
+        assert!(start_args(vec![
+            "Test_AVD".into(),
+            "--reservation-sha256=".to_owned() + &"a".repeat(64),
+        ])
+        .is_err());
+        assert!(start_args(vec![
+            "Test_AVD".into(),
+            "--reservation-port=5574".into(),
+            "--reservation-sha256=".to_owned() + &"z".repeat(64),
+        ])
+        .is_err());
+        assert!(start_args(vec![
+            "Test_AVD".into(),
+            "--reservation-port=5574".into(),
+            "--reservation-sha256=".to_owned() + &"a".repeat(64),
+        ])
+        .unwrap()
+        .reservation_sha256
+        .is_some());
     }
 
     #[test]
@@ -1683,7 +1775,7 @@ mod start_tests {
             args.extend(flags.into_iter().map(str::to_owned));
             let parsed = start_args(args).unwrap();
             assert_eq!(
-                (parsed.2, parsed.3, parsed.4),
+                (parsed.no_slim, parsed.timings, parsed.cold_boot),
                 (no_slim, timings, cold_boot)
             );
         }
@@ -1694,7 +1786,10 @@ mod start_tests {
             "--no-slim".into(),
         ])
         .unwrap();
-        assert_eq!((parsed.2, parsed.3, parsed.4), (true, true, true));
+        assert_eq!(
+            (parsed.no_slim, parsed.timings, parsed.cold_boot),
+            (true, true, true)
+        );
     }
 
     #[test]

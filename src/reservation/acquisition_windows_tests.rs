@@ -328,7 +328,7 @@ fn free_test_pair() -> u16 {
 fn retired_pair_reacquisition_clears_old_job_and_keeps_new_avd() {
     let fixture = Fixture::new();
     drop(fixture.open());
-    let port = 5668;
+    let port = 5680;
     write_pair_record(
         &fixture.0,
         &Record {
@@ -365,6 +365,217 @@ fn retired_pair_reacquisition_clears_old_job_and_keeps_new_avd() {
     assert_eq!(persisted.state, State::Reserved);
     assert!(persisted.windows_job.is_none());
     assert_eq!(persisted.avd.unwrap().name, "NewAvd");
+}
+
+#[test]
+fn authorized_acquisition_matches_hash_retired_state_avd_and_quiescent_prior_job() {
+    let fixture = Fixture::new();
+    drop(fixture.open());
+    let port = 5680;
+    let record = Record {
+        schema_version: 1,
+        port,
+        serial: format!("emulator-{port}"),
+        avd: Some(fixture.avd()),
+        state: State::Retired,
+        windows_job: Some(crate::reservation_schema::WindowsJobIdentity {
+            generation: format!(
+                "{:032x}",
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos()
+            ),
+            process_id: Some(u32::MAX),
+            process_creation_ticks: Some(67890),
+        }),
+    };
+    let bytes = serde_json::to_vec(&record).unwrap();
+    write_pair_record(&fixture.0, &record);
+    let expected = super::sha256_hex(&bytes).unwrap();
+    let namespace = fixture.open();
+    let reservation = namespace
+        .acquire_authorized(port, fixture.avd(), &expected)
+        .unwrap();
+    assert_eq!(reservation.record.state, State::Reserved);
+    assert_eq!(reservation.record.avd.as_ref(), Some(&fixture.avd()));
+    assert!(reservation.record.windows_job.is_none());
+}
+
+#[test]
+fn authorized_acquisition_refuses_hash_avd_or_state_mismatch_without_write() {
+    let fixture = Fixture::new();
+    drop(fixture.open());
+    let port = 5678;
+    let record = Record {
+        schema_version: 1,
+        port,
+        serial: format!("emulator-{port}"),
+        avd: Some(fixture.avd()),
+        state: State::Retired,
+        windows_job: Some(crate::reservation_schema::WindowsJobIdentity {
+            generation: format!(
+                "{:032x}",
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos()
+            ),
+            process_id: Some(u32::MAX),
+            process_creation_ticks: Some(67890),
+        }),
+    };
+    write_pair_record(&fixture.0, &record);
+    let original = fs::read(fixture.0.join(format!("{port}.lock"))).unwrap();
+    let expected = super::sha256_hex(&original).unwrap();
+    let namespace = fixture.open();
+    let hash_mismatch = namespace
+        .acquire_authorized(port, fixture.avd(), &"0".repeat(64))
+        .err()
+        .expect("changed record hash must be refused");
+    assert_eq!(
+        hash_mismatch.to_string(),
+        "authorized reservation record SHA256 changed before acquisition"
+    );
+    assert_eq!(
+        fs::read(fixture.0.join(format!("{port}.lock"))).unwrap(),
+        original
+    );
+    assert!(namespace
+        .acquire_authorized(
+            port,
+            AvdIdentity {
+                name: "OtherAvd".into(),
+                path: fixture.0.join("OtherAvd.avd"),
+            },
+            &expected,
+        )
+        .is_err());
+    assert_eq!(
+        fs::read(fixture.0.join(format!("{port}.lock"))).unwrap(),
+        original
+    );
+    let mut verified_active = record.clone();
+    verified_active.state = State::VerifiedActive;
+    write_pair_record(&fixture.0, &verified_active);
+    let active_bytes = fs::read(fixture.0.join(format!("{port}.lock"))).unwrap();
+    let active_hash = super::sha256_hex(&active_bytes).unwrap();
+    assert!(namespace
+        .acquire_authorized(port, fixture.avd(), &active_hash)
+        .is_err());
+    assert_eq!(
+        fs::read(fixture.0.join(format!("{port}.lock"))).unwrap(),
+        active_bytes
+    );
+}
+
+#[test]
+fn authorized_acquisition_rejects_bad_hash_and_running_prior_process_without_write() {
+    use crate::platform::PersistentJob;
+
+    let fixture = Fixture::new();
+    drop(fixture.open());
+    let port = 5676;
+    let job = PersistentJob::create_unique().unwrap();
+    let record = Record {
+        schema_version: 1,
+        port,
+        serial: format!("emulator-{port}"),
+        avd: Some(fixture.avd()),
+        state: State::Retired,
+        windows_job: Some(crate::reservation_schema::WindowsJobIdentity {
+            generation: job.generation().into(),
+            process_id: Some(std::process::id()),
+            process_creation_ticks: Some(
+                job.process_identity(std::process::id())
+                    .unwrap()
+                    .unwrap()
+                    .creation_ticks(),
+            ),
+        }),
+    };
+    write_pair_record(&fixture.0, &record);
+    let original = fs::read(fixture.0.join(format!("{port}.lock"))).unwrap();
+    let expected = super::sha256_hex(&original).unwrap();
+    let namespace = fixture.open();
+    assert!(namespace
+        .acquire_authorized(port, fixture.avd(), "not-a-hash")
+        .is_err());
+    assert_eq!(
+        fs::read(fixture.0.join(format!("{port}.lock"))).unwrap(),
+        original
+    );
+    assert!(namespace
+        .acquire_authorized(port, fixture.avd(), &expected)
+        .is_err());
+    assert_eq!(
+        fs::read(fixture.0.join(format!("{port}.lock"))).unwrap(),
+        original
+    );
+}
+
+#[test]
+fn authorized_acquisition_rejects_nonquiescent_prior_job_without_write() {
+    use crate::platform::{spawn_in_job, PersistentJob};
+    use std::process::Command;
+
+    let fixture = Fixture::new();
+    drop(fixture.open());
+    let port = 5678;
+    let job = PersistentJob::create_unique().unwrap();
+    let mut command = Command::new(std::env::current_exe().unwrap());
+    command
+        .args([
+            "--exact",
+            "platform::windows::tests::persistent_job_descendant_helper",
+            "--nocapture",
+        ])
+        .env("ET22_JOB_DESCENDANT", "1")
+        .env("ET22_JOB_SLEEP_MS", "30000");
+    let child = spawn_in_job(command, &job, false).unwrap();
+    assert!(job.active_process_count().unwrap() > 0);
+    let record = Record {
+        schema_version: 1,
+        port,
+        serial: format!("emulator-{port}"),
+        avd: Some(fixture.avd()),
+        state: State::Retired,
+        windows_job: Some(crate::reservation_schema::WindowsJobIdentity {
+            generation: job.generation().into(),
+            process_id: Some(u32::MAX),
+            process_creation_ticks: Some(67890),
+        }),
+    };
+    write_pair_record(&fixture.0, &record);
+    let original = fs::read(fixture.0.join(format!("{port}.lock"))).unwrap();
+    let expected = super::sha256_hex(&original).unwrap();
+    let namespace = fixture.open();
+    let error = match namespace.acquire_authorized(port, fixture.avd(), &expected) {
+        Ok(_) => panic!("non-quiescent prior Job was accepted"),
+        Err(error) => error,
+    };
+    assert!(error.to_string().contains("prior Job is still active"));
+    assert_eq!(
+        fs::read(fixture.0.join(format!("{port}.lock"))).unwrap(),
+        original
+    );
+    job.terminate(1).unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while child.try_wait().unwrap().is_none() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "prior Job child did not exit after termination"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+}
+
+#[test]
+fn native_sha256_matches_known_vector() {
+    assert_eq!(
+        super::sha256_hex(b"abc").unwrap(),
+        "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    );
 }
 
 #[test]
