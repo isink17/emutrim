@@ -5,7 +5,9 @@ use std::io;
 #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
 use std::net::{Ipv4Addr, SocketAddrV4, TcpListener};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+#[cfg(not(windows))]
+use std::process::Child;
+use std::process::{Command, Stdio};
 
 pub mod console;
 
@@ -512,7 +514,7 @@ fn tune_file(path: &PathBuf, requested_ram: Option<u32>) -> io::Result<()> {
     }
     fs::write(path, out)
 }
-#[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+#[cfg(not(any(windows, all(target_os = "macos", target_arch = "aarch64"))))]
 pub fn start_mode(
     name: &str,
     ram: u32,
@@ -612,7 +614,7 @@ impl PreparedLaunch {
         PreparedCommand(command)
     }
 
-    #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+    #[cfg(not(any(windows, all(target_os = "macos", target_arch = "aarch64"))))]
     pub(crate) fn spawn(self, port: u16) -> io::Result<Child> {
         self.command(port).spawn()
     }
@@ -621,6 +623,16 @@ impl PreparedLaunch {
 pub(crate) struct PreparedCommand(Command);
 
 impl PreparedCommand {
+    #[cfg(windows)]
+    pub(crate) fn spawn_in_job(
+        self,
+        job: &crate::platform::PersistentJob,
+        capture_output: bool,
+    ) -> io::Result<crate::platform::OwnedProcess> {
+        crate::platform::spawn_in_job(self.0, job, capture_output)
+    }
+
+    #[cfg(not(windows))]
     pub(crate) fn spawn(mut self) -> io::Result<Child> {
         self.0.spawn()
     }

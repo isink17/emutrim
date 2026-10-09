@@ -3,7 +3,7 @@
 
 use crate::reservation_schema::{Record, State};
 use serde::Serialize;
-#[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+#[cfg(not(any(windows, all(target_os = "macos", target_arch = "aarch64"))))]
 use std::io;
 use std::path::PathBuf;
 
@@ -14,7 +14,10 @@ mod macos;
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 pub(crate) use macos::inspect;
 
-#[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+#[cfg(windows)]
+pub(crate) use crate::reservation_acquisition::inspect_windows as inspect;
+
+#[cfg(not(any(windows, all(target_os = "macos", target_arch = "aarch64"))))]
 pub(crate) fn inspect() -> io::Result<Vec<ReservationInfo>> {
     Err(io::Error::new(
         io::ErrorKind::Unsupported,
@@ -58,6 +61,7 @@ pub(crate) fn inventory_items(records: Vec<ReservationInfo>) -> Vec<InventoryIte
                         (State::SpawnedUnverified, _) => "spawned-unverified",
                         (State::VerifiedActive, _) => "verified-active",
                         (State::SafeAbort, false) => "safe-abort",
+                        (State::Retired, _) => "retired",
                         (State::Quarantined, _) => "quarantined",
                     }
                     .into(),

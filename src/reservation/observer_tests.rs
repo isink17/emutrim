@@ -12,6 +12,7 @@ fn observer_preserves_unknown_and_quarantine_semantics() {
             path: std::env::current_dir().unwrap().join("Alpha.avd"),
         }),
         state: State::Quarantined,
+        windows_job: None,
     };
     let items = inventory_items(vec![
         ReservationInfo {
@@ -34,4 +35,35 @@ fn observer_preserves_unknown_and_quarantine_semantics() {
     assert_eq!(items[0].locked, None);
     assert_eq!(items[1].state, "invalid");
     assert!(!items[1].quarantined);
+}
+
+#[test]
+fn observer_reports_retired_with_auditable_identity_and_without_quarantine() {
+    let record = Record {
+        schema_version: 1,
+        port: 5554,
+        serial: "emulator-5554".into(),
+        avd: Some(AvdIdentity {
+            name: "Alpha".into(),
+            path: std::env::current_dir().unwrap().join("Alpha.avd"),
+        }),
+        state: State::Retired,
+        windows_job: Some(crate::reservation_schema::WindowsJobIdentity {
+            generation: "0123456789abcdef0123456789abcdef".into(),
+            process_id: Some(42),
+            process_creation_ticks: Some(1234),
+        }),
+    };
+    let item = inventory_items(vec![ReservationInfo {
+        port: 5554,
+        adb_port: 5555,
+        record: Some(record),
+        locked: Some(false),
+        reason: None,
+    }])
+    .remove(0);
+    assert_eq!(item.state, "retired");
+    assert!(!item.quarantined);
+    assert_eq!(item.avd_name.as_deref(), Some("Alpha"));
+    assert!(item.avd_path.is_some());
 }

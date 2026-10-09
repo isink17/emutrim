@@ -56,6 +56,20 @@ trait StopOps {
     fn shutdown_helper_pids(&self, pid: u32, deadline: Instant) -> io::Result<Vec<u32>>;
     fn watch_process(&self, pid: u32) -> io::Result<Box<dyn ProcessLiveness + '_>>;
     fn avd_exists(&self, name: &str) -> bool;
+    fn retirement_authority(
+        &self,
+        _port: u16,
+        _serial: &str,
+        _name: &str,
+        _owner_pid: u32,
+    ) -> io::Result<Option<Box<dyn StopRetirement + '_>>> {
+        Ok(None)
+    }
+}
+
+trait StopRetirement {
+    fn recheck(&self, port: u16, owner_pid: u32) -> io::Result<()>;
+    fn retire(&mut self) -> io::Result<()>;
 }
 
 struct SystemStopOps;
@@ -87,6 +101,32 @@ impl StopOps for SystemStopOps {
     }
     fn avd_exists(&self, name: &str) -> bool {
         avd::config_path_mode(name, false).is_ok() || avd::config_path_mode(name, true).is_ok()
+    }
+    fn retirement_authority(
+        &self,
+        port: u16,
+        serial: &str,
+        name: &str,
+        owner_pid: u32,
+    ) -> io::Result<Option<Box<dyn StopRetirement + '_>>> {
+        #[cfg(windows)]
+        if let Some(authority) = crate::reservation_acquisition::open_retirement_authority(
+            port, serial, name, owner_pid,
+        )? {
+            return Ok(Some(Box::new(authority)));
+        }
+        let _ = (port, serial, name, owner_pid);
+        Ok(None)
+    }
+}
+
+#[cfg(windows)]
+impl StopRetirement for crate::reservation_acquisition::WindowsRetirementAuthority {
+    fn recheck(&self, port: u16, owner_pid: u32) -> io::Result<()> {
+        self.recheck_console(port, owner_pid)
+    }
+    fn retire(&mut self) -> io::Result<()> {
+        crate::reservation_acquisition::WindowsRetirementAuthority::retire(self)
     }
 }
 
@@ -250,9 +290,26 @@ fn stop_authenticated(
             "emulator console identity changed before shutdown; refusing stop",
         ));
     }
+    let mut retirement = ops.retirement_authority(port, serial, name, owner_pid)?;
+    if let Some(authority) = retirement.as_ref() {
+        if !processes.0[0].watch.is_alive()? {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                "authenticated emulator process exited before retirement-authorized shutdown",
+            ));
+        }
+        authority.recheck(port, owner_pid)?;
+    }
     let deadline = Instant::now() + timeout;
     ops.shutdown(port, Instant::now() + Duration::from_secs(3))?;
-    wait_until_stopped(port, serial, owner_pid, deadline, ops, &mut processes)
+    wait_until_stopped(port, serial, owner_pid, deadline, ops, &mut processes)?;
+    if let Some(authority) = retirement.as_mut() {
+        authority.retire().map_err(|error| io::Error::new(
+            error.kind(),
+            format!("emulator stopped, but reservation retirement failed; pair remains unavailable: {error}"),
+        ))?;
+    }
+    Ok(())
 }
 
 type Candidate = (u16, u32, String);
@@ -502,6 +559,7 @@ mod tests {
     use super::*;
     use std::cell::RefCell;
     use std::collections::{HashMap, HashSet, VecDeque};
+    use std::rc::Rc;
 
     #[derive(Default)]
     struct FakeOps {
@@ -524,6 +582,9 @@ mod tests {
         auth_calls: RefCell<Vec<u16>>,
         owner_events: RefCell<Vec<(u16, Option<u32>)>>,
         events: RefCell<Vec<&'static str>>,
+        retirement_enabled: bool,
+        retirement_fails: bool,
+        retirement_events: Rc<RefCell<Vec<&'static str>>>,
     }
 
     impl StopOps for FakeOps {
@@ -616,6 +677,43 @@ mod tests {
 
         fn avd_exists(&self, name: &str) -> bool {
             self.exists.contains(name)
+        }
+
+        fn retirement_authority(
+            &self,
+            _port: u16,
+            _serial: &str,
+            _name: &str,
+            _owner_pid: u32,
+        ) -> io::Result<Option<Box<dyn StopRetirement + '_>>> {
+            if self.retirement_enabled {
+                Ok(Some(Box::new(FakeRetirement {
+                    events: Rc::clone(&self.retirement_events),
+                    fails: self.retirement_fails,
+                })))
+            } else {
+                Ok(None)
+            }
+        }
+    }
+
+    struct FakeRetirement {
+        events: Rc<RefCell<Vec<&'static str>>>,
+        fails: bool,
+    }
+
+    impl StopRetirement for FakeRetirement {
+        fn recheck(&self, _port: u16, _owner_pid: u32) -> io::Result<()> {
+            self.events.borrow_mut().push("recheck");
+            Ok(())
+        }
+        fn retire(&mut self) -> io::Result<()> {
+            self.events.borrow_mut().push("retire");
+            if self.fails {
+                Err(io::Error::other("synthetic persistence failure"))
+            } else {
+                Ok(())
+            }
         }
     }
 
@@ -1264,5 +1362,60 @@ mod tests {
         let error = stop_target("Pixel", &ops, Duration::ZERO).unwrap_err();
         assert!(error.to_string().contains("multiple running emulators"));
         no_kill(&ops);
+    }
+
+    #[test]
+    fn authenticated_stop_retires_only_after_shutdown_and_surfaces_retirement_failure() {
+        let mut ops = serial_fake("Pixel", "device");
+        ops.retirement_enabled = true;
+        stop_authenticated(
+            5554,
+            "emulator-5554",
+            42,
+            "Pixel",
+            &ops,
+            Duration::from_secs(4),
+        )
+        .unwrap();
+        assert_eq!(&*ops.retirement_events.borrow(), &["recheck", "retire"]);
+        assert_eq!(&*ops.kills.borrow(), &[5554]);
+
+        let mut failed = serial_fake("Pixel", "device");
+        failed.retirement_enabled = true;
+        failed.retirement_fails = true;
+        let error = stop_authenticated(
+            5554,
+            "emulator-5554",
+            42,
+            "Pixel",
+            &failed,
+            Duration::from_secs(4),
+        )
+        .unwrap_err();
+        assert!(error
+            .to_string()
+            .contains("emulator stopped, but reservation retirement failed"));
+        assert_eq!(
+            &*failed.kills.borrow(),
+            &[5554],
+            "authenticated stop completed before persistence error"
+        );
+        assert_eq!(&*failed.retirement_events.borrow(), &["recheck", "retire"]);
+    }
+
+    #[test]
+    fn stop_without_matching_retirement_authority_keeps_existing_behavior() {
+        let ops = serial_fake("Legacy", "device");
+        stop_authenticated(
+            5554,
+            "emulator-5554",
+            42,
+            "Legacy",
+            &ops,
+            Duration::from_secs(4),
+        )
+        .unwrap();
+        assert!(ops.retirement_events.borrow().is_empty());
+        assert_eq!(&*ops.kills.borrow(), &[5554]);
     }
 }

@@ -1,11 +1,11 @@
 use serde::{Deserialize, Serialize};
-#[cfg(any(test, all(target_os = "macos", target_arch = "aarch64")))]
+#[cfg(any(test, windows, all(target_os = "macos", target_arch = "aarch64")))]
 use std::io;
 use std::path::PathBuf;
 
 pub(crate) const FIRST_CONSOLE_PORT: u16 = 5554;
 pub(crate) const LAST_CONSOLE_PORT: u16 = 5682;
-#[cfg(any(test, all(target_os = "macos", target_arch = "aarch64")))]
+#[cfg(any(test, windows, all(target_os = "macos", target_arch = "aarch64")))]
 pub(crate) const CONSOLE_PORT_COUNT: usize = 65;
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -17,6 +17,7 @@ pub(crate) enum State {
     SpawnedUnverified,
     VerifiedActive,
     SafeAbort,
+    Retired,
     Quarantined,
 }
 
@@ -35,9 +36,19 @@ pub(crate) struct Record {
     pub serial: String,
     pub avd: Option<AvdIdentity>,
     pub state: State,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub windows_job: Option<WindowsJobIdentity>,
 }
 
-#[cfg(any(test, all(target_os = "macos", target_arch = "aarch64")))]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct WindowsJobIdentity {
+    pub generation: String,
+    pub process_id: Option<u32>,
+    pub process_creation_ticks: Option<u64>,
+}
+
+#[cfg(any(test, windows, all(target_os = "macos", target_arch = "aarch64")))]
 fn invalid(message: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message)
 }
@@ -46,7 +57,7 @@ pub(crate) fn valid_port(port: u16) -> bool {
     (FIRST_CONSOLE_PORT..=LAST_CONSOLE_PORT).contains(&port) && port.is_multiple_of(2)
 }
 
-#[cfg(any(test, all(target_os = "macos", target_arch = "aarch64")))]
+#[cfg(any(test, windows, all(target_os = "macos", target_arch = "aarch64")))]
 impl Record {
     pub(crate) fn parse(bytes: &[u8], port: u16) -> io::Result<Self> {
         if bytes.len() > 16 * 1024 {
@@ -79,6 +90,32 @@ impl Record {
             {
                 return Err(invalid("invalid requested AVD identity"));
             }
+        }
+        if let Some(job) = &record.windows_job {
+            if job.generation.len() != 32
+                || !job
+                    .generation
+                    .bytes()
+                    .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+                || job.process_id.is_some() != job.process_creation_ticks.is_some()
+                || job.process_id == Some(0)
+                || job.process_creation_ticks == Some(0)
+                || (record.state == State::LaunchIntent && job.process_id.is_some())
+                || (matches!(
+                    record.state,
+                    State::SpawnedUnverified | State::VerifiedActive
+                ) && job.process_id.is_none())
+                || (record.state == State::Retired && job.process_id.is_none())
+                || matches!(
+                    record.state,
+                    State::Reserved | State::SocketsConfirmed | State::SafeAbort
+                )
+            {
+                return Err(invalid("invalid Windows Job ownership metadata"));
+            }
+        }
+        if record.state == State::Retired && record.windows_job.is_none() {
+            return Err(invalid("retired record lacks Windows Job identity"));
         }
         Ok(record)
     }

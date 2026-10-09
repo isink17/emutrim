@@ -27,6 +27,7 @@ fn record(state: State) -> Record {
             path: std::env::current_dir().unwrap().join("Alpha.avd"),
         }),
         state,
+        windows_job: None,
     }
 }
 
@@ -37,6 +38,7 @@ fn test_record(port: u16, state: State) -> Record {
         serial: format!("emulator-{port}"),
         avd: record(state).avd,
         state,
+        windows_job: None,
     }
 }
 
@@ -413,6 +415,27 @@ fn state_ordering_refuses_post_intent_retirement_and_verified_reuse() {
     .unwrap();
     assert!(namespace.acquire(5556, fixture.avd()).is_err());
     assert_eq!(fixture.read(5556).state, State::Quarantined);
+}
+
+#[test]
+fn retired_windows_record_remains_unavailable_on_macos() {
+    let fixture = Fixture::new();
+    let namespace = fixture.open();
+    let mut retired = test_record(TEST_PORT, State::Retired);
+    retired.windows_job = Some(crate::reservation_schema::WindowsJobIdentity {
+        generation: "0123456789abcdef0123456789abcdef".into(),
+        process_id: Some(42),
+        process_creation_ticks: Some(1234),
+    });
+    fs::write(
+        fixture.root.join(format!("{TEST_PORT}.lock")),
+        serde_json::to_vec(&retired).unwrap(),
+    )
+    .unwrap();
+
+    assert!(namespace.acquire(TEST_PORT, fixture.avd()).is_err());
+    assert_eq!(fixture.read(TEST_PORT).state, State::Quarantined);
+    assert_eq!(fixture.read(TEST_PORT).windows_job, retired.windows_job);
 }
 
 struct FakeOwnedLaunch {
