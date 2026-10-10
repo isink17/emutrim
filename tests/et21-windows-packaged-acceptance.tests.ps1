@@ -81,6 +81,15 @@ try {
     [IO.File]::WriteAllText($sidecar,('0' * 64) + '  fixture.zip')
     Assert-ET21Test 'sidecar mismatch refused' { Assert-ET21Throws { Assert-ET21Sidecar $zip $sidecar | Out-Null } 'does not match' }
     Assert-ET21Test 'mode exclusivity enforced' { Assert-ET21Throws { Assert-ET21Mode $true $true $false } 'exactly one mode' }
+    Assert-ET21Test 'candidate package validation uses runner temporary evidence root' {
+        $workflow = Get-Content -LiteralPath (Join-Path $script:Et21RepoRoot '.github\workflows\release-candidate.yml') -Raw
+        if ($workflow -notmatch '\$env:RUNNER_TEMP.*et21-package-validation' -or $workflow -notmatch '\$\{\{ runner\.temp \}\}/et21-package-validation') {
+            throw 'Candidate package validation is not rooted in runner temporary storage.'
+        }
+        if ($workflow.Contains("EvidenceParent (Join-Path `$PWD 'candidate-evidence')")) {
+            throw 'Candidate package evidence still targets the development checkout.'
+        }
+    }
 
     $baseline = [pscustomobject]@{ emulator_version='37.2.12.0'; build='16428233'; executable_sha256='653dfa9797ea524723c3eef98fd532776de9a056a1de2ef389dce782ab92037d'; executable_path='C:\Users\Ivan\.emutrim-testlab\managed\sdk\emulator\emulator.exe'; managed_sdk_path='C:\Users\Ivan\.emutrim-testlab\managed\sdk' }
     $auth = [pscustomobject]@{ approved=$true; authorization_id='synthetic-owner-authorization'; owner_authorization_id='owner-approved-2026-10-08-emulator-37.2.12-control'; owner_authorization_scope='provisional-only'; owner_approved_scenarios=@('ET4_CONTROL_START_STOP'); owner_launch_budget=1; baseline_identity=$baseline; scenarios=@('ET4_CONTROL_START_STOP'); launch_count=1; managed_root=(Join-Path $temp 'managed') }

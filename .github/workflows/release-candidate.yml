@@ -45,10 +45,12 @@ jobs:
           "$archiveHash  emutrim-v$version-windows-x86_64.zip" | Set-Content -Encoding ascii "emutrim-v$version-windows-x86_64.zip.sha256"
           $binaryHash = (Get-FileHash target/release/emutrim.exe -Algorithm SHA256).Hash.ToLowerInvariant()
           @{schema=1;source_sha=$sha;checked_out_sha=$sha;pull_request_head_sha=$prHead;workflow_run_id=$runId;package_version=$version;platform='windows';architecture='x86_64';binary_sha256=$binaryHash;archive_sha256=$archiveHash;entries=@('LICENSE','README.md','THIRD_PARTY_NOTICES.md','emutrim.exe','source-sha.txt');validation='STAGED_OFFLINE_ONLY';runtime='NOT_RUN'} | ConvertTo-Json -Depth 4 | Set-Content candidate-manifest.json
-          $validationLog = Join-Path $PWD 'candidate-validation.log'
-          & powershell.exe -NoProfile -ExecutionPolicy Bypass -File tools/et21-windows-packaged-acceptance.ps1 -ValidatePackage -PackageZip "emutrim-v$version-windows-x86_64.zip" -PackageSidecar "emutrim-v$version-windows-x86_64.zip.sha256" -ExpectedExecutableSha256 $binaryHash -ExpectedPackageVersion $version -EvidenceParent (Join-Path $PWD 'candidate-evidence') 2>&1 | Tee-Object -FilePath $validationLog
+          $validationRoot = Join-Path $env:RUNNER_TEMP 'et21-package-validation'
+          New-Item -ItemType Directory -Force $validationRoot | Out-Null
+          $validationLog = Join-Path $validationRoot 'candidate-validation.log'
+          & powershell.exe -NoProfile -ExecutionPolicy Bypass -File tools/et21-windows-packaged-acceptance.ps1 -ValidatePackage -PackageZip "emutrim-v$version-windows-x86_64.zip" -PackageSidecar "emutrim-v$version-windows-x86_64.zip.sha256" -ExpectedExecutableSha256 $binaryHash -ExpectedPackageVersion $version -EvidenceParent (Join-Path $validationRoot 'candidate-evidence') 2>&1 | Tee-Object -FilePath $validationLog
           $validationExit = $LASTEXITCODE
-          if ($validationExit -ne 0) { throw "Candidate package validation failed with exit code $validationExit. See candidate-validation.log and candidate-evidence." }
+          if ($validationExit -ne 0) { throw "Candidate package validation failed with exit code $validationExit. See $validationRoot." }
       - uses: actions/upload-artifact@v4
         if: ${{ always() }}
         with:
@@ -56,8 +58,7 @@ jobs:
           path: |
             emutrim-v*-windows-x86_64.zip*
             candidate-manifest.json
-            candidate-validation.log
-            candidate-evidence
+            ${{ runner.temp }}/et21-package-validation
           if-no-files-found: warn
 
   macos-arm64:
