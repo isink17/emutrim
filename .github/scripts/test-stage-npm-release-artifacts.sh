@@ -14,8 +14,9 @@ mkdir -p "$artifacts" "$fixture"
 printf 'windows fixture\n' > "$fixture/emutrim.exe"
 printf 'macOS fixture\n' > "$fixture/emutrim"
 for file in LICENSE README.md THIRD_PARTY_NOTICES.md; do printf '%s\n' "$file" > "$fixture/$file"; done
-zip -q -j "$artifacts/$win" "$fixture/emutrim.exe" "$fixture/LICENSE" "$fixture/README.md" "$fixture/THIRD_PARTY_NOTICES.md"
-tar -czf "$artifacts/$mac" -C "$fixture" emutrim LICENSE README.md THIRD_PARTY_NOTICES.md
+printf '%040d\n' 1 > "$fixture/source-sha.txt"
+zip -q -j "$artifacts/$win" "$fixture/emutrim.exe" "$fixture/LICENSE" "$fixture/README.md" "$fixture/THIRD_PARTY_NOTICES.md" "$fixture/source-sha.txt"
+tar -czf "$artifacts/$mac" -C "$fixture" emutrim LICENSE README.md THIRD_PARTY_NOTICES.md source-sha.txt
 for archive in "$win" "$mac"; do (cd "$artifacts" && sha256sum "$archive" > "$archive.sha256"); done
 trap 'python3 -c "import shutil,sys; shutil.rmtree(sys.argv[1])" "$root"' EXIT
 

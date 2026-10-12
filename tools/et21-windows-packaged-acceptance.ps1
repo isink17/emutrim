@@ -6,6 +6,7 @@ param(
     [string] $PackageZip,
     [string] $PackageSidecar,
     [string] $ExpectedExecutableSha256,
+    [string] $ExpectedPackageVersion = '0.7.0',
     [string] $PreflightExecutable,
     [string] $ExpectedPreflightExecutableSha256,
     [string] $EvidenceParent,
@@ -201,8 +202,9 @@ function Save-ET21Evidence {
 }
 
 function Invoke-ET21PackageValidation {
-    param([string] $ZipPath, [string] $SidecarPath, [string] $ExeHash, [string] $EvidenceParentPath)
+    param([string] $ZipPath, [string] $SidecarPath, [string] $ExeHash, [string] $EvidenceParentPath, [string] $ExpectedVersion)
     if (-not $ZipPath -or -not $SidecarPath -or -not $ExeHash) { throw 'Package validation requires -PackageZip, -PackageSidecar, and -ExpectedExecutableSha256.' }
+    if (-not $ExpectedVersion -or $ExpectedVersion -notmatch '^[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?$') { throw 'Package validation requires a valid expected package version.' }
     $zip = Get-ET21FullPath $ZipPath
     $sidecar = Get-ET21FullPath $SidecarPath
     $evidence = New-ET21EvidenceRoot $EvidenceParentPath 'package-validation'
@@ -244,7 +246,7 @@ function Invoke-ET21PackageValidation {
         $report.archive_entries = @(Get-ChildItem -LiteralPath $extract -File | Sort-Object Name | ForEach-Object { [ordered]@{ name=$_.Name; sha256=(Get-ET21Hash $_.FullName); length=$_.Length } })
         $report.extraction_path = $extract
         $version = Invoke-ET21Native $exe @('--version') (Join-Path $evidence 'version.log') 30
-        if ($version.ExitCode -ne 0 -or $version.Output -notmatch '^emutrim 0\.7\.0\s*$') { throw 'Packaged --version did not report the 0.7.0 development fixture.' }
+        if ($version.ExitCode -ne 0 -or $version.Output -notmatch ('^emutrim ' + [regex]::Escape($ExpectedVersion) + '\s*$')) { throw "Packaged --version did not report the expected package version $ExpectedVersion." }
         $help = Invoke-ET21Native $exe @('--help') (Join-Path $evidence 'help.log') 30
         if ($help.ExitCode -ne 0 -or $help.Output -notmatch 'Usage|usage' -or $help.Output -notmatch '--reservation-port' -or $help.Output -notmatch '--reservation-sha256') { throw 'Packaged --help failed or omitted exact reservation selection options.' }
         $devices = Invoke-ET21Native $exe @('devices','--json') (Join-Path $evidence 'devices-json.log') 60
@@ -254,7 +256,7 @@ function Invoke-ET21PackageValidation {
         $managedRoot = Join-Path $evidence 'managed-root-fixture'
         $root = Invoke-ET21Native $exe @('managed','root') (Join-Path $evidence 'managed-root.log') 30 $null @{ EMUTRIM_HOME=$managedRoot }
         if ($root.ExitCode -ne 0 -or $root.Output -notmatch [regex]::Escape($managedRoot)) { throw 'Packaged managed root did not honor the isolated smoke-test value.' }
-        $report.package_version = '0.7.0 PROVISIONAL_DEVELOPMENT_PACKAGE; not v1.0 release candidate'
+        $report.package_version = $ExpectedVersion
         $report.commands = @('--version','--help','devices --json','managed root')
         $report.result = 'PACKAGE_VALIDATION_PASS'
     } catch {
@@ -1311,7 +1313,7 @@ function Test-ET21AcceptanceControlFlow {
 
 function Invoke-ET21Main {
     Assert-ET21Mode ([bool]$ValidatePackage) ([bool]$PreflightOnly) ([bool]$RunAcceptance)
-    if ($ValidatePackage) { $result = Invoke-ET21PackageValidation $PackageZip $PackageSidecar $ExpectedExecutableSha256 $EvidenceParent }
+    if ($ValidatePackage) { $result = Invoke-ET21PackageValidation $PackageZip $PackageSidecar $ExpectedExecutableSha256 $EvidenceParent $ExpectedPackageVersion }
     elseif ($PreflightOnly) { $result = Invoke-ET21Preflight $PreflightExecutable $ExpectedPreflightExecutableSha256 $EvidenceParent $AuthorityConfig }
     else { $result = Invoke-ET21Acceptance $PackageZip $PackageSidecar $ExpectedExecutableSha256 $EvidenceParent $RuntimePlan $AuthorizationFile }
     Write-Output "$($result.result) Evidence: $($result.evidence_path)"
