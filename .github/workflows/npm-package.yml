@@ -35,6 +35,10 @@ jobs:
       - name: Test release artifact verification
         if: runner.os == 'Linux'
         run: bash .github/scripts/test-stage-npm-release-artifacts.sh
+      - name: Test release workflow isolation
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: .\.github\scripts\test-release-workflow-isolation.ps1
       - name: Validate package version
         run: node npm/test/check-version.js
       - name: Test platform launcher
