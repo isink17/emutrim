@@ -32,7 +32,8 @@ jobs:
           $name = "emutrim-v$version-windows-x86_64"
           New-Item -ItemType Directory -Path dist -Force | Out-Null
           Copy-Item target/release/emutrim.exe, README.md, LICENSE, THIRD_PARTY_NOTICES.md -Destination dist
-          Compress-Archive -Path dist/emutrim.exe, dist/README.md, dist/LICENSE, dist/THIRD_PARTY_NOTICES.md -DestinationPath "$name.zip"
+          (git rev-parse HEAD).Trim() | Set-Content -NoNewline -Encoding ascii dist/source-sha.txt
+          Compress-Archive -Path dist/emutrim.exe, dist/README.md, dist/LICENSE, dist/THIRD_PARTY_NOTICES.md, dist/source-sha.txt -DestinationPath "$name.zip"
           $hash = (Get-FileHash "$name.zip" -Algorithm SHA256).Hash.ToLowerInvariant()
           [System.IO.File]::WriteAllText("$name.zip.sha256", "$hash  $name.zip`n", [System.Text.Encoding]::ASCII)
       - uses: actions/upload-artifact@v4
@@ -58,7 +59,8 @@ jobs:
           name="emutrim-${GITHUB_REF_NAME}-macos-arm64"
           mkdir dist
           cp target/release/emutrim README.md LICENSE THIRD_PARTY_NOTICES.md dist/
-          tar -czf "$name.tar.gz" -C dist emutrim README.md LICENSE THIRD_PARTY_NOTICES.md
+          git rev-parse HEAD > dist/source-sha.txt
+          tar -czf "$name.tar.gz" -C dist emutrim README.md LICENSE THIRD_PARTY_NOTICES.md source-sha.txt
           shasum -a 256 "$name.tar.gz" > "$name.tar.gz.sha256"
       - uses: actions/upload-artifact@v4
         with:

@@ -37,10 +37,10 @@ for archive in "$win" "$mac"; do
 done
 
 win_entries=$(unzip -Z1 "$artifacts/$win" | LC_ALL=C sort)
-expected_win=$(printf '%s\n' LICENSE README.md THIRD_PARTY_NOTICES.md emutrim.exe)
+expected_win=$(printf '%s\n' LICENSE README.md THIRD_PARTY_NOTICES.md emutrim.exe source-sha.txt)
 [[ "$win_entries" == "$expected_win" ]] || fail "unexpected Windows archive contents"
 mac_entries=$(tar -tzf "$artifacts/$mac" | LC_ALL=C sort)
-expected_mac=$(printf '%s\n' LICENSE README.md THIRD_PARTY_NOTICES.md emutrim)
+expected_mac=$(printf '%s\n' LICENSE README.md THIRD_PARTY_NOTICES.md emutrim source-sha.txt)
 [[ "$mac_entries" == "$expected_mac" ]] || fail "unexpected macOS archive contents"
 
 mkdir -p "$stage" "$vendor"
