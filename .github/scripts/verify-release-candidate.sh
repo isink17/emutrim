@@ -1,13 +1,15 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-if [[ $# -ne 2 ]]; then
-  echo "usage: $0 ARTIFACT_DIR VERSION" >&2
+if [[ $# -ne 3 ]]; then
+  echo "usage: $0 ARTIFACT_DIR VERSION EXPECTED_SOURCE_SHA" >&2
   exit 2
 fi
 
 artifacts=$1
 version=$2
+expected_source_sha=$3
+[[ "$expected_source_sha" =~ ^[0-9a-fA-F]{40}$ ]] || { echo 'invalid expected source SHA' >&2; exit 2; }
 win="emutrim-v${version}-windows-x86_64.zip"
 mac="emutrim-v${version}-macos-arm64.tar.gz"
 expected_win=$'LICENSE\nREADME.md\nTHIRD_PARTY_NOTICES.md\nemutrim.exe\nsource-sha.txt'
@@ -31,7 +33,7 @@ mac_entries=$(tar -tzf "$artifacts/$mac" | sed 's#/$##' | LC_ALL=C sort)
 
 for archive in "$win" "$mac"; do
   marker=$(if [[ "$archive" == "$win" ]]; then unzip -p "$artifacts/$archive" source-sha.txt; else tar -xOzf "$artifacts/$archive" source-sha.txt; fi)
-  [[ "$marker" =~ ^[0-9a-fA-F]{40}$ ]] || { echo "invalid source marker: $archive" >&2; exit 1; }
+  [[ "$marker" == "$expected_source_sha" ]] || { echo "source marker mismatch: $archive" >&2; exit 1; }
 done
 
 echo 'RELEASE_CANDIDATE_VERIFY_PASS'

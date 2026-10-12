@@ -29,6 +29,8 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
+      - name: Verify release candidate fixture
+        run: bash .github/scripts/test-verify-release-candidate.sh
       - run: cargo fmt --check
       - run: cargo test --locked
       - name: Repeat native Windows lifecycle tests
