@@ -17,7 +17,6 @@ on:
 
 permissions:
   contents: read
-  actions: read
 
 jobs:
   windows:
@@ -54,13 +53,12 @@ jobs:
           $validationExit = $LASTEXITCODE
           if ($validationExit -ne 0) { throw "Candidate package validation failed with exit code $validationExit. See $validationRoot." }
       - uses: actions/upload-artifact@v4
-        if: ${{ always() }}
         with:
           name: windows-release-candidate
           path: |
             emutrim-v*-windows-x86_64.zip*
             candidate-manifest.json
-          if-no-files-found: warn
+          if-no-files-found: error
       - uses: actions/upload-artifact@v4
         if: ${{ always() }}
         with:
