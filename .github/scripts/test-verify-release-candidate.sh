@@ -19,6 +19,11 @@ zip -q -j "$artifacts/$win" "$fixture/emutrim.exe" "$fixture/LICENSE" "$fixture/
 tar -czf "$artifacts/$mac" -C "$fixture" emutrim LICENSE README.md THIRD_PARTY_NOTICES.md source-sha.txt
 (cd "$artifacts" && sha256sum "$win" > "$win.sha256" && sha256sum "$mac" > "$mac.sha256")
 bash "$(dirname "$0")/verify-release-candidate.sh" "$artifacts" "$version" "$expected_sha"
+sed 's/$/\r/' "$artifacts/$win.sha256" > "$artifacts/$win.sha256.crlf"
+mv "$artifacts/$win.sha256.crlf" "$artifacts/$win.sha256"
+sed 's/$/\r/' "$artifacts/$mac.sha256" > "$artifacts/$mac.sha256.crlf"
+mv "$artifacts/$mac.sha256.crlf" "$artifacts/$mac.sha256"
+bash "$(dirname "$0")/verify-release-candidate.sh" "$artifacts" "$version" "$expected_sha"
 printf 'not-a-sha\n' > "$fixture/source-sha.txt"
 zip -q -j -FS "$artifacts/$win" "$fixture/emutrim.exe" "$fixture/LICENSE" "$fixture/README.md" "$fixture/THIRD_PARTY_NOTICES.md" "$fixture/source-sha.txt"
 (cd "$artifacts" && sha256sum "$win" > "$win.sha256")

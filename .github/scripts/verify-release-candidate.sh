@@ -19,6 +19,7 @@ check_sidecar() {
   local archive=$1 sidecar="$artifacts/$1.sha256" line digest name
   line=$(cat "$sidecar")
   [[ $(wc -l < "$sidecar") -eq 1 ]] || { echo "invalid checksum sidecar: $archive" >&2; return 1; }
+  [[ "$line" == *$'\r' ]] && line=${line%$'\r'}
   [[ "$line" =~ ^([[:xdigit:]]{64})\ \ ([^[:space:]]+)$ ]] || { echo "invalid checksum sidecar: $archive" >&2; return 1; }
   digest=${BASH_REMATCH[1],,}; name=${BASH_REMATCH[2]}
   [[ "$name" == "$archive" && "$digest" == "$(sha256sum "$artifacts/$archive" | cut -d ' ' -f1)" ]] || { echo "checksum mismatch: $archive" >&2; return 1; }
