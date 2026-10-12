@@ -96,6 +96,13 @@ try {
         if ($candidateBlock.Contains('${{ runner.temp }}/et21-package-validation')) {
             throw 'Windows candidate package artifact still includes temporary diagnostics.'
         }
+        $candidateUpload = [regex]::Match($candidateBlock, '(?ms)- uses: actions/upload-artifact@v4\s*(?<body>.*?)(?=\r?\n\s*- uses: actions/upload-artifact@v4)').Groups['body'].Value
+        if ($candidateUpload -match 'if:\s*\$\{\{\s*always\(\)\s*\}\}') {
+            throw 'Failed Windows staging can still upload a candidate artifact.'
+        }
+        if ($candidateUpload -notmatch 'name: windows-release-candidate[\s\S]*?if-no-files-found: error') {
+            throw 'Windows candidate upload does not fail closed on missing files.'
+        }
     }
 
     $baseline = [pscustomobject]@{ emulator_version='37.2.12.0'; build='16428233'; executable_sha256='653dfa9797ea524723c3eef98fd532776de9a056a1de2ef389dce782ab92037d'; executable_path='C:\Users\Ivan\.emutrim-testlab\managed\sdk\emulator\emulator.exe'; managed_sdk_path='C:\Users\Ivan\.emutrim-testlab\managed\sdk' }
