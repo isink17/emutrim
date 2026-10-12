@@ -16,6 +16,14 @@ function Assert-NotContains([string]$text, [string]$pattern, [string]$message) {
 
 $npm = Read-Workflow 'npm-package.yml'
 $release = Read-Workflow 'release.yml'
+$candidate = Read-Workflow 'release-candidate.yml'
+
+# Candidate staging is a non-publishing pull-request workflow.
+Assert-Contains $candidate '(?im)^permissions:\s*\r?\n\s+contents:\s*read' 'candidate workflow must keep contents read-only'
+Assert-Contains $candidate '(?im)^\s*pull_request:' 'candidate workflow must be pull-request triggered'
+Assert-NotContains $candidate '(?im)^\s*run:.*(?:npm\s+publish|gh\s+release|git\s+push|git\s+tag)' 'candidate workflow must not publish or mutate refs'
+Assert-NotContains $candidate '(?im)\b(?:npm\s+publish|gh\s+release\s+(?:create|upload)|git\s+push|git\s+tag)\b' 'candidate workflow contains a publication or tag operation'
+Assert-Contains $candidate '(?im)Compress-Archive|tar\s+-czf' 'candidate workflow must stage an offline archive'
 
 # Pull-request/push package checks must never publish or obtain write permission.
 Assert-Contains $npm 'permissions:\s*\r?\n\s+contents:\s*read' 'npm workflow must keep contents read-only'
