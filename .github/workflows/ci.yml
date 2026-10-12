@@ -30,6 +30,7 @@ jobs:
         with:
           components: rustfmt, clippy
       - name: Verify release candidate fixture
+        if: runner.os == 'Linux'
         run: bash .github/scripts/test-verify-release-candidate.sh
       - run: cargo fmt --check
       - run: cargo test --locked
