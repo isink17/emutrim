@@ -89,6 +89,13 @@ try {
         if ($workflow.Contains("EvidenceParent (Join-Path `$PWD 'candidate-evidence')")) {
             throw 'Candidate package evidence still targets the development checkout.'
         }
+        if ($workflow -notmatch 'name: windows-release-candidate' -or $workflow -notmatch 'name: windows-candidate-diagnostics') {
+            throw 'Windows candidate package and diagnostics artifacts are not separated.'
+        }
+        $candidateBlock = $workflow.Split('name: windows-candidate-diagnostics')[0]
+        if ($candidateBlock.Contains('${{ runner.temp }}/et21-package-validation')) {
+            throw 'Windows candidate package artifact still includes temporary diagnostics.'
+        }
     }
 
     $baseline = [pscustomobject]@{ emulator_version='37.2.12.0'; build='16428233'; executable_sha256='653dfa9797ea524723c3eef98fd532776de9a056a1de2ef389dce782ab92037d'; executable_path='C:\Users\Ivan\.emutrim-testlab\managed\sdk\emulator\emulator.exe'; managed_sdk_path='C:\Users\Ivan\.emutrim-testlab\managed\sdk' }

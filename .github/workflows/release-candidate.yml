@@ -13,6 +13,7 @@ on:
       - 'LICENSE'
       - 'THIRD_PARTY_NOTICES.md'
       - '.github/workflows/release-candidate.yml'
+      - '.github/scripts/**'
 
 permissions:
   contents: read
@@ -59,7 +60,12 @@ jobs:
           path: |
             emutrim-v*-windows-x86_64.zip*
             candidate-manifest.json
-            ${{ runner.temp }}/et21-package-validation
+          if-no-files-found: warn
+      - uses: actions/upload-artifact@v4
+        if: ${{ always() }}
+        with:
+          name: windows-candidate-diagnostics
+          path: ${{ runner.temp }}/et21-package-validation
           if-no-files-found: warn
 
   macos-arm64:
