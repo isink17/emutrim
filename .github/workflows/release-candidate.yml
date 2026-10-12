@@ -13,9 +13,11 @@ on:
       - 'LICENSE'
       - 'THIRD_PARTY_NOTICES.md'
       - '.github/workflows/release-candidate.yml'
+      - '.github/scripts/**'
 
 permissions:
   contents: read
+  actions: read
 
 jobs:
   windows:
@@ -58,7 +60,12 @@ jobs:
           path: |
             emutrim-v*-windows-x86_64.zip*
             candidate-manifest.json
-            ${{ runner.temp }}/et21-package-validation
+          if-no-files-found: warn
+      - uses: actions/upload-artifact@v4
+        if: ${{ always() }}
+        with:
+          name: windows-candidate-diagnostics
+          path: ${{ runner.temp }}/et21-package-validation
           if-no-files-found: warn
 
   macos-arm64:
@@ -107,3 +114,36 @@ jobs:
       - run: cargo test --locked -- --test-threads=1
       - run: cargo clippy --locked --all-targets --all-features -- -D warnings
       - run: cargo build --locked --release
+
+  verify-candidate-artifacts:
+    name: Verify staged candidate artifacts
+    needs: [windows, macos-arm64]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/download-artifact@v4
+        with:
+          name: windows-release-candidate
+          path: ${{ runner.temp }}/candidate/windows
+          run-id: ${{ github.run_id }}
+          github-token: ${{ github.token }}
+      - uses: actions/download-artifact@v4
+        with:
+          name: macos-arm64-release-candidate
+          path: ${{ runner.temp }}/candidate/macos
+          run-id: ${{ github.run_id }}
+          github-token: ${{ github.token }}
+      - name: Verify same-run candidate artifacts
+        env:
+          WINDOWS_DIR: ${{ runner.temp }}/candidate/windows
+          MACOS_DIR: ${{ runner.temp }}/candidate/macos
+          EXPECTED_SOURCE_SHA: ${{ github.sha }}
+          WORKFLOW_RUN_ID: ${{ github.run_id }}
+        run: |
+          version="$(cargo metadata --no-deps --format-version 1 | ruby -rjson -e 'puts JSON.parse(STDIN.read)["packages"][0]["version"]')"
+          bash .github/scripts/verify-release-candidate-artifacts.sh "$WINDOWS_DIR" "$MACOS_DIR" "$version" "$EXPECTED_SOURCE_SHA" "$WORKFLOW_RUN_ID"
