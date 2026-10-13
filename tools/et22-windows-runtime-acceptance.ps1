@@ -40,6 +40,7 @@ $evidenceRoot = Join-Path (Join-Path $ManagedRoot 'evidence') "$script:mode-$Exp
 if (Test-Path -LiteralPath $evidenceRoot) { throw "Unique evidence path already exists: $evidenceRoot" }
 $null = New-Item -ItemType Directory -Path $evidenceRoot
 $started = $false
+$cleanupAuthorized = $false
 $script:activeLogPrefix = ''
 $report = [ordered]@{
     schema = 1
@@ -693,6 +694,10 @@ if ($syntheticOnly) {
 
 try {
     Assert-ModeSelection -Preflight ([bool]$PreflightOnly) -Runtime ([bool]$RunRuntime) -ReuseRuntime ([bool]$RunReuseRuntime)
+    if ($RunRuntime -or $RunReuseRuntime) {
+        if ($ReservationPort -lt 5554 -or $ReservationPort -gt 5682 -or $ReservationPort % 2 -ne 0) { throw 'Native qualification requires an explicit supported even ReservationPort.' }
+        if ($ReservationSha256 -notmatch '^[0-9a-fA-F]{64}$') { throw 'Native qualification requires the exact selected reservation SHA256.' }
+    }
     if (-not [Environment]::Is64BitOperatingSystem -or $env:PROCESSOR_ARCHITECTURE -ne 'AMD64') {
         throw 'ET-22 runtime acceptance requires Windows x86_64 / AMD64.'
     }
@@ -986,7 +991,8 @@ try {
             $managedState = @($managedBetween.avds | Where-Object { $_.name -eq $AvdName -and $_.origin -eq 'managed' -and $_.ownership -eq 'managed' })
             if ($managedState.Count -ne 1 -or $managedState[0].state -ne 'stopped') { throw 'Between-cycle managed AVD is not positively stopped.' }
         }
-        $startOutput = Invoke-EmuTrim -Arguments @('start', $AvdName, '--managed', '--headless', '--no-slim', '--timings') -Name 'start'
+        $cycleReservationSha = if ($RunReuseRuntime -and $cycleIndex -eq 2) { [string]$report.reuse_cycles[0].post_stop_record_sha256 } else { $ReservationSha256 }
+        $startOutput = Invoke-EmuTrim -Arguments @('start', $AvdName, '--managed', '--headless', '--no-slim', "--reservation-port=$ReservationPort", "--reservation-sha256=$cycleReservationSha", '--timings') -Name 'start'
         $started = $true
         $report.start_cli_exited = $true
         $report.start_output = $startOutput
@@ -997,6 +1003,7 @@ try {
         $report.serial = $serial
 
         $port = [int]$serialMatch.Groups[1].Value
+        if ($port -ne $ReservationPort) { $started=$false; throw "Production start selected unauthorized pair $port/$($port + 1); no cleanup was attempted without authenticated ownership." }
         if ($RunReuseRuntime) {
             $oldPrefix = $script:activeLogPrefix
             $script:activeLogPrefix = "reuse-cycle$cycleIndex-port$port-"
@@ -1020,8 +1027,8 @@ try {
                     $report.current_starting_authority = $authority.classification
                 } else { throw "Cycle 1 selected pair $port was $($prior.state); only SAFE_ABORT or the specifically authenticated 5574 RETIRED authority is eligible." }
             } elseif ($port -ne $reusePort -or $serial -cne "emulator-$reusePort") {
-                try { $null = Invoke-EmuTrim -Arguments @('stop', $serial) -Name 'wrong-pair-cleanup-stop'; $started = $false } catch { $report.errors.Add("Exact-serial cleanup of wrong cycle-2 pair failed: $($_.Exception.Message)") }
-                throw "Same-pair reuse failed: cycle 2 selected $port/$serial after cycle 1 selected $reusePort."
+                $started=$false
+                throw "Same-pair reuse failed: cycle 2 selected $port/$serial after cycle 1 selected $reusePort; ownership was not authenticated, so no cleanup was attempted."
             }
         }
         $postStartInventory = ConvertFrom-EmuTrimJson (Invoke-EmuTrim -Arguments @('devices', '--json') -Name 'post-start-devices')
@@ -1170,6 +1177,7 @@ try {
         if ($listenerAfterAuth.Count -ne 1 -or [int]$listenerAfterAuth[0] -ne $report.console_owner_pid) { throw 'Console listener owner changed during status authentication.' }
         $listenerObservation = Invoke-NativeJobProbe -Arguments @('process', [string]$listenerAfterAuth[0])
         if (-not $listenerObservation.ok -or [uint32]$listenerObservation.pid -ne [uint32]$listenerAfterAuth[0] -or [uint64]$listenerObservation.creation_ticks -ne [uint64]$report.console_owner_creation_ticks) { throw 'Console listener process identity changed or became unavailable during status authentication.' }
+        $cleanupAuthorized = $true
         $report.stop_output = Invoke-EmuTrim -Arguments @('stop', $serial) -Name 'stop'
         $started = $false
         $after = ConvertFrom-EmuTrimJson (Invoke-EmuTrim -Arguments @('devices', '--json') -Name 'post-stop-devices')
@@ -1260,9 +1268,11 @@ try {
             }
         } catch { $report.errors.Add("Failure-state snapshot before cleanup failed: $($_.Exception.Message)") }
     }
-    if ($started -and $report.serial -and -not $report.stop_output) {
+    if ($started -and $cleanupAuthorized -and $report.serial -and -not $report.stop_output) {
         try { $report.stop_output = Invoke-EmuTrim -Arguments @('stop', $report.serial) -Name 'cleanup-stop-after-failure' }
         catch { $report.errors.Add("Exact-serial cleanup stop failed: $($_.Exception.Message)") }
+    } elseif ($started -and -not $cleanupAuthorized) {
+        $report.errors.Add('Unresolved safety incident: runtime identity was not fully authenticated; no cleanup stop was issued.')
     }
     if ($RunRuntime -or $RunReuseRuntime) {
         try {
