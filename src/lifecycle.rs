@@ -162,7 +162,8 @@ fn run_reserved_launch(
     };
     let mut unavailable = 0usize;
     let mut occupied = 0usize;
-    for port in reservation_candidates(requested_port) {
+    let candidates = reservation_candidates(requested_port);
+    for port in candidates.iter().copied() {
         #[cfg(windows)]
         let acquisition = match expected_record_sha256 {
             Some(hash) => namespace.acquire_authorized(port, identity.clone(), hash),
@@ -198,56 +199,73 @@ fn run_reserved_launch(
                 ))
             }
         };
-        match reservation.confirm_sockets() {
-            Ok(()) => {
-                let serial = format!("emulator-{port}");
-                let command = prepared.command(port);
-                #[cfg(windows)]
-                {
-                    let job = platform::PersistentJob::create_unique()?;
-                    return run_reserved_job_transaction(
-                        &mut reservation,
-                        &job,
-                        || command.spawn_in_job(&job, timings),
-                        |child| wait_for_job_launch(child, name, serial, port, &job, timings),
-                    );
-                }
-                #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-                return run_reserved_transaction(
-                    &mut reservation,
-                    || command.spawn(),
-                    |child| {
-                        wait_for_launch(
-                            child,
-                            name,
-                            serial,
-                            port,
-                            true,
-                            platform::belongs_to_launch,
-                            timings,
-                        )
-                    },
-                );
-            }
-            Err(error) if error.kind() == io::ErrorKind::AddrInUse => {
-                occupied += 1;
-                reservation.abort_before_intent()?;
-            }
-            Err(error) => {
-                return Err(quarantine_error(
-                    &mut reservation,
-                    io::Error::new(
-                        error.kind(),
-                        format!("socket confirmation failed; pair quarantined: {error}"),
-                    ),
-                ))
-            }
+        if !confirm_reserved_candidate(
+            &mut reservation,
+            |reservation| reservation.confirm_sockets(),
+            |reservation| reservation.abort_before_intent(),
+            &mut occupied,
+            |reservation, error| quarantine_error(reservation, error),
+        )? {
+            continue;
         }
+        let serial = format!("emulator-{port}");
+        let command = prepared.command(port);
+        #[cfg(windows)]
+        {
+            let job = platform::PersistentJob::create_unique()?;
+            return run_reserved_job_transaction(
+                &mut reservation,
+                &job,
+                || command.spawn_in_job(&job, timings),
+                |child| wait_for_job_launch(child, name, serial, port, &job, timings),
+            );
+        }
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        return run_reserved_transaction(
+            &mut reservation,
+            || command.spawn(),
+            |child| {
+                wait_for_launch(
+                    child,
+                    name,
+                    serial,
+                    port,
+                    true,
+                    platform::belongs_to_launch,
+                    timings,
+                )
+            },
+        );
     }
     Err(io::Error::new(
         io::ErrorKind::AddrNotAvailable,
         format!("no safe Emulator console/ADB reservation available in {} ({} pair(s); {unavailable} unavailable, {occupied} socket-occupied)", if requested_port.is_some() { "the explicitly requested pair" } else { "the supported pool" }, reservation_candidates(requested_port).len()),
     ))
+}
+
+#[cfg(any(test, windows, all(target_os = "macos", target_arch = "aarch64")))]
+fn confirm_reserved_candidate<R>(
+    reservation: &mut R,
+    confirm: impl FnOnce(&mut R) -> io::Result<()>,
+    abort: impl FnOnce(&mut R) -> io::Result<()>,
+    occupied: &mut usize,
+    quarantine: impl FnOnce(&mut R, io::Error) -> io::Error,
+) -> io::Result<bool> {
+    match confirm(reservation) {
+        Ok(()) => Ok(true),
+        Err(error) if error.kind() == io::ErrorKind::AddrInUse => {
+            *occupied += 1;
+            abort(reservation)?;
+            Ok(false)
+        }
+        Err(error) => Err(quarantine(
+            reservation,
+            io::Error::new(
+                error.kind(),
+                format!("socket confirmation failed; pair quarantined: {error}"),
+            ),
+        )),
+    }
 }
 
 #[cfg(any(windows, all(target_os = "macos", target_arch = "aarch64")))]
@@ -947,6 +965,76 @@ mod tests {
         let automatic = reservation_candidates(None);
         assert!(automatic.len() > 1);
         assert_eq!(automatic[0], crate::reservation_schema::FIRST_CONSOLE_PORT);
+    }
+
+    #[test]
+    fn addr_in_use_candidate_aborts_before_intent_and_allows_one_successor() {
+        #[derive(Default)]
+        struct FakeReservation {
+            events: Vec<&'static str>,
+        }
+
+        let candidates = [5574, 5576];
+        let mut reservation = FakeReservation::default();
+        let mut occupied = 0;
+        let mut spawned = 0;
+        for (index, _port) in candidates.iter().enumerate() {
+            let confirmed = confirm_reserved_candidate(
+                &mut reservation,
+                |reservation| {
+                    reservation.events.push("confirm");
+                    if index == 0 {
+                        Err(io::Error::new(io::ErrorKind::AddrInUse, "occupied"))
+                    } else {
+                        Ok(())
+                    }
+                },
+                |reservation| {
+                    reservation.events.push("abort_before_intent");
+                    Ok(())
+                },
+                &mut occupied,
+                |_reservation, error| error,
+            )
+            .unwrap();
+            if confirmed {
+                reservation.events.push("intent");
+                reservation.events.push("spawn");
+                spawned += 1;
+                break;
+            }
+        }
+
+        assert_eq!(occupied, 1);
+        assert_eq!(spawned, 1);
+        assert_eq!(
+            reservation.events,
+            [
+                "confirm",
+                "abort_before_intent",
+                "confirm",
+                "intent",
+                "spawn"
+            ]
+        );
+    }
+
+    #[test]
+    fn non_addr_in_use_confirmation_is_quarantined_and_stops() {
+        let mut reservation = ();
+        let mut occupied = 0;
+        let error = confirm_reserved_candidate(
+            &mut reservation,
+            |_| Err(io::Error::new(io::ErrorKind::PermissionDenied, "denied")),
+            |_| panic!("abort must not run"),
+            &mut occupied,
+            |_reservation, error| io::Error::new(error.kind(), format!("quarantined: {error}")),
+        )
+        .unwrap_err();
+
+        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+        assert!(error.to_string().contains("quarantined"));
+        assert_eq!(occupied, 0);
     }
 
     #[test]
