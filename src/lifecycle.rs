@@ -309,13 +309,13 @@ fn run_reserved_job_transaction<T>(
     }
 }
 
-#[cfg(any(test, windows))]
+#[cfg(any(test, windows, all(target_os = "macos", target_arch = "aarch64")))]
 enum IntentSpawnError {
     Intent(io::Error),
     Spawn(io::Error),
 }
 
-#[cfg(any(test, windows, all(target_os = "macos", target_arch = "aarch64")))]
+#[cfg(any(test, windows))]
 fn persist_intent_then_spawn<T>(
     persist_intent: impl FnOnce() -> io::Result<()>,
     spawn: impl FnOnce() -> io::Result<T>,
