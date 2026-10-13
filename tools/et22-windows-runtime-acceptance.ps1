@@ -6,6 +6,8 @@ param(
 
     [string] $ManagedRoot = (Join-Path $env:USERPROFILE '.emutrim-testlab'),
     [string] $AvdName,
+    [int] $ReservationPort,
+    [string] $ReservationSha256,
     [switch] $PreflightOnly,
     [switch] $RunRuntime,
     [switch] $RunReuseRuntime
@@ -716,7 +718,7 @@ try {
         if ($worktreeDirty -or $indexDirty) {
             throw 'Tracked worktree/index must be clean. Untracked files are preserved and allowed.'
         }
-        if ($branch -ne 'feature/et-22-windows-launch-integration') { throw "Unexpected branch: $branch" }
+        if ([string]::IsNullOrWhiteSpace($branch)) { throw 'Source branch identity was empty.' }
 
         $report.msvc = Initialize-MsvcEnvironment
 
@@ -905,18 +907,26 @@ try {
         $startingPairAuthorities = @{}
         if ($RunReuseRuntime) {
             $eligiblePairs = @($inventory.reservations | Where-Object { $_.state -in @('retired','safe-abort','safe_abort') })
+            if ($ReservationPort -gt 0) { $eligiblePairs = @($eligiblePairs | Where-Object { [int]$_.console_port -eq $ReservationPort }) }
             if ($eligiblePairs.Count -eq 0) { throw 'Production inventory has no SAFE_ABORT or RETIRED pair eligible for reuse acceptance.' }
+            if ($ReservationPort -gt 0 -and $ReservationSha256 -notmatch '^[0-9a-fA-F]{64}$') { throw 'An explicit reservation port requires its exact record SHA256 authority.' }
             foreach ($eligible in $eligiblePairs) {
                 $candidatePort = [int]$eligible.console_port
                 $candidate = $namespaceBefore.records[[string]$candidatePort]
                 if ($null -eq $candidate -or [string]$candidate.serial -cne "emulator-$candidatePort") { throw "Production eligible pair $candidatePort is absent from the exact namespace snapshot." }
                 $candidatePath = Join-Path $namespaceRoot "$candidatePort.lock"
                 $candidateRead = Read-ExactReservationRecord -Port $candidatePort -Serial "emulator-$candidatePort"
-                if ($candidateRead.Sha256 -cne $candidate.sha256 -or $eligible.quarantined -ne $false -or [int]$eligible.adb_port -ne ($candidatePort + 1)) { throw "Production eligibility and exact record binding disagree for pair $candidatePort." }
+                if ($candidateRead.Sha256 -cne $candidate.sha256 -or ($ReservationSha256 -and $candidateRead.Sha256 -cne $ReservationSha256) -or $eligible.quarantined -ne $false -or [int]$eligible.adb_port -ne ($candidatePort + 1)) { throw "Production eligibility and exact record binding disagree for pair $candidatePort." }
                 if ($candidate.record.avd.name -and [string]$candidate.record.avd.name -cne $AvdName) { throw "Eligible pair $candidatePort is bound to a different AVD." }
                 if ($candidate.record.avd.path -and (ConvertTo-ComparableLocalWindowsPath ([string]$candidate.record.avd.path)) -ine (ConvertTo-ComparableLocalWindowsPath (Split-Path $selectedAvd.config_path -Parent))) { throw "Eligible pair $candidatePort has a different AVD path." }
                 if ($candidate.state -ceq 'RETIRED') {
-                    if ($candidatePort -ne 5574 -or -not (Test-AuthenticatedRetiredPreState -Record $candidate.record -Sha256 $candidate.sha256 -AvdPath (Split-Path $selectedAvd.config_path -Parent) -InventoryReservation $eligible)) { throw "RETIRED pair $candidatePort does not match the specifically authorized current durable authority." }
+                    $retiredMatches = $ReservationPort -and $candidate.sha256 -ceq $ReservationSha256 -and
+                        [int]$candidate.record.port -eq $candidatePort -and [string]$candidate.record.serial -ceq "emulator-$candidatePort" -and
+                        $candidate.record.avd.name -ceq $AvdName -and
+                        (ConvertTo-ComparableLocalWindowsPath ([string]$candidate.record.avd.path)) -ieq (ConvertTo-ComparableLocalWindowsPath (Split-Path $selectedAvd.config_path -Parent)) -and
+                        $candidate.record.windows_job -and [string]$candidate.record.windows_job.generation -match '^[0-9a-fA-F]{32}$' -and
+                        [uint32]$candidate.record.windows_job.process_id -gt 0 -and [uint64]$candidate.record.windows_job.process_creation_ticks -gt 0
+                    if (-not $retiredMatches) { throw "RETIRED pair $candidatePort does not match the explicit durable authority." }
                     $generation = [string]$candidate.record.windows_job.generation
                     $previousJob = Invoke-NativeJobProbe -Arguments @('job', $generation)
                     if ($previousJob.ok) {
