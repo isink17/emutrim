@@ -309,7 +309,7 @@ fn run_reserved_job_transaction<T>(
     }
 }
 
-#[cfg(any(test, windows, all(target_os = "macos", target_arch = "aarch64")))]
+#[cfg(any(test, windows))]
 enum IntentSpawnError {
     Intent(io::Error),
     Spawn(io::Error),
