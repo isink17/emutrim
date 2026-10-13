@@ -8,12 +8,28 @@ on:
     paths:
       - 'Cargo.toml'
       - 'Cargo.lock'
+      - 'npm/**'
       - 'src/**'
       - 'README.md'
       - 'LICENSE'
       - 'THIRD_PARTY_NOTICES.md'
-      - '.github/workflows/release-candidate.yml'
+      - 'tools/**'
       - '.github/scripts/**'
+      - '.github/workflows/release-candidate.yml'
+  push:
+    branches:
+      - 'release/v1.0'
+    paths:
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - 'npm/**'
+      - 'src/**'
+      - 'README.md'
+      - 'LICENSE'
+      - 'THIRD_PARTY_NOTICES.md'
+      - 'tools/**'
+      - '.github/scripts/**'
+      - '.github/workflows/release-candidate.yml'
 
 permissions:
   contents: read
@@ -31,7 +47,7 @@ jobs:
         shell: pwsh
         run: |
           $sha = (git rev-parse HEAD).Trim()
-          $prHead = "${{ github.event.pull_request.head.sha }}"
+          $prHead = "${{ github.event.pull_request.head.sha || '' }}"
           $runId = "${{ github.run_id }}"
           $version = (cargo metadata --no-deps --format-version 1 | ConvertFrom-Json).packages[0].version
           cargo build --release --locked
@@ -45,7 +61,7 @@ jobs:
           $archiveHash = (Get-FileHash "emutrim-v$version-windows-x86_64.zip" -Algorithm SHA256).Hash.ToLowerInvariant()
           "$archiveHash  emutrim-v$version-windows-x86_64.zip" | Set-Content -Encoding ascii "emutrim-v$version-windows-x86_64.zip.sha256"
           $binaryHash = (Get-FileHash target/release/emutrim.exe -Algorithm SHA256).Hash.ToLowerInvariant()
-          @{schema=1;source_sha=$sha;checked_out_sha=$sha;pull_request_head_sha=$prHead;workflow_run_id=$runId;package_version=$version;platform='windows';architecture='x86_64';binary_sha256=$binaryHash;archive_sha256=$archiveHash;entries=@('LICENSE','README.md','THIRD_PARTY_NOTICES.md','emutrim.exe','source-sha.txt');validation='STAGED_OFFLINE_ONLY';runtime='NOT_RUN'} | ConvertTo-Json -Depth 4 | Set-Content candidate-manifest.json
+          @{schema=1;event_name='${{ github.event_name }}';source_sha=$sha;checked_out_sha=$sha;pull_request_head_sha=$prHead;workflow_run_id=$runId;package_version=$version;platform='windows';architecture='x86_64';binary_sha256=$binaryHash;archive_sha256=$archiveHash;entries=@('LICENSE','README.md','THIRD_PARTY_NOTICES.md','emutrim.exe','source-sha.txt');validation='STAGED_OFFLINE_ONLY';runtime='NOT_RUN'} | ConvertTo-Json -Depth 4 | Set-Content candidate-manifest.json
           $validationRoot = Join-Path $env:RUNNER_TEMP 'et21-package-validation'
           New-Item -ItemType Directory -Force $validationRoot | Out-Null
           $validationLog = Join-Path $validationRoot 'candidate-validation.log'
@@ -79,7 +95,7 @@ jobs:
         run: |
           set -euo pipefail
           sha="$(git rev-parse HEAD)"
-          pr_head="${{ github.event.pull_request.head.sha }}"
+          pr_head="${{ github.event.pull_request.head.sha || '' }}"
           run_id="${{ github.run_id }}"
           version="$(cargo metadata --no-deps --format-version 1 | ruby -rjson -e 'puts JSON.parse(STDIN.read)["packages"][0]["version"]')"
           cargo build --release --locked
@@ -92,7 +108,7 @@ jobs:
           archive_hash="$(shasum -a 256 "$name.tar.gz" | cut -d ' ' -f 1)"
           printf '%s  %s\n' "$archive_hash" "$name.tar.gz" > "$name.tar.gz.sha256"
           binary_hash="$(shasum -a 256 target/release/emutrim | cut -d ' ' -f 1)"
-          ruby -rjson -e 'puts JSON.generate({schema:1,source_sha:ARGV[0],checked_out_sha:ARGV[0],pull_request_head_sha:ARGV[1],workflow_run_id:ARGV[2],package_version:ARGV[3],platform:"macos",architecture:"arm64",binary_sha256:ARGV[4],archive_sha256:ARGV[5],entries:["LICENSE","README.md","THIRD_PARTY_NOTICES.md","emutrim","source-sha.txt"],validation:"STAGED_OFFLINE_ONLY",runtime:"NOT_RUN"})' "$sha" "$pr_head" "$run_id" "$version" "$binary_hash" "$archive_hash" > candidate-manifest.json
+          ruby -rjson -e 'puts JSON.generate({schema:1,event_name:ARGV[6],source_sha:ARGV[0],checked_out_sha:ARGV[0],pull_request_head_sha:ARGV[1],workflow_run_id:ARGV[2],package_version:ARGV[3],platform:"macos",architecture:"arm64",binary_sha256:ARGV[4],archive_sha256:ARGV[5],entries:["LICENSE","README.md","THIRD_PARTY_NOTICES.md","emutrim","source-sha.txt"],validation:"STAGED_OFFLINE_ONLY",runtime:"NOT_RUN"})' "$sha" "$pr_head" "$run_id" "$version" "$binary_hash" "$archive_hash" "${{ github.event_name }}" > candidate-manifest.json
       - uses: actions/upload-artifact@v4
         with:
           name: macos-arm64-release-candidate
