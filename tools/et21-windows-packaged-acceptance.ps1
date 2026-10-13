@@ -1291,6 +1291,7 @@ function Invoke-ET21Acceptance {
         $authority = Get-Content -LiteralPath ([string]$auth.reservation_authority_file) -Raw | ConvertFrom-Json -ErrorAction Stop
         $known = Get-ET21KnownFolderLocalAppData
         $reservationRoot = Join-Path $known 'EmuTrim\reservations-v1'
+        if($authority.mode -in @('AuthorizedRetiredPair','AuthorizedSelectedPair')) { $currentSid=[Security.Principal.WindowsIdentity]::GetCurrent().User.Value; Assert-ET21ExplicitAuthorityBinding $auth $currentSid $known ([IO.Path]::GetFullPath([string]$auth.managed_root)) ([IO.Path]::GetFullPath([string]$auth.baseline_identity.executable_path)) }
         $before = Get-ET21ReservationSnapshot $reservationRoot
         $script:Et21AcceptanceInitialSnapshot = $before
         Assert-ET21CompleteNamespaceSnapshot $before
