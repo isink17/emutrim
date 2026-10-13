@@ -492,6 +492,36 @@ fn reserved_spawn_error_quarantines_without_verification_or_cleanup() {
 }
 
 #[test]
+fn launch_intent_hook_observes_quarantine_only_concurrency_boundary() {
+    let _sockets = SOCKETS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let fixture = Fixture::new();
+    let namespace = fixture.open_test_pair();
+    let mut reservation = namespace.acquire(TEST_PORT, fixture.avd()).unwrap();
+    reservation.confirm_sockets().unwrap();
+    let observed = std::cell::Cell::new(false);
+    let launch = FakeOwnedLaunch {
+        events: std::rc::Rc::new(std::cell::RefCell::new(Vec::new())),
+        cleanup_fails: false,
+    };
+    let result = crate::lifecycle::run_reserved_transaction_with_hook(
+        &mut reservation,
+        || Ok(launch),
+        |_| Ok::<_, io::Error>(()),
+        || {
+            observed.set(
+                fixture.read(TEST_PORT).state == State::LaunchIntent
+                    && namespace.acquire(TEST_PORT, fixture.avd()).is_err(),
+            );
+        },
+    );
+    assert!(result.is_ok());
+    assert!(observed.get());
+    assert_eq!(fixture.read(TEST_PORT).state, State::VerifiedActive);
+}
+
+#[test]
 fn spawned_state_persistence_failure_cleans_up_and_never_verifies() {
     let _sockets = SOCKETS
         .lock()
