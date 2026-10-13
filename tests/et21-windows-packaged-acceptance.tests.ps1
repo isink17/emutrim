@@ -2,11 +2,11 @@ $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot '..\tools\et21-windows-packaged-acceptance.ps1')
 Add-Type -AssemblyName System.IO.Compression.FileSystem
 
-function New-ET21SyntheticCommandRunner([string] $Fault) {
+function New-ET21SyntheticCommandRunner([string] $Fault, [string] $PackageVersion = '1.0.0') {
     return {
         param($file,$arguments,$log,$timeout,$environment,$lifecycle)
         $output=''; $exit=0
-        if ($arguments[0] -ceq '--version') { $output='emutrim 0.7.0' }
+        if ($arguments[0] -ceq '--version') { $output="emutrim $PackageVersion" }
         elseif ($arguments[0] -ceq '-version') { $output='Android Emulator 37.2.12.0 build 16428233' }
         elseif ($arguments[0] -ceq '-accel-check') { $output="accel:`r`n0`r`nWHPX(10.0.26200) is installed and usable.`r`naccel`r`n" }
         elseif ($arguments[0] -ceq 'version') { $output='Android Debug Bridge version 1.0.41' }
@@ -92,7 +92,12 @@ try {
         if ($workflow -notmatch 'name: windows-release-candidate' -or $workflow -notmatch 'name: windows-candidate-diagnostics') {
             throw 'Windows candidate package and diagnostics artifacts are not separated.'
         }
-        $candidateBlock = $workflow.Split('name: windows-candidate-diagnostics')[0]
+        $diagnosticsMarker = 'name: windows-candidate-diagnostics'
+        $diagnosticsStart = $workflow.IndexOf($diagnosticsMarker, [StringComparison]::Ordinal)
+        if ($diagnosticsStart -lt 0 -or $diagnosticsStart -ne $workflow.LastIndexOf($diagnosticsMarker, [StringComparison]::Ordinal)) {
+            throw 'Expected exactly one Windows diagnostics artifact boundary.'
+        }
+        $candidateBlock = $workflow.Substring(0, $diagnosticsStart)
         if ($candidateBlock.Contains('${{ runner.temp }}/et21-package-validation')) {
             throw 'Windows candidate package artifact still includes temporary diagnostics.'
         }
@@ -232,6 +237,18 @@ try {
         $evidenceParent=Join-Path $temp 'evidence-pass';[IO.Directory]::CreateDirectory($evidenceParent)|Out-Null
         $report=Test-ET21AcceptanceControlFlow $plan $auth $packageZip "$packageZip.sha256" $exeHash $evidenceParent
         if($report.result -ne 'ET21_SYNTHETIC_EXECUTOR_PASS' -or $report.emulator_launches -ne 1 -or $report.scenario.commands.Count -lt 10 -or @($report.scenario.commands | Where-Object { $_.arguments -contains 'start' }).Count -ne 1){throw "Synthetic executor incomplete or command evidence missing: $($report.result) count=$($report.scenario.commands.Count) startCount=$(@($report.scenario.commands | Where-Object { $_.arguments -contains 'start' }).Count) errors=$($report.errors -join "; "); failure_location=$($report.failure_location)"}
+    }
+    Assert-ET21Test 'active package version accepts exact 1.0.0' {
+        $report=Test-ET21AcceptanceControlFlow $plan $auth $packageZip "$packageZip.sha256" $exeHash (Join-Path $temp 'evidence-version-1.0.0')
+        if($report.result -ne 'ET21_SYNTHETIC_EXECUTOR_PASS' -or $report.package_version -ne '1.0.0'){throw "Exact 1.0.0 package was not accepted: result=$($report.result), version=$($report.package_version), errors=$($report.errors -join '; ')"}
+    }
+    Assert-ET21Test 'active package version rejects historical 0.7.0' {
+        $oldRunner=$script:Et21CommandRunner
+        try {
+            $script:Et21CommandRunner=New-ET21SyntheticCommandRunner '' '0.7.0'
+            $report=Test-ET21AcceptanceControlFlow $plan $auth $packageZip "$packageZip.sha256" $exeHash (Join-Path $temp 'evidence-version-0.7.0')
+            if($report.result -ne 'CONTROL_RUNTIME_BLOCKED_BEFORE_LAUNCH' -or $report.emulator_launches -ne 0 -or -not ($report.errors -join '; ' -match 'expected 1.0.0')){throw "Historical package version was accepted: result=$($report.result), launches=$($report.emulator_launches), errors=$($report.errors -join '; ')"}
+        } finally { $script:Et21CommandRunner=$oldRunner }
     }
     Assert-ET21Test 'full CONTROL executor rejects package SHA256 sidecar mismatch before commands' {
         $badSidecar=Join-Path $temp 'bad-package.sha256';[IO.File]::WriteAllText($badSidecar,('0'*64)+'  package.zip')

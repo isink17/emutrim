@@ -6,7 +6,7 @@ param(
     [string] $PackageZip,
     [string] $PackageSidecar,
     [string] $ExpectedExecutableSha256,
-    [string] $ExpectedPackageVersion = '0.7.0',
+    [string] $ExpectedPackageVersion = '1.0.0',
     [string] $PreflightExecutable,
     [string] $ExpectedPreflightExecutableSha256,
     [string] $EvidenceParent,
@@ -1230,8 +1230,8 @@ function Invoke-ET21Acceptance {
         $report.native_observer = $script:Et21NativeObserverEvidence
         $packageCommandRunner = if($script:Et21TestMode -and $script:Et21CommandRunner){$script:Et21CommandRunner}else{New-ET21NativeCommandRunner}
         $version = Invoke-ET21RecordedCommand $script:Et21ScenarioCommands $packageCommandRunner $exe @('--version') (Join-Path $evidence 'package-version.log') 30 @{} $false
-        if ($version.ExitCode -ne 0 -or $version.Output -notmatch '^emutrim 0\.7\.0(\s|$)') { throw "Extracted package is not the expected provisional 0.7.0 package: exit=$($version.ExitCode) output=[$($version.Output)]" }
-        $report.package_version = '0.7.0 PROVISIONAL_DEVELOPMENT_PACKAGE; not v1.0 release candidate'
+        if ($version.ExitCode -ne 0 -or $version.Output -notmatch '^emutrim 1\.0\.0(\s|$)') { throw "Extracted package is not the expected 1.0.0 package: exit=$($version.ExitCode) output=[$($version.Output)]" }
+        $report.package_version = '1.0.0'
         $sourceSha = $auth.source_sha
         if ([string]$sourceSha -cne $report.source_sha -or [string]$plan.source_sha -cne $report.source_sha) { throw 'Authorization and plan must bind this exact package source SHA.' }
         if ([string]$auth.package_sha256 -cne [string]$report.package_sha256 -or [string]$auth.executable_sha256 -cne [string]$report.executable_sha256) { throw 'Owner authorization must bind exact package ZIP and executable SHA256 values.' }
