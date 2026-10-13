@@ -1230,7 +1230,7 @@ function Invoke-ET21Acceptance {
         $report.native_observer = $script:Et21NativeObserverEvidence
         $packageCommandRunner = if($script:Et21TestMode -and $script:Et21CommandRunner){$script:Et21CommandRunner}else{New-ET21NativeCommandRunner}
         $version = Invoke-ET21RecordedCommand $script:Et21ScenarioCommands $packageCommandRunner $exe @('--version') (Join-Path $evidence 'package-version.log') 30 @{} $false
-        if ($version.ExitCode -ne 0 -or $version.Output -notmatch '^emutrim 1\.0\.0(\s|$)') { throw "Extracted package is not the expected 1.0.0 package: exit=$($version.ExitCode) output=[$($version.Output)]" }
+        if ($version.ExitCode -ne 0 -or $version.Output -notmatch '^emutrim 1\.0\.0\s*$') { throw "Extracted package is not the expected 1.0.0 package: exit=$($version.ExitCode) output=[$($version.Output)]" }
         $report.package_version = '1.0.0'
         $sourceSha = $auth.source_sha
         if ([string]$sourceSha -cne $report.source_sha -or [string]$plan.source_sha -cne $report.source_sha) { throw 'Authorization and plan must bind this exact package source SHA.' }

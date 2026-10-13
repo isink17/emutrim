@@ -250,6 +250,14 @@ try {
             if($report.result -ne 'CONTROL_RUNTIME_BLOCKED_BEFORE_LAUNCH' -or $report.emulator_launches -ne 0 -or -not ($report.errors -join '; ' -match 'expected 1.0.0')){throw "Historical package version was accepted: result=$($report.result), launches=$($report.emulator_launches), errors=$($report.errors -join '; ')"}
         } finally { $script:Et21CommandRunner=$oldRunner }
     }
+    Assert-ET21Test 'active package version rejects unexpected trailing output' {
+        $oldRunner=$script:Et21CommandRunner
+        try {
+            $script:Et21CommandRunner=New-ET21SyntheticCommandRunner '' '1.0.0 garbage'
+            $report=Test-ET21AcceptanceControlFlow $plan $auth $packageZip "$packageZip.sha256" $exeHash (Join-Path $temp 'evidence-version-trailing-output')
+            if($report.result -ne 'CONTROL_RUNTIME_BLOCKED_BEFORE_LAUNCH' -or $report.emulator_launches -ne 0 -or -not ($report.errors -join '; ' -match 'expected 1.0.0')){throw "Unexpected trailing package version output was accepted: result=$($report.result), launches=$($report.emulator_launches), errors=$($report.errors -join '; ')"}
+        } finally { $script:Et21CommandRunner=$oldRunner }
+    }
     Assert-ET21Test 'full CONTROL executor rejects package SHA256 sidecar mismatch before commands' {
         $badSidecar=Join-Path $temp 'bad-package.sha256';[IO.File]::WriteAllText($badSidecar,('0'*64)+'  package.zip')
         $parent=Join-Path $temp 'evidence-bad-sidecar';[IO.Directory]::CreateDirectory($parent)|Out-Null
