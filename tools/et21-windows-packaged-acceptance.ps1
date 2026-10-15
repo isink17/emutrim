@@ -1022,8 +1022,8 @@ function Get-ET21PreflightObservation {
         try { $authority = Get-Content -LiteralPath $AuthorityConfigPath -Raw | ConvertFrom-Json -ErrorAction Stop }
         catch { $blockers.Add("Read-only authority config is invalid: $($_.Exception.Message)") }
     } else { $blockers.Add('No explicit read-only reservation authority was supplied.') }
-    $managedRootOverride = if ($authority -and $authority.mode -eq 'AuthorizedRetiredPair' -and -not [string]::IsNullOrWhiteSpace([string]$authority.managed_root)) { [IO.Path]::GetFullPath([string]$authority.managed_root) } else { [string]$env:EMUTRIM_HOME }
-    if ($authority -and $authority.mode -eq 'AuthorizedRetiredPair' -and -not $managedRootOverride) { $blockers.Add('Read-only pair authority must specify its exact managed_root.') }
+    $managedRootOverride = if ($authority -and $authority.mode -in @('AuthorizedRetiredPair','AuthorizedSelectedPair') -and -not [string]::IsNullOrWhiteSpace([string]$authority.managed_root)) { [IO.Path]::GetFullPath([string]$authority.managed_root) } else { [string]$env:EMUTRIM_HOME }
+    if ($authority -and $authority.mode -in @('AuthorizedRetiredPair','AuthorizedSelectedPair') -and -not $managedRootOverride) { $blockers.Add('Read-only pair authority must specify its exact managed_root.') }
     $cliEnvironment = if ($managedRootOverride) { @{EMUTRIM_HOME=$managedRootOverride} } else { $null }
     $commandRunner = New-ET21NativeCommandRunner
     $devices = Invoke-ET21Native $Executable @('devices','--json') (Join-Path $EvidenceRoot 'devices-json.log') 60 $null $cliEnvironment
@@ -1057,7 +1057,7 @@ function Get-ET21PreflightObservation {
         foreach ($reason in $avdEvidence.blockers) { $blockers.Add([string]$reason) }
     } else { $blockers.Add('Exact managed AVD identity is unavailable for image and RAM validation.') }
     $baseline = $null
-    if ($authority -and $authority.mode -eq 'AuthorizedRetiredPair' -and $authority.baseline_identity) {
+    if ($authority -and $authority.mode -in @('AuthorizedRetiredPair','AuthorizedSelectedPair') -and $authority.baseline_identity) {
         $expectedSdk = [IO.Path]::GetFullPath((Join-Path $managedRoot 'managed\sdk'))
         if ([IO.Path]::GetFullPath([string]$authority.baseline_identity.managed_sdk_path) -ine $expectedSdk) { $blockers.Add('Approved baseline SDK path differs from production managed SDK.') }
         $baseline = Get-ET21ApprovedBaselineObservation $authority.baseline_identity $commandRunner $EvidenceRoot
@@ -1291,7 +1291,7 @@ function Invoke-ET21Acceptance {
         $authority = Get-Content -LiteralPath ([string]$auth.reservation_authority_file) -Raw | ConvertFrom-Json -ErrorAction Stop
         $known = Get-ET21KnownFolderLocalAppData
         $reservationRoot = Join-Path $known 'EmuTrim\reservations-v1'
-        if($authority.mode -in @('AuthorizedRetiredPair','AuthorizedSelectedPair')) { $currentSid=[Security.Principal.WindowsIdentity]::GetCurrent().User.Value; Assert-ET21ExplicitAuthorityBinding $auth $currentSid $known ([IO.Path]::GetFullPath([string]$auth.managed_root)) ([IO.Path]::GetFullPath([string]$auth.baseline_identity.executable_path)) }
+        if($authority.mode -in @('AuthorizedRetiredPair','AuthorizedSelectedPair')) { $currentSid=[Security.Principal.WindowsIdentity]::GetCurrent().User.Value; Assert-ET21ExplicitAuthorityBinding $authority $currentSid $known ([IO.Path]::GetFullPath([string]$authority.managed_root)) ([IO.Path]::GetFullPath([string]$authority.baseline_identity.executable_path)); if ([IO.Path]::GetFullPath([string]$auth.managed_root) -ine [IO.Path]::GetFullPath([string]$authority.managed_root)) { throw 'Runtime authorization and reservation authority disagree on managed_root.' }; if ((ConvertTo-Json $auth.baseline_identity -Compress) -cne (ConvertTo-Json $authority.baseline_identity -Compress)) { throw 'Runtime authorization and reservation authority disagree on baseline identity.' } }
         $before = Get-ET21ReservationSnapshot $reservationRoot
         $script:Et21AcceptanceInitialSnapshot = $before
         Assert-ET21CompleteNamespaceSnapshot $before

@@ -368,6 +368,31 @@ fn retired_pair_reacquisition_clears_old_job_and_keeps_new_avd() {
 }
 
 #[test]
+fn authorized_acquisition_accepts_fresh_safe_abort_with_null_initial_metadata() {
+    let fixture = Fixture::new();
+    drop(fixture.open());
+    let port = 5682;
+    let record = Record {
+        schema_version: 1,
+        port,
+        serial: format!("emulator-{port}"),
+        avd: None,
+        state: State::SafeAbort,
+        windows_job: None,
+    };
+    write_pair_record(&fixture.0, &record);
+    let bytes = fs::read(fixture.0.join(format!("{port}.lock"))).unwrap();
+    let expected = super::sha256_hex(&bytes).unwrap();
+    let namespace = fixture.open();
+    let reservation = namespace
+        .acquire_authorized(port, fixture.avd(), &expected)
+        .unwrap();
+    assert_eq!(reservation.record.state, State::Reserved);
+    assert_eq!(reservation.record.avd.as_ref(), Some(&fixture.avd()));
+    assert!(reservation.record.windows_job.is_none());
+}
+
+#[test]
 fn authorized_acquisition_matches_hash_retired_state_avd_and_quiescent_prior_job() {
     let fixture = Fixture::new();
     drop(fixture.open());
