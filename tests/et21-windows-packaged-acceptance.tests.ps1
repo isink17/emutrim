@@ -345,6 +345,13 @@ try {
     $alternate = [ordered]@{ files=[ordered]@{} }; foreach($key in $before.files.Keys){$alternate.files[$key]=$before.files[$key]}; $alternate.files['5576.lock']=@{sha256=('b'*64);file_identity='{"volume":1}';record=$alternateRecord}
     $alternateAuthority = [pscustomobject]@{mode='AuthorizedSelectedPair';approved=$true;authorization_id='synthetic-alternate';console_port=5576;adb_port=5577;permitted_initial_states=@('SAFE_ABORT');expected_record_sha256=('b'*64);expected_file_identity=[pscustomobject]@{volume=1};expected_avd_name='ControlAvd';expected_avd_path=$pairRecord.avd.path}
     Assert-ET21Test 'explicit alternate SAFE_ABORT authority accepted and quarantine refused' { Assert-ET21PairAuthority $alternateAuthority $alternate '5576.lock'; $alternateRecord.state='QUARANTINED'; Assert-ET21Throws { Assert-ET21PairAuthority $alternateAuthority $alternate '5576.lock' } 'authorized SAFE_ABORT' }
+    $alternateRecord.state='SAFE_ABORT'
+    $unknownInventory = ConvertFrom-Json $global:Et21SyntheticInventoryJson
+    $unknownInventory.data.reservations = @(@{console_port=5576;adb_port=5577;state='unknown';quarantined=$false;avd_name=$null;avd_path=$null})
+    $unknownInventory.data.testlab_root=$auth.managed_root; $unknownInventory.data.avds=@(@{name='ControlAvd';origin='managed';state='stopped';api='37';ram_mb=4096;config_path=(Join-Path $syntheticAvdPath 'config.ini')}); $unknownInventory.data.testlab_avds=$unknownInventory.data.avds
+    Assert-ET21Test 'fresh null SAFE_ABORT reconciles production unknown state' { $selected=Assert-ET21RetiredPairInventory $unknownInventory $alternateAuthority $auth.managed_root $alternate; if($selected.reservation.state -cne 'unknown' -or $selected.reservation.avd_name -ne $null){throw 'Fresh unknown SAFE_ABORT was not preserved as null-AVD evidence.'} }
+    Assert-ET21Test 'unknown inventory rejects non-fresh raw metadata' { $bad=$alternateRecord|Select-Object *;$bad.avd=[pscustomobject]@{name='Historical';path=$pairRecord.avd.path};$badSnapshot=[ordered]@{files=[ordered]@{'5576.lock'=@{record=$bad}}};Assert-ET21Throws { Assert-ET21RetiredPairInventory $unknownInventory $alternateAuthority $auth.managed_root $badSnapshot } 'fresh SAFE_ABORT' }
+    Assert-ET21Test 'unknown inventory rejects missing raw proof' { $missing=[ordered]@{files=[ordered]@{}};Assert-ET21Throws { Assert-ET21RetiredPairInventory $unknownInventory $alternateAuthority $auth.managed_root $missing } 'fresh SAFE_ABORT' }
 
     $wrongJob = [pscustomobject]@{ok=$true;generation='generation-b';pid=41;creation_ticks='900';job_member=$true}
     Assert-ET21Test 'wrong Job identity refused' { Assert-ET21Throws { Assert-ET21JobIdentity $wrongJob 'generation-a' 41 900 } 'Wrong Job/process identity' }

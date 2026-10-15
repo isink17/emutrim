@@ -423,7 +423,7 @@ function Get-ET21ControlPrestartObservation {
     try {
         Assert-ET21CompleteNamespaceSnapshot $Context.before
         Assert-ET21PairAuthority $Context.authority $Context.before $recordName
-        $pair = Assert-ET21RetiredPairInventory $Context.production_inventory $Context.authority $Context.managed_root
+        $pair = Assert-ET21RetiredPairInventory $Context.production_inventory $Context.authority $Context.managed_root $Context.before
         if ($pair.avd.state -cne 'stopped') { throw 'Exact authority-bound managed AVD is not stopped.' }
         $result.selected_reservation = $pair.reservation
         $recordPath = Join-Path $Context.before.root $recordName
@@ -864,16 +864,21 @@ function Get-ET21ManagedAvdAcceptanceEvidence {
 }
 
 function Assert-ET21RetiredPairInventory {
-    param($Inventory, $Authority, [string] $ManagedRoot)
+    param($Inventory, $Authority, [string] $ManagedRoot, $RawSnapshot)
     if ($Inventory.ok -ne $true -or $Inventory.data.reservation_error) { throw 'Production inventory rejected the reservation namespace or registered file identity.' }
     if (@($Inventory.data.targets).Count -ne 0) { throw 'Production inventory contains an active, physical, or ambiguous ADB target.' }
     $avd = Assert-ET21ManagedControlAvd $Inventory $Authority $ManagedRoot
     if ($avd.state -cne 'stopped') { throw 'Exact authority-bound managed AVD is not stopped.' }
     $port = if ($null -eq $Authority.console_port) { 5574 } else { [int]$Authority.console_port }
-    $states=@('RETIRED');$configuredStates=@($Authority.PSObject.Properties['permitted_initial_states'].Value);if($configuredStates.Count -gt 0 -and -not [string]::IsNullOrWhiteSpace([string]$configuredStates[0])){$states=@($configuredStates|ForEach-Object{([string]$_).ToUpperInvariant()})}
-    $selected = @($Inventory.data.reservations | Where-Object { [int]$_.console_port -eq $port -and [int]$_.adb_port -eq ($port + 1) -and $states -contains ([string]$_.state).ToUpperInvariant() -and ($_.state -ine 'retired' -or ($_.avd_name -ceq [string]$Authority.expected_avd_name -and (Get-ET21CanonicalPath ([string]$_.avd_path)) -ieq (Get-ET21CanonicalPath ([string]$Authority.expected_avd_path)))) })
+    $configuredStates=@($Authority.PSObject.Properties['permitted_initial_states'].Value);$selected = @($Inventory.data.reservations | Where-Object { [int]$_.console_port -eq $port -and [int]$_.adb_port -eq ($port + 1) })
     if ($selected.Count -ne 1) { throw "Production inventory does not prove the exact authorized $port/$($port + 1) AVD pair." }
-    if (([string]$selected[0].state).ToUpperInvariant() -eq 'SAFE_ABORT' -and $Authority.mode -eq 'AuthorizedRetiredPair') { throw 'AuthorizedRetiredPair cannot select SAFE_ABORT.' }
+    $raw = if ($RawSnapshot -and $RawSnapshot.files.Contains("$port.lock")) { $RawSnapshot.files["$port.lock"].record } else { $null }
+    $inventoryState = ([string]$selected[0].state).ToLowerInvariant()
+    if ($inventoryState -eq 'unknown') {
+        if ($Authority.mode -ne 'AuthorizedSelectedPair' -or $configuredStates.Count -eq 0 -or ([string]$configuredStates[0]).ToUpperInvariant() -ne 'SAFE_ABORT' -or -not $raw -or ([string]$raw.state).ToUpperInvariant() -ne 'SAFE_ABORT' -or $null -ne $raw.avd -or $null -ne $raw.windows_job -or $null -ne $selected[0].avd_name -or $null -ne $selected[0].avd_path -or $selected[0].quarantined -ne $false) { throw 'Production unknown reservation is not an exact fresh SAFE_ABORT authority.' }
+    } elseif ($inventoryState -eq 'retired') {
+        if ($selected[0].avd_name -cne [string]$Authority.expected_avd_name -or (Get-ET21CanonicalPath ([string]$selected[0].avd_path)) -ine (Get-ET21CanonicalPath ([string]$Authority.expected_avd_path))) { throw 'Production RETIRED inventory does not bind the exact authorized AVD.' }
+    } else { throw "Production inventory state $inventoryState is not an authorized SAFE_ABORT or RETIRED state." }
     return [ordered]@{avd=$avd;reservation=$selected[0];active_targets=@($Inventory.data.targets)}
 }
 
@@ -1048,7 +1053,7 @@ function Get-ET21PreflightObservation {
     } elseif ($authority) { $blockers.Add('Unknown reservation authority mode.') }
     $pair = $null
     if ($authority -and $authority.mode -in @('AuthorizedRetiredPair','AuthorizedSelectedPair')) {
-        try { $pair = Assert-ET21RetiredPairInventory $envelope $authority $managedRoot } catch { $blockers.Add($_.Exception.Message) }
+        try { $pair = Assert-ET21RetiredPairInventory $envelope $authority $managedRoot $snapshot } catch { $blockers.Add($_.Exception.Message) }
     } elseif ($envelope.ok -ne $true -or $envelope.data.reservation_error) { $blockers.Add('Production inventory rejected the manifest or registered file identity.') }
     $avd = if ($pair) { $pair.avd } else { $null }
     $avdEvidence = $null
@@ -1171,7 +1176,7 @@ function Invoke-ET21ControlScenario {
     $productionInventory = & $commandRunner $Executable @('devices','--json') (Join-Path $EvidenceRoot 'production-inventory-before.json') 60 @{EMUTRIM_HOME=$ManagedRoot} $false
     if ($productionInventory.ExitCode -ne 0) { throw 'Packaged production reservation inventory failed.' }
     $inventoryEnvelope = $productionInventory.Output | ConvertFrom-Json -ErrorAction Stop
-    $pairEvidence = Assert-ET21RetiredPairInventory $inventoryEnvelope $Authority $ManagedRoot
+    $pairEvidence = Assert-ET21RetiredPairInventory $inventoryEnvelope $Authority $ManagedRoot $Before
     $selectedAvd = $pairEvidence.avd
     $doctorEvidence = Get-ET21ManagedAvdAcceptanceEvidence $commandRunner $Executable $selectedAvd $ManagedRoot $managedSdk $EvidenceRoot
     if (-not $doctorEvidence.ready) { throw "Managed CONTROL image/RAM evidence failed: $($doctorEvidence.blockers -join ' ')" }
