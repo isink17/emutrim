@@ -1466,43 +1466,62 @@ impl Namespace {
         }
         let previous = Record::parse(&previous_bytes, port)?;
         if expected_record_sha256.is_some() {
-            if previous.state != State::Retired || previous.avd.as_ref() != Some(&avd) {
-                return Err(io::Error::new(
-                    io::ErrorKind::WouldBlock,
-                    "authorized acquisition requires the same RETIRED AVD identity",
-                ));
-            }
-            let prior_job = previous
-                .windows_job
-                .as_ref()
-                .filter(|job| job.process_id.is_some() && job.process_creation_ticks.is_some())
-                .ok_or_else(|| {
-                    invalid("authorized RETIRED record has no complete prior Job identity")
-                })?;
-            match crate::platform::observe_prior_process(
-                prior_job.process_id.unwrap(),
-                prior_job.process_creation_ticks.unwrap(),
-            )? {
-                crate::platform::PriorProcessState::Running => {
+            match previous.state {
+                State::SafeAbort => {
+                    if previous.avd.is_some() || previous.windows_job.is_some() {
+                        return Err(invalid(
+                            "authorized SAFE_ABORT record has inconsistent initial metadata",
+                        ));
+                    }
+                }
+                State::Retired => {
+                    if previous.avd.as_ref() != Some(&avd) {
+                        return Err(io::Error::new(
+                            io::ErrorKind::WouldBlock,
+                            "authorized acquisition requires the same RETIRED AVD identity",
+                        ));
+                    }
+                    let prior_job = previous
+                        .windows_job
+                        .as_ref()
+                        .filter(|job| {
+                            job.process_id.is_some() && job.process_creation_ticks.is_some()
+                        })
+                        .ok_or_else(|| {
+                            invalid("authorized RETIRED record has no complete prior Job identity")
+                        })?;
+                    match crate::platform::observe_prior_process(
+                        prior_job.process_id.unwrap(),
+                        prior_job.process_creation_ticks.unwrap(),
+                    )? {
+                        crate::platform::PriorProcessState::Running => {
+                            return Err(io::Error::new(
+                                io::ErrorKind::WouldBlock,
+                                "authorized prior Job owner process is still running",
+                            ));
+                        }
+                        crate::platform::PriorProcessState::Absent
+                        | crate::platform::PriorProcessState::Reused
+                        | crate::platform::PriorProcessState::Exited => {}
+                    }
+                    match crate::platform::PersistentJob::open_existing(&prior_job.generation) {
+                        Ok(job) if job.active_process_count()? == 0 => {}
+                        Ok(_) => {
+                            return Err(io::Error::new(
+                                io::ErrorKind::WouldBlock,
+                                "authorized prior Job is still active",
+                            ));
+                        }
+                        Err(error) if error.raw_os_error() == Some(2) => {}
+                        Err(error) => return Err(context(error, "verify authorized prior Job")),
+                    }
+                }
+                _ => {
                     return Err(io::Error::new(
                         io::ErrorKind::WouldBlock,
-                        "authorized prior Job owner process is still running",
+                        "authorized acquisition requires SAFE_ABORT or RETIRED",
                     ));
                 }
-                crate::platform::PriorProcessState::Absent
-                | crate::platform::PriorProcessState::Reused
-                | crate::platform::PriorProcessState::Exited => {}
-            }
-            match crate::platform::PersistentJob::open_existing(&prior_job.generation) {
-                Ok(job) if job.active_process_count()? == 0 => {}
-                Ok(_) => {
-                    return Err(io::Error::new(
-                        io::ErrorKind::WouldBlock,
-                        "authorized prior Job is still active",
-                    ));
-                }
-                Err(error) if error.raw_os_error() == Some(2) => {}
-                Err(error) => return Err(context(error, "verify authorized prior Job")),
             }
         }
         let mut reservation = Reservation {

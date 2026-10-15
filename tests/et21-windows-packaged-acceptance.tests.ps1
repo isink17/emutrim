@@ -178,6 +178,16 @@ try {
     $syntheticSdk=Join-Path $auth.managed_root 'managed\sdk';[IO.Directory]::CreateDirectory((Join-Path $syntheticSdk 'emulator'))|Out-Null;[IO.Directory]::CreateDirectory((Join-Path $syntheticSdk 'platform-tools'))|Out-Null
     Copy-Item -LiteralPath $auth.baseline_identity.executable_path -Destination (Join-Path $syntheticSdk 'emulator\emulator.exe')
     [IO.File]::WriteAllText((Join-Path $syntheticSdk 'platform-tools\adb.exe'),'synthetic adb')
+    $authority | Add-Member -NotePropertyName expected_sid -NotePropertyValue 'S-1-5-21-synthetic' -Force
+    $authority | Add-Member -NotePropertyName expected_local_app_data -NotePropertyValue $temp -Force
+    $authority | Add-Member -NotePropertyName managed_root -NotePropertyValue $auth.managed_root -Force
+    $authority | Add-Member -NotePropertyName expected_sdk_root -NotePropertyValue $syntheticSdk -Force
+    $authority | Add-Member -NotePropertyName expected_executable_path -NotePropertyValue (Join-Path $syntheticSdk 'emulator\emulator.exe') -Force
+    $authority | Add-Member -NotePropertyName expected_namespace_manifest_sha256 -NotePropertyValue ('c'*64) -Force
+    $authority | Add-Member -NotePropertyName source_sha -NotePropertyValue $auth.source_sha -Force
+    $authority | Add-Member -NotePropertyName package_sha256 -NotePropertyValue $auth.package_sha256 -Force
+    $authority | Add-Member -NotePropertyName executable_sha256 -NotePropertyValue $auth.executable_sha256 -Force
+    $authority | ConvertTo-Json -Depth 12 | Set-Content -LiteralPath $authorityPath
     $syntheticAvdPath=$pairRecord.avd.path;[IO.Directory]::CreateDirectory($syntheticAvdPath)|Out-Null
     $global:Et21SyntheticImageRoot=Join-Path $syntheticSdk 'system-images\android-37\google_apis\x86_64';[IO.Directory]::CreateDirectory($global:Et21SyntheticImageRoot)|Out-Null
     $nl=[Environment]::NewLine
@@ -236,7 +246,7 @@ try {
     Assert-ET21Test 'full CONTROL executor follows synthetic start/status/stop proof flow' {
         $evidenceParent=Join-Path $temp 'evidence-pass';[IO.Directory]::CreateDirectory($evidenceParent)|Out-Null
         $report=Test-ET21AcceptanceControlFlow $plan $auth $packageZip "$packageZip.sha256" $exeHash $evidenceParent
-        if($report.result -ne 'ET21_SYNTHETIC_EXECUTOR_PASS' -or $report.emulator_launches -ne 1 -or $report.scenario.commands.Count -lt 10 -or @($report.scenario.commands | Where-Object { $_.arguments -contains 'start' }).Count -ne 1){throw "Synthetic executor incomplete or command evidence missing: $($report.result) count=$($report.scenario.commands.Count) startCount=$(@($report.scenario.commands | Where-Object { $_.arguments -contains 'start' }).Count) errors=$($report.errors -join "; "); failure_location=$($report.failure_location)"}
+        $startEvidence=@($report.scenario.commands | Where-Object { $_.arguments -contains 'start' }); if($report.result -ne 'ET21_SYNTHETIC_EXECUTOR_PASS' -or $report.emulator_launches -ne 1 -or $report.scenario.commands.Count -lt 10 -or $startEvidence.Count -ne 1 -or @($startEvidence[0].arguments | Where-Object { $_ -like '--reservation-port=*' }).Count -ne 1 -or @($startEvidence[0].arguments | Where-Object { $_ -like '--reservation-sha256=*' }).Count -ne 1){throw "Synthetic executor incomplete or unbound start evidence: $($report.result) count=$($report.scenario.commands.Count) startCount=$($startEvidence.Count) errors=$($report.errors -join "; "); failure_location=$($report.failure_location)"}
     }
     Assert-ET21Test 'active package version accepts exact 1.0.0' {
         $report=Test-ET21AcceptanceControlFlow $plan $auth $packageZip "$packageZip.sha256" $exeHash (Join-Path $temp 'evidence-version-1.0.0')
@@ -274,6 +284,11 @@ try {
         $original=$authority.expected_record_sha256; $authority.expected_record_sha256='b'*64; $authority | ConvertTo-Json -Depth 12 | Set-Content -LiteralPath $authorityPath
         try{$parent=Join-Path $temp 'evidence-selected-pair';[IO.Directory]::CreateDirectory($parent)|Out-Null;$report=Test-ET21AcceptanceControlFlow $plan $auth $packageZip "$packageZip.sha256" $exeHash $parent;if($report.result -ne 'CONTROL_RUNTIME_BLOCKED_BEFORE_LAUNCH' -or $report.emulator_launches -ne 0){throw 'Mismatched selected pair reached launch.'}}
         finally{$authority.expected_record_sha256=$original;$authority | ConvertTo-Json -Depth 12 | Set-Content -LiteralPath $authorityPath}
+    }
+    Assert-ET21Test 'full executor rejects reservation manifest hash mismatch before launch' {
+        $original=$authority.expected_namespace_manifest_sha256; $authority.expected_namespace_manifest_sha256='d'*64; $authority | ConvertTo-Json -Depth 12 | Set-Content -LiteralPath $authorityPath
+        try{$parent=Join-Path $temp 'evidence-manifest-mismatch';[IO.Directory]::CreateDirectory($parent)|Out-Null;$report=Test-ET21AcceptanceControlFlow $plan $auth $packageZip "$packageZip.sha256" $exeHash $parent;if($report.result -ne 'CONTROL_RUNTIME_BLOCKED_BEFORE_LAUNCH' -or $report.emulator_launches -ne 0){throw 'Mismatched manifest reached launch.'}}
+        finally{$authority.expected_namespace_manifest_sha256=$original;$authority | ConvertTo-Json -Depth 12 | Set-Content -LiteralPath $authorityPath}
     }
     Assert-ET21Test 'full executor refuses an unauthorized SDK Emulator substitution' {
         $runtimeEmulator=Join-Path $auth.managed_root 'managed\sdk\emulator\emulator.exe';$original=[IO.File]::ReadAllBytes($runtimeEmulator)
@@ -326,6 +341,17 @@ try {
     Assert-ET21Test 'unauthorized pair refused' { Assert-ET21Throws { Assert-ET21PairAuthority $denied $before '5574.lock' } 'requires explicit approval' }
     $approved = [pscustomobject]@{ mode='AuthorizedRetiredPair';approved=$true;authorization_id='synthetic-approval';console_port=5574;adb_port=5575;expected_record_sha256=('0'*64);expected_file_identity=[pscustomobject]@{volume=1};expected_avd_name='ControlAvd';expected_avd_path=(Join-Path $temp 'ControlAvd.avd') }
     Assert-ET21Test 'reservation identity mismatch refused' { Assert-ET21Throws { Assert-ET21PairAuthority $approved $before '5574.lock' } 'identity/hash mismatch' }
+    $alternateRecord = [pscustomobject]@{schema_version=1;state='SAFE_ABORT';port=5576;serial='emulator-5576';avd=$null;windows_job=$null}
+    $alternate = [ordered]@{ files=[ordered]@{} }; foreach($key in $before.files.Keys){$alternate.files[$key]=$before.files[$key]}; $alternate.files['5576.lock']=@{sha256=('b'*64);file_identity='{"volume":1}';record=$alternateRecord}
+    $alternateAuthority = [pscustomobject]@{mode='AuthorizedSelectedPair';approved=$true;authorization_id='synthetic-alternate';console_port=5576;adb_port=5577;permitted_initial_states=@('SAFE_ABORT');expected_record_sha256=('b'*64);expected_file_identity=[pscustomobject]@{volume=1};expected_avd_name='ControlAvd';expected_avd_path=$pairRecord.avd.path}
+    Assert-ET21Test 'explicit alternate SAFE_ABORT authority accepted and quarantine refused' { Assert-ET21PairAuthority $alternateAuthority $alternate '5576.lock'; $alternateRecord.state='QUARANTINED'; Assert-ET21Throws { Assert-ET21PairAuthority $alternateAuthority $alternate '5576.lock' } 'authorized SAFE_ABORT' }
+    $alternateRecord.state='SAFE_ABORT'
+    $unknownInventory = ConvertFrom-Json $global:Et21SyntheticInventoryJson
+    $unknownInventory.data.reservations = @(@{console_port=5576;adb_port=5577;state='unknown';quarantined=$false;avd_name=$null;avd_path=$null})
+    $unknownInventory.data.testlab_root=$auth.managed_root; $unknownInventory.data.avds=@(@{name='ControlAvd';origin='managed';state='stopped';api='37';ram_mb=4096;config_path=(Join-Path $syntheticAvdPath 'config.ini')}); $unknownInventory.data.testlab_avds=$unknownInventory.data.avds
+    Assert-ET21Test 'fresh null SAFE_ABORT reconciles production unknown state' { $selected=Assert-ET21RetiredPairInventory $unknownInventory $alternateAuthority $auth.managed_root $alternate; if($selected.reservation.state -cne 'unknown' -or $selected.reservation.avd_name -ne $null){throw 'Fresh unknown SAFE_ABORT was not preserved as null-AVD evidence.'} }
+    Assert-ET21Test 'unknown inventory rejects non-fresh raw metadata' { $bad=$alternateRecord|Select-Object *;$bad.avd=[pscustomobject]@{name='Historical';path=$pairRecord.avd.path};$badSnapshot=[ordered]@{files=[ordered]@{'5576.lock'=@{record=$bad}}};Assert-ET21Throws { Assert-ET21RetiredPairInventory $unknownInventory $alternateAuthority $auth.managed_root $badSnapshot } 'fresh SAFE_ABORT' }
+    Assert-ET21Test 'unknown inventory rejects missing raw proof' { $missing=[ordered]@{files=[ordered]@{}};Assert-ET21Throws { Assert-ET21RetiredPairInventory $unknownInventory $alternateAuthority $auth.managed_root $missing } 'fresh SAFE_ABORT' }
 
     $wrongJob = [pscustomobject]@{ok=$true;generation='generation-b';pid=41;creation_ticks='900';job_member=$true}
     Assert-ET21Test 'wrong Job identity refused' { Assert-ET21Throws { Assert-ET21JobIdentity $wrongJob 'generation-a' 41 900 } 'Wrong Job/process identity' }
