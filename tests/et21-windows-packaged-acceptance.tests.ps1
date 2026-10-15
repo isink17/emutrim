@@ -178,6 +178,16 @@ try {
     $syntheticSdk=Join-Path $auth.managed_root 'managed\sdk';[IO.Directory]::CreateDirectory((Join-Path $syntheticSdk 'emulator'))|Out-Null;[IO.Directory]::CreateDirectory((Join-Path $syntheticSdk 'platform-tools'))|Out-Null
     Copy-Item -LiteralPath $auth.baseline_identity.executable_path -Destination (Join-Path $syntheticSdk 'emulator\emulator.exe')
     [IO.File]::WriteAllText((Join-Path $syntheticSdk 'platform-tools\adb.exe'),'synthetic adb')
+    $authority | Add-Member -NotePropertyName expected_sid -NotePropertyValue 'S-1-5-21-synthetic' -Force
+    $authority | Add-Member -NotePropertyName expected_local_app_data -NotePropertyValue $temp -Force
+    $authority | Add-Member -NotePropertyName managed_root -NotePropertyValue $auth.managed_root -Force
+    $authority | Add-Member -NotePropertyName expected_sdk_root -NotePropertyValue $syntheticSdk -Force
+    $authority | Add-Member -NotePropertyName expected_executable_path -NotePropertyValue (Join-Path $syntheticSdk 'emulator\emulator.exe') -Force
+    $authority | Add-Member -NotePropertyName expected_namespace_manifest_sha256 -NotePropertyValue ('c'*64) -Force
+    $authority | Add-Member -NotePropertyName source_sha -NotePropertyValue $auth.source_sha -Force
+    $authority | Add-Member -NotePropertyName package_sha256 -NotePropertyValue $auth.package_sha256 -Force
+    $authority | Add-Member -NotePropertyName executable_sha256 -NotePropertyValue $auth.executable_sha256 -Force
+    $authority | ConvertTo-Json -Depth 12 | Set-Content -LiteralPath $authorityPath
     $syntheticAvdPath=$pairRecord.avd.path;[IO.Directory]::CreateDirectory($syntheticAvdPath)|Out-Null
     $global:Et21SyntheticImageRoot=Join-Path $syntheticSdk 'system-images\android-37\google_apis\x86_64';[IO.Directory]::CreateDirectory($global:Et21SyntheticImageRoot)|Out-Null
     $nl=[Environment]::NewLine
@@ -236,7 +246,7 @@ try {
     Assert-ET21Test 'full CONTROL executor follows synthetic start/status/stop proof flow' {
         $evidenceParent=Join-Path $temp 'evidence-pass';[IO.Directory]::CreateDirectory($evidenceParent)|Out-Null
         $report=Test-ET21AcceptanceControlFlow $plan $auth $packageZip "$packageZip.sha256" $exeHash $evidenceParent
-        if($report.result -ne 'ET21_SYNTHETIC_EXECUTOR_PASS' -or $report.emulator_launches -ne 1 -or $report.scenario.commands.Count -lt 10 -or @($report.scenario.commands | Where-Object { $_.arguments -contains 'start' }).Count -ne 1){throw "Synthetic executor incomplete or command evidence missing: $($report.result) count=$($report.scenario.commands.Count) startCount=$(@($report.scenario.commands | Where-Object { $_.arguments -contains 'start' }).Count) errors=$($report.errors -join "; "); failure_location=$($report.failure_location)"}
+        $startEvidence=@($report.scenario.commands | Where-Object { $_.arguments -contains 'start' }); if($report.result -ne 'ET21_SYNTHETIC_EXECUTOR_PASS' -or $report.emulator_launches -ne 1 -or $report.scenario.commands.Count -lt 10 -or $startEvidence.Count -ne 1 -or @($startEvidence[0].arguments | Where-Object { $_ -like '--reservation-port=*' }).Count -ne 1 -or @($startEvidence[0].arguments | Where-Object { $_ -like '--reservation-sha256=*' }).Count -ne 1){throw "Synthetic executor incomplete or unbound start evidence: $($report.result) count=$($report.scenario.commands.Count) startCount=$($startEvidence.Count) errors=$($report.errors -join "; "); failure_location=$($report.failure_location)"}
     }
     Assert-ET21Test 'active package version accepts exact 1.0.0' {
         $report=Test-ET21AcceptanceControlFlow $plan $auth $packageZip "$packageZip.sha256" $exeHash (Join-Path $temp 'evidence-version-1.0.0')
@@ -274,6 +284,11 @@ try {
         $original=$authority.expected_record_sha256; $authority.expected_record_sha256='b'*64; $authority | ConvertTo-Json -Depth 12 | Set-Content -LiteralPath $authorityPath
         try{$parent=Join-Path $temp 'evidence-selected-pair';[IO.Directory]::CreateDirectory($parent)|Out-Null;$report=Test-ET21AcceptanceControlFlow $plan $auth $packageZip "$packageZip.sha256" $exeHash $parent;if($report.result -ne 'CONTROL_RUNTIME_BLOCKED_BEFORE_LAUNCH' -or $report.emulator_launches -ne 0){throw 'Mismatched selected pair reached launch.'}}
         finally{$authority.expected_record_sha256=$original;$authority | ConvertTo-Json -Depth 12 | Set-Content -LiteralPath $authorityPath}
+    }
+    Assert-ET21Test 'full executor rejects reservation manifest hash mismatch before launch' {
+        $original=$authority.expected_namespace_manifest_sha256; $authority.expected_namespace_manifest_sha256='d'*64; $authority | ConvertTo-Json -Depth 12 | Set-Content -LiteralPath $authorityPath
+        try{$parent=Join-Path $temp 'evidence-manifest-mismatch';[IO.Directory]::CreateDirectory($parent)|Out-Null;$report=Test-ET21AcceptanceControlFlow $plan $auth $packageZip "$packageZip.sha256" $exeHash $parent;if($report.result -ne 'CONTROL_RUNTIME_BLOCKED_BEFORE_LAUNCH' -or $report.emulator_launches -ne 0){throw 'Mismatched manifest reached launch.'}}
+        finally{$authority.expected_namespace_manifest_sha256=$original;$authority | ConvertTo-Json -Depth 12 | Set-Content -LiteralPath $authorityPath}
     }
     Assert-ET21Test 'full executor refuses an unauthorized SDK Emulator substitution' {
         $runtimeEmulator=Join-Path $auth.managed_root 'managed\sdk\emulator\emulator.exe';$original=[IO.File]::ReadAllBytes($runtimeEmulator)

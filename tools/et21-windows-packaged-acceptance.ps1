@@ -994,13 +994,14 @@ function Assert-ET21IndependentProfileAuthority {
 }
 
 function Assert-ET21ExplicitAuthorityBinding {
-    param($Config,[string]$Sid,[string]$KnownFolder,[string]$ManagedRoot,[string]$Executable)
+    param($Config,[string]$Sid,[string]$KnownFolder,[string]$ManagedRoot,[string]$Executable,$Snapshot)
     foreach($key in @('expected_sid','expected_local_app_data','managed_root','expected_sdk_root','expected_executable_path','expected_avd_name','expected_avd_path','console_port','adb_port','expected_record_sha256','expected_namespace_manifest_sha256','source_sha','package_sha256','executable_sha256')) { if($null -eq $Config.PSObject.Properties[$key] -or [string]::IsNullOrWhiteSpace([string]$Config.$key)){throw "Explicit authority is missing $key."} }
     if([string]$Config.expected_sid -cne $Sid -or [IO.Path]::GetFullPath([string]$Config.expected_local_app_data) -ine [IO.Path]::GetFullPath($KnownFolder)){throw 'Explicit authority is not bound to the current Windows token and Known Folder.'}
     if([IO.Path]::GetFullPath($ManagedRoot) -ine [IO.Path]::GetFullPath([string]$Config.managed_root) -or [IO.Path]::GetFullPath($Executable) -ine [IO.Path]::GetFullPath([string]$Config.expected_executable_path)){throw 'Explicit authority path binding does not match observed managed root or executable.'}
     if([IO.Path]::GetFullPath([string]$Config.expected_executable_path) -ine (Join-Path ([IO.Path]::GetFullPath([string]$Config.expected_sdk_root)) 'emulator\emulator.exe')){throw 'Explicit authority executable is outside its authorized SDK root.'}
     if([int]$Config.adb_port -ne ([int]$Config.console_port + 1) -or [int]$Config.console_port % 2 -ne 0){throw 'Explicit authority contains an invalid selected port pair.'}
     if([string]$Config.source_sha -notmatch '^[0-9a-f]{40}$' -or [string]$Config.package_sha256 -notmatch '^[0-9a-fA-F]{64}$' -or [string]$Config.executable_sha256 -notmatch '^[0-9a-fA-F]{64}$' -or [string]$Config.expected_record_sha256 -notmatch '^[0-9a-fA-F]{64}$' -or [string]$Config.expected_namespace_manifest_sha256 -notmatch '^[0-9a-fA-F]{64}$'){throw 'Explicit authority contains an invalid immutable hash or source identity.'}
+    if ($null -eq $Snapshot -or -not $Snapshot.files.Contains('manifest.json') -or $Snapshot.files['manifest.json'].sha256 -cne [string]$Config.expected_namespace_manifest_sha256) { throw 'Observed reservation manifest SHA256 does not match explicit authority.' }
 }
 
 function Get-ET21PreflightObservation {
@@ -1035,10 +1036,10 @@ function Get-ET21PreflightObservation {
     $managedRoot = Get-ET21ManagedRootFromOutput $managedResult.Output
     $sdk = [IO.Path]::GetFullPath((Join-Path $managedRoot 'managed\sdk'))
     $emulator = Join-Path $sdk 'emulator\emulator.exe'
-    if($authority -and $authority.mode -in @('AuthorizedRetiredPair','AuthorizedSelectedPair')) { Assert-ET21ExplicitAuthorityBinding $authority $sid $known $managedRoot $emulator }
     $adb = Join-Path $sdk 'platform-tools\adb.exe'
     $snapshot = Get-ET21ReservationSnapshot $reservationRoot
     Assert-ET21CompleteNamespaceSnapshot $snapshot
+    if($authority -and $authority.mode -in @('AuthorizedRetiredPair','AuthorizedSelectedPair')) { Assert-ET21ExplicitAuthorityBinding $authority $sid $known $managedRoot $emulator $snapshot }
     Assert-ET21ReservationUnchanged $before $snapshot ''
     if ($managedRootOverride -and $managedRootOverride -ine $managedRoot) { $blockers.Add('Packaged managed-root command disagrees with the exact read-only authority managed_root.') }
     if ($authority -and $authority.mode -eq 'IndependentProfile') { Assert-ET21IndependentProfileAuthority $authority $sid $known }
@@ -1147,10 +1148,12 @@ function Invoke-ET21ControlScenario {
     $selectedSerial = "emulator-$selectedPort"
     $recordName = "$selectedPort.lock"
     Assert-ET21PairAuthority $Authority $Before $recordName
+    if (-not $Before.files.Contains('manifest.json') -or $Before.files['manifest.json'].sha256 -cne [string]$Authority.expected_namespace_manifest_sha256) { throw 'Selected-pair launch authority does not match the observed reservation manifest SHA256.' }
     $managedSdk = Join-Path $ManagedRoot 'managed\sdk'
     $runtimeEmulator = Join-Path $managedSdk 'emulator\emulator.exe'
     if (-not (Test-Path -LiteralPath $managedSdk -PathType Container) -or -not (Test-Path -LiteralPath $runtimeEmulator -PathType Leaf)) { throw 'Managed SDK root or Emulator executable is absent.' }
-    if ([IO.Path]::GetFullPath($managedSdk) -ine [IO.Path]::GetFullPath([string]$Auth.baseline_identity.managed_sdk_path) -or [IO.Path]::GetFullPath($runtimeEmulator) -ine [IO.Path]::GetFullPath([string]$Auth.baseline_identity.executable_path)) { throw 'Runtime Emulator path or managed SDK identity does not match the owner-approved baseline.' }
+    if ([IO.Path]::GetFullPath($managedSdk) -ine [IO.Path]::GetFullPath([string]$Auth.baseline_identity.managed_sdk_path) -or [IO.Path]::GetFullPath($runtimeEmulator) -ine [IO.Path]::GetFullPath([string]$Auth.baseline_identity.executable_path) -or [IO.Path]::GetFullPath($managedSdk) -ine [IO.Path]::GetFullPath([string]$Authority.expected_sdk_root) -or [IO.Path]::GetFullPath($runtimeEmulator) -ine [IO.Path]::GetFullPath([string]$Authority.expected_executable_path)) { throw 'Runtime authorization, reservation authority, or observed managed SDK identity disagrees.' }
+    if ([string]$Authority.source_sha -cne [string]$Auth.source_sha -or [string]$Authority.package_sha256 -cne [string]$Auth.package_sha256) { throw 'Runtime authorization and reservation authority disagree on source or package identity.' }
     $runtimeEmulatorHash = Get-ET21Hash $runtimeEmulator
     if ($runtimeEmulatorHash -cne [string]$Auth.baseline_identity.executable_sha256) { throw "Managed SDK Emulator SHA256 does not match the authorized provisional baseline; refusing the installed or substituted runtime executable: $runtimeEmulator" }
     $baselineExe = [IO.Path]::GetFullPath([string]$Auth.baseline_identity.executable_path)
@@ -1190,7 +1193,7 @@ function Invoke-ET21ControlScenario {
     Add-ET21LaunchAttempt $counterPath $Scenario.id 1
     $startedAt = [DateTime]::UtcNow
     $startArgs = @('start',[string]$Authority.expected_avd_name,'--managed','--no-slim',"--reservation-port=$selectedPort")
-    if (([string]$Authority.permitted_initial_states -notmatch 'SAFE_ABORT') -or ([string]$Authority.mode -eq 'AuthorizedRetiredPair')) { $startArgs += "--reservation-sha256=$($Authority.expected_record_sha256)" }
+    $startArgs += "--reservation-sha256=$($Authority.expected_record_sha256)"
     $startArgs += '--timings'
     $script:Et21LaunchInvoked = $true
     $script:Et21AuthorizedAvdName = [string]$Authority.expected_avd_name
@@ -1291,7 +1294,7 @@ function Invoke-ET21Acceptance {
         $authority = Get-Content -LiteralPath ([string]$auth.reservation_authority_file) -Raw | ConvertFrom-Json -ErrorAction Stop
         $known = Get-ET21KnownFolderLocalAppData
         $reservationRoot = Join-Path $known 'EmuTrim\reservations-v1'
-        if($authority.mode -in @('AuthorizedRetiredPair','AuthorizedSelectedPair')) { $currentSid=[Security.Principal.WindowsIdentity]::GetCurrent().User.Value; Assert-ET21ExplicitAuthorityBinding $authority $currentSid $known ([IO.Path]::GetFullPath([string]$authority.managed_root)) ([IO.Path]::GetFullPath([string]$authority.baseline_identity.executable_path)); if ([IO.Path]::GetFullPath([string]$auth.managed_root) -ine [IO.Path]::GetFullPath([string]$authority.managed_root)) { throw 'Runtime authorization and reservation authority disagree on managed_root.' }; if ((ConvertTo-Json $auth.baseline_identity -Compress) -cne (ConvertTo-Json $authority.baseline_identity -Compress)) { throw 'Runtime authorization and reservation authority disagree on baseline identity.' } }
+        if($authority.mode -in @('AuthorizedRetiredPair','AuthorizedSelectedPair')) { $currentSid=[Security.Principal.WindowsIdentity]::GetCurrent().User.Value; $authoritySnapshot=Get-ET21ReservationSnapshot $reservationRoot; Assert-ET21CompleteNamespaceSnapshot $authoritySnapshot; Assert-ET21ExplicitAuthorityBinding $authority $currentSid $known ([IO.Path]::GetFullPath([string]$authority.managed_root)) ([IO.Path]::GetFullPath([string]$authority.baseline_identity.executable_path)) $authoritySnapshot; if ([IO.Path]::GetFullPath([string]$auth.managed_root) -ine [IO.Path]::GetFullPath([string]$authority.managed_root)) { throw 'Runtime authorization and reservation authority disagree on managed_root.' }; if ((ConvertTo-Json $auth.baseline_identity -Compress) -cne (ConvertTo-Json $authority.baseline_identity -Compress)) { throw 'Runtime authorization and reservation authority disagree on baseline identity.' } }
         $before = Get-ET21ReservationSnapshot $reservationRoot
         $script:Et21AcceptanceInitialSnapshot = $before
         Assert-ET21CompleteNamespaceSnapshot $before
