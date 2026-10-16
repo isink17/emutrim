@@ -906,11 +906,31 @@ function Assert-ET21ManagedControlAvd {
     return $runtimeMatches[0]
 }
 
+function Assert-ET21CurrentOwnerApproval {
+    param($Auth, $Plan)
+    $binding = $Auth.runtime_binding
+    if ($Auth.approval_contract_version -ne 1 -or $Auth.owner_confirmation -ne 'explicit-owner-confirmation' -or
+        [string]::IsNullOrWhiteSpace([string]$Auth.approval_document_digest) -or
+        [string]$Auth.approval_document_digest -notmatch '^[0-9a-fA-F]{64}$' -or
+        [string]$Auth.proposal_digest -notmatch '^[0-9a-fA-F]{64}$' -or
+        [string]$Plan.proposal_digest -cne [string]$Auth.proposal_digest -or $null -eq $binding -or $null -eq $Plan.runtime_binding) {
+        throw 'Owner authorization is missing an explicit, proposal-bound current-owner confirmation.'
+    }
+    $required = @('source_sha','package_sha256','executable_sha256','sid','local_app_data','managed_root','managed_sdk_path','emulator_path','emulator_sha256','avd_name','avd_path','manifest_sha256','console_port','adb_port','record_sha256','file_identity','initial_state','scenario','launch_budget','max_simultaneous_emulators','cleanup_policy')
+    foreach ($name in $required) {
+        if ($null -eq $binding.PSObject.Properties[$name] -or [string]::IsNullOrWhiteSpace([string]$binding.$name)) { throw "Current-owner approval binding is incomplete: $name." }
+    }
+    if ((ConvertTo-Json $Plan.runtime_binding -Compress -Depth 10) -cne (ConvertTo-Json $binding -Compress -Depth 10)) { throw 'Runtime plan binding differs from the explicitly approved owner binding.' }
+    if ([string]$binding.source_sha -cne [string]$Plan.source_sha -or [string]$binding.scenario -cne 'ET4_CONTROL_START_STOP' -or [int]$binding.launch_budget -ne 1 -or [int]$binding.max_simultaneous_emulators -ne 1 -or [string]$binding.initial_state -notin @('SAFE_ABORT','RETIRED')) { throw 'Current-owner approval binding does not match the exact one-launch CONTROL scope.' }
+}
+
 function Assert-ET21ControlPlan {
     param($Plan, $Auth)
     if ($Auth.approved -ne $true -or [string]::IsNullOrWhiteSpace([string]$Auth.authorization_id)) { throw 'Runtime authorization is missing or refused.' }
     Assert-ET21Baseline $Auth.baseline_identity -AllowSynthetic:$script:Et21TestMode
-    if ($Auth.owner_authorization_id -cne 'owner-approved-2026-10-08-emulator-37.2.12-control' -or $Auth.owner_authorization_scope -cne 'provisional-only' -or @($Auth.owner_approved_scenarios).Count -ne 1 -or $Auth.owner_approved_scenarios[0] -cne 'ET4_CONTROL_START_STOP' -or [int]$Auth.owner_launch_budget -ne 1) { throw 'Owner authorization does not bind this provisional baseline, scenario, and one-launch budget.' }
+    if ($Auth.owner_authorization_id -ceq 'owner-approved-2026-10-08-emulator-37.2.12-control') {
+        if ($Auth.owner_authorization_scope -cne 'provisional-only' -or @($Auth.owner_approved_scenarios).Count -ne 1 -or $Auth.owner_approved_scenarios[0] -cne 'ET4_CONTROL_START_STOP' -or [int]$Auth.owner_launch_budget -ne 1) { throw 'Owner authorization does not bind this provisional baseline, scenario, and one-launch budget.' }
+    } else { Assert-ET21CurrentOwnerApproval $Auth $Plan }
     if ($Plan.baseline_identity -ceq $null -or (ConvertTo-Json -InputObject $Plan.baseline_identity -Compress) -cne (ConvertTo-Json -InputObject $Auth.baseline_identity -Compress)) { throw 'Runtime baseline identity does not match approved baseline.' }
     if (@($Plan.scenarios).Count -ne 1 -or $Plan.scenarios[0].id -cne 'ET4_CONTROL_START_STOP' -or [int]$Plan.scenarios[0].launches -ne 1) { throw 'Only the exact one-launch ET4_CONTROL_START_STOP plan is executable.' }
     if ($null -eq $Auth.scenarios -or @($Auth.scenarios).Count -ne 1 -or $Auth.scenarios[0] -cne 'ET4_CONTROL_START_STOP' -or [int]$Auth.launch_count -ne 1) { throw 'Authorization must approve exactly ET4_CONTROL_START_STOP with launch_count=1.' }

@@ -116,6 +116,19 @@ try {
     $auth | Add-Member -NotePropertyName source_sha -NotePropertyValue ((git -C $script:Et21RepoRoot rev-parse HEAD).Trim())
     $plan | Add-Member -NotePropertyName source_sha -NotePropertyValue ((git -C $script:Et21RepoRoot rev-parse HEAD).Trim())
     Assert-ET21Test 'exact CONTROL authorization and plan accepted' { Assert-ET21ControlPlan $plan $auth }
+    $currentAuth = $auth | ConvertTo-Json -Depth 12 | ConvertFrom-Json
+    $currentAuth.owner_authorization_id = 'current-owner-confirmation-2026-10-16'
+    $currentAuth | Add-Member -NotePropertyName approval_document_digest -NotePropertyValue ('a' * 64) -Force
+    $currentAuth | Add-Member -NotePropertyName proposal_digest -NotePropertyValue ('b' * 64) -Force
+    $currentAuth | Add-Member -NotePropertyName approval_contract_version -NotePropertyValue 1 -Force
+    $currentAuth | Add-Member -NotePropertyName owner_confirmation -NotePropertyValue 'explicit-owner-confirmation' -Force
+    $currentAuth | Add-Member -NotePropertyName runtime_binding -NotePropertyValue ([pscustomobject]@{source_sha=$auth.source_sha;package_sha256=('c'*64);executable_sha256=('d'*64);sid='S-1-5-21-synthetic';local_app_data='C:\synthetic\AppData\Local';managed_root=$auth.managed_root;managed_sdk_path=$baseline.managed_sdk_path;emulator_path=$baseline.executable_path;emulator_sha256=$baseline.executable_sha256;avd_name='ControlAvd';avd_path='C:\synthetic\ControlAvd.avd';manifest_sha256=('e'*64);console_port=5576;adb_port=5577;record_sha256=('f'*64);file_identity='{"volume":1}';initial_state='SAFE_ABORT';scenario='ET4_CONTROL_START_STOP';launch_budget=1;max_simultaneous_emulators=1;cleanup_policy='authenticated-stop-only'}) -Force
+    $plan | Add-Member -NotePropertyName proposal_digest -NotePropertyValue $currentAuth.proposal_digest -Force
+    $plan | Add-Member -NotePropertyName runtime_binding -NotePropertyValue $currentAuth.runtime_binding -Force
+    Assert-ET21Test 'current-owner approval bound to the exact proposal is accepted' { Assert-ET21ControlPlan $plan $currentAuth }
+    Assert-ET21Test 'current-owner approval rejects altered proposal digest' { $bad=$currentAuth | ConvertTo-Json -Depth 12 | ConvertFrom-Json; $bad.proposal_digest='0'*64; Assert-ET21Throws { Assert-ET21ControlPlan $plan $bad } 'proposal-bound' }
+    Assert-ET21Test 'current-owner approval rejects altered runtime binding' { $bad=$plan | ConvertTo-Json -Depth 12 | ConvertFrom-Json; $bad.runtime_binding.console_port=5578; Assert-ET21Throws { Assert-ET21ControlPlan $bad $currentAuth } 'binding differs' }
+    Assert-ET21Test 'current-owner approval rejects incomplete confirmation' { $bad=$currentAuth | ConvertTo-Json -Depth 12 | ConvertFrom-Json; $bad.owner_confirmation=''; Assert-ET21Throws { Assert-ET21ControlPlan $plan $bad } 'explicit' }
     Assert-ET21Test 'approved 37.2.12 baseline accepted' { Assert-ET21Baseline $baseline }
     Assert-ET21Test 'arbitrary executable hash rejected' { $bad=$baseline | Select-Object *; $bad.executable_sha256='0'*64; Assert-ET21Throws { Assert-ET21Baseline $bad } 'baseline' }
     Assert-ET21Test 'wrong build rejected' { $bad=$baseline | Select-Object *; $bad.build='16416033'; Assert-ET21Throws { Assert-ET21Baseline $bad } 'baseline' }
