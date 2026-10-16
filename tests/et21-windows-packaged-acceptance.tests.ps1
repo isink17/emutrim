@@ -1,5 +1,6 @@
 $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot '..\tools\et21-windows-packaged-acceptance.ps1')
+$script:Et21TestMode = $true
 Add-Type -AssemblyName System.IO.Compression.FileSystem
 
 function New-ET21SyntheticCommandRunner([string] $Fault, [string] $PackageVersion = '1.0.0') {
@@ -111,7 +112,7 @@ try {
     }
 
     $baseline = [pscustomobject]@{ emulator_version='37.2.12.0'; build='16428233'; executable_sha256='653dfa9797ea524723c3eef98fd532776de9a056a1de2ef389dce782ab92037d'; executable_path='C:\Users\Ivan\.emutrim-testlab\managed\sdk\emulator\emulator.exe'; managed_sdk_path='C:\Users\Ivan\.emutrim-testlab\managed\sdk' }
-    $auth = [pscustomobject]@{ approved=$true; authorization_id='synthetic-owner-authorization'; owner_authorization_id='owner-approved-2026-10-08-emulator-37.2.12-control'; owner_authorization_scope='provisional-only'; owner_approved_scenarios=@('ET4_CONTROL_START_STOP'); owner_launch_budget=1; baseline_identity=$baseline; scenarios=@('ET4_CONTROL_START_STOP'); launch_count=1; managed_root=(Join-Path $temp 'managed') }
+    $auth = [pscustomobject]@{ approved=$true; authorization_id='synthetic-owner-authorization'; owner_authorization_id='owner-approved-2026-10-08-emulator-37.2.12-control'; legacy_synthetic=$true; owner_authorization_scope='provisional-only'; owner_approved_scenarios=@('ET4_CONTROL_START_STOP'); owner_launch_budget=1; baseline_identity=$baseline; scenarios=@('ET4_CONTROL_START_STOP'); launch_count=1; managed_root=(Join-Path $temp 'managed') }
     $plan = [pscustomobject]@{ baseline_identity=$baseline; max_launch_count=1; scenarios=@([pscustomobject]@{id='ET4_CONTROL_START_STOP';launches=1;dependencies=@()}) }
     $auth | Add-Member -NotePropertyName source_sha -NotePropertyValue ((git -C $script:Et21RepoRoot rev-parse HEAD).Trim())
     $plan | Add-Member -NotePropertyName source_sha -NotePropertyValue ((git -C $script:Et21RepoRoot rev-parse HEAD).Trim())
@@ -123,12 +124,20 @@ try {
     $currentAuth | Add-Member -NotePropertyName approval_contract_version -NotePropertyValue 1 -Force
     $currentAuth | Add-Member -NotePropertyName owner_confirmation -NotePropertyValue 'explicit-owner-confirmation' -Force
     $currentAuth | Add-Member -NotePropertyName runtime_binding -NotePropertyValue ([pscustomobject]@{source_sha=$auth.source_sha;package_sha256=('c'*64);executable_sha256=('d'*64);sid='S-1-5-21-synthetic';local_app_data='C:\synthetic\AppData\Local';managed_root=$auth.managed_root;managed_sdk_path=$baseline.managed_sdk_path;emulator_path=$baseline.executable_path;emulator_sha256=$baseline.executable_sha256;avd_name='ControlAvd';avd_path='C:\synthetic\ControlAvd.avd';manifest_sha256=('e'*64);console_port=5576;adb_port=5577;record_sha256=('f'*64);file_identity='{"volume":1}';initial_state='SAFE_ABORT';scenario='ET4_CONTROL_START_STOP';launch_budget=1;max_simultaneous_emulators=1;cleanup_policy='authenticated-stop-only'}) -Force
-    $plan | Add-Member -NotePropertyName proposal_digest -NotePropertyValue $currentAuth.proposal_digest -Force
+    $proposalPath=Join-Path $temp 'current-owner-proposal.json';[IO.File]::WriteAllText($proposalPath,([ordered]@{schema=1;runtime_binding=$currentAuth.runtime_binding}|ConvertTo-Json -Depth 12))
+    $proposalDigest=Get-ET21Hash $proposalPath;$currentAuth | Add-Member -NotePropertyName proposal_digest -NotePropertyValue $proposalDigest -Force;$currentAuth | Add-Member -NotePropertyName proposal_document_path -NotePropertyValue $proposalPath -Force
+    $approvalPath=Join-Path $temp 'current-owner-approval.json';[IO.File]::WriteAllText($approvalPath,([ordered]@{schema=1;decision='approve';approval_method='manual-owner-checkpoint';owner_statement='I approve this exact synthetic proposal.';confirmed_at='2026-10-16T00:00:00Z';scope='ET4_CONTROL_START_STOP';proposal_digest=$proposalDigest}|ConvertTo-Json -Depth 12))
+    $currentAuth | Add-Member -NotePropertyName approval_document_path -NotePropertyValue $approvalPath -Force;$currentAuth.approval_document_digest=Get-ET21Hash $approvalPath
+    $plan | Add-Member -NotePropertyName proposal_digest -NotePropertyValue $proposalDigest -Force
     $plan | Add-Member -NotePropertyName runtime_binding -NotePropertyValue $currentAuth.runtime_binding -Force
     Assert-ET21Test 'current-owner approval bound to the exact proposal is accepted' { Assert-ET21ControlPlan $plan $currentAuth }
     Assert-ET21Test 'current-owner approval rejects altered proposal digest' { $bad=$currentAuth | ConvertTo-Json -Depth 12 | ConvertFrom-Json; $bad.proposal_digest='0'*64; Assert-ET21Throws { Assert-ET21ControlPlan $plan $bad } 'proposal-bound' }
     Assert-ET21Test 'current-owner approval rejects altered runtime binding' { $bad=$plan | ConvertTo-Json -Depth 12 | ConvertFrom-Json; $bad.runtime_binding.console_port=5578; Assert-ET21Throws { Assert-ET21ControlPlan $bad $currentAuth } 'binding differs' }
     Assert-ET21Test 'current-owner approval rejects incomplete confirmation' { $bad=$currentAuth | ConvertTo-Json -Depth 12 | ConvertFrom-Json; $bad.owner_confirmation=''; Assert-ET21Throws { Assert-ET21ControlPlan $plan $bad } 'explicit' }
+    Assert-ET21Test 'current-owner approval rejects changed approval bytes' { $original=Get-Content $approvalPath -Raw;try{[IO.File]::WriteAllText($approvalPath,$original.Replace('"approve"','"deny"'));Assert-ET21Throws { Assert-ET21ControlPlan $plan $currentAuth } 'proposal-bound'}finally{[IO.File]::WriteAllText($approvalPath,$original)} }
+    Assert-ET21Test 'current-owner approval rejects changed proposal bytes' { $original=Get-Content $proposalPath -Raw;try{[IO.File]::WriteAllText($proposalPath,$original.Replace('ET4_CONTROL_START_STOP','RESET'));Assert-ET21Throws { Assert-ET21ControlPlan $plan $currentAuth } 'proposal-bound'}finally{[IO.File]::WriteAllText($proposalPath,$original)} }
+    Assert-ET21Test 'automated approval receipt is rejected' { $original=Get-Content $approvalPath -Raw;try{[IO.File]::WriteAllText($approvalPath,$original.Replace('manual-owner-checkpoint','automated-run'));Assert-ET21Throws { Assert-ET21ControlPlan $plan $currentAuth } 'proposal-bound'}finally{[IO.File]::WriteAllText($approvalPath,$original)} }
+    Assert-ET21Test 'legacy approval cannot authorize a non-synthetic current path' { $bad=$auth | ConvertTo-Json -Depth 12 | ConvertFrom-Json;$bad.legacy_synthetic=$false;Assert-ET21Throws { Assert-ET21ControlPlan $plan $bad } 'separate approval' }
     Assert-ET21Test 'approved 37.2.12 baseline accepted' { Assert-ET21Baseline $baseline }
     Assert-ET21Test 'arbitrary executable hash rejected' { $bad=$baseline | Select-Object *; $bad.executable_sha256='0'*64; Assert-ET21Throws { Assert-ET21Baseline $bad } 'baseline' }
     Assert-ET21Test 'wrong build rejected' { $bad=$baseline | Select-Object *; $bad.build='16416033'; Assert-ET21Throws { Assert-ET21Baseline $bad } 'baseline' }
