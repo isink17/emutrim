@@ -962,6 +962,15 @@ function Assert-ET21ObservedCurrentOwnerBinding {
     if ($Binding.scenario -cne 'ET4_CONTROL_START_STOP' -or [int]$Binding.launch_budget -ne 1 -or [int]$Binding.max_simultaneous_emulators -ne 1 -or $Binding.cleanup_policy -cne 'authenticated-stop-only') { throw 'Approved runtime scope is not the exact one-launch authenticated CONTROL contract.' }
 }
 
+function Confirm-ET21OwnerCheckpoint {
+    param($Auth, $Plan)
+    if ($script:Et21TestMode) { return }
+    Write-Host 'Owner confirmation required for this exact ET-21 runtime scope:'
+    Write-Host (ConvertTo-Json ([ordered]@{ proposal_sha256=[string]$Plan.proposal_digest; runtime_binding=$Auth.runtime_binding }) -Compress:$false -Depth 12)
+    $answer = Read-Host 'Type CONFIRM to authorize this exact proposal for the one native launch'
+    if ($answer -cne 'CONFIRM') { throw 'Owner-operated confirmation was not completed; live execution is blocked.' }
+}
+
 function Assert-ET21JobIdentity {
     param($Observation, [string] $ExpectedGeneration, [uint32] $ExpectedPid, [uint64] $ExpectedCreationTicks)
     if (-not $Observation.ok -or [string]$Observation.generation -cne $ExpectedGeneration -or [uint32]$Observation.pid -ne $ExpectedPid -or [uint64]$Observation.creation_ticks -ne $ExpectedCreationTicks -or $Observation.job_member -ne $true) {
@@ -1349,7 +1358,8 @@ function Invoke-ET21Acceptance {
         $script:Et21AcceptanceInitialSnapshot = $before
         Assert-ET21CompleteNamespaceSnapshot $before
         Assert-ET21PairAuthority $authority $before "$([int]$authority.console_port).lock"
-        if ($Auth.owner_authorization_id -cne 'owner-approved-2026-10-08-emulator-37.2.12-control') { Assert-ET21ObservedCurrentOwnerBinding $auth.runtime_binding $auth $plan $report.package_sha256 $report.executable_sha256 $currentSid $known ([IO.Path]::GetFullPath([string]$auth.managed_root)) $authority $before }
+        if (-not $script:Et21TestMode -or $Auth.owner_authorization_id -cne 'owner-approved-2026-10-08-emulator-37.2.12-control') { Assert-ET21ObservedCurrentOwnerBinding $auth.runtime_binding $auth $plan $report.package_sha256 $report.executable_sha256 $currentSid $known ([IO.Path]::GetFullPath([string]$auth.managed_root)) $authority $before }
+        Confirm-ET21OwnerCheckpoint $auth $plan
         $managedResult = Invoke-ET21RecordedCommand $script:Et21ScenarioCommands $packageCommandRunner $exe @('managed','root') (Join-Path $evidence 'managed-root.log') 30 @{EMUTRIM_HOME=[string]$auth.managed_root} $false
         if ($managedResult.ExitCode -ne 0) { throw 'Packaged CLI could not resolve authorized managed root.' }
         $managedRoot = Get-ET21ManagedRootFromOutput $managedResult.Output

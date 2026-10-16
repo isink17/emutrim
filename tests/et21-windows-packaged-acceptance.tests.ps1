@@ -137,6 +137,22 @@ try {
     Assert-ET21Test 'current-owner approval rejects changed approval bytes' { $original=Get-Content $approvalPath -Raw;try{[IO.File]::WriteAllText($approvalPath,$original.Replace('"approve"','"deny"'));Assert-ET21Throws { Assert-ET21ControlPlan $plan $currentAuth } 'proposal-bound'}finally{[IO.File]::WriteAllText($approvalPath,$original)} }
     Assert-ET21Test 'current-owner approval rejects changed proposal bytes' { $original=Get-Content $proposalPath -Raw;try{[IO.File]::WriteAllText($proposalPath,$original.Replace('ET4_CONTROL_START_STOP','RESET'));Assert-ET21Throws { Assert-ET21ControlPlan $plan $currentAuth } 'proposal-bound'}finally{[IO.File]::WriteAllText($proposalPath,$original)} }
     Assert-ET21Test 'automated approval receipt is rejected' { $original=Get-Content $approvalPath -Raw;try{[IO.File]::WriteAllText($approvalPath,$original.Replace('manual-owner-checkpoint','automated-run'));Assert-ET21Throws { Assert-ET21ControlPlan $plan $currentAuth } 'proposal-bound'}finally{[IO.File]::WriteAllText($approvalPath,$original)} }
+    Assert-ET21Test 'historical owner ID does not bypass current-owner validation outside synthetic legacy mode' {
+        $old=$script:Et21TestMode
+        try {
+            $script:Et21TestMode=$false
+            Assert-ET21Throws { Assert-ET21CurrentOwnerApproval $auth $plan } 'separate approval'
+        } finally { $script:Et21TestMode=$old }
+    }
+    Assert-ET21Test 'approval-file fields alone do not complete the live owner checkpoint' {
+        $old=$script:Et21TestMode
+        $readHost=Get-Item Function:\Read-Host -ErrorAction SilentlyContinue
+        try {
+            $script:Et21TestMode=$false
+            Set-Item Function:\Read-Host -Value { param($Prompt) '' }
+            Assert-ET21Throws { Confirm-ET21OwnerCheckpoint $currentAuth $plan } 'Owner-operated confirmation'
+        } finally { if($readHost){Set-Item Function:\Read-Host -Value $readHost.ScriptBlock}else{Remove-Item Function:\Read-Host -ErrorAction SilentlyContinue}; $script:Et21TestMode=$old }
+    }
     Assert-ET21Test 'legacy approval cannot authorize a non-synthetic current path' { $bad=$auth | ConvertTo-Json -Depth 12 | ConvertFrom-Json;$bad.legacy_synthetic=$false;Assert-ET21Throws { Assert-ET21ControlPlan $plan $bad } 'separate approval' }
     Assert-ET21Test 'approved 37.2.12 baseline accepted' { Assert-ET21Baseline $baseline }
     Assert-ET21Test 'arbitrary executable hash rejected' { $bad=$baseline | Select-Object *; $bad.executable_sha256='0'*64; Assert-ET21Throws { Assert-ET21Baseline $bad } 'baseline' }
