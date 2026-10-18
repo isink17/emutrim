@@ -21,6 +21,7 @@ GITHUB_API_URL = "https://api.github.com/repos/isink17/emutrim/issues/{}"
 EXTERNAL_SOURCE = "github"
 WORKSPACE = "ivan-dev"
 PROJECT_ID = "01c38088-657a-4efa-af0f-fb95e635b6c4"
+OWNERSHIP_MARKER = "<!-- emutrim-plane-sync:v1 -->"
 
 
 @dataclass(frozen=True)
@@ -41,7 +42,7 @@ class Ticket:
     def description(self, issue: dict) -> str:
         body = issue.get("body") or "(GitHub issue has no description.)"
         return (
-            f"<p>GitHub: <a href=\"{escape(issue.get('html_url', self.url), quote=True)}\">{escape(issue.get('html_url', self.url))}</a></p>"
+            f"{OWNERSHIP_MARKER}<p>GitHub: <a href=\"{escape(issue.get('html_url', self.url), quote=True)}\">{escape(issue.get('html_url', self.url))}</a></p>"
             f"<p>GitHub state: {escape(issue.get('state', 'unknown'))}</p>"
             f"<div>{escape(body).replace(chr(10), '<br>')}</div>"
             f"<p>Validation: {escape(self.summary)}</p>"
@@ -133,11 +134,26 @@ def state_id(states: list[dict], name: str) -> str:
 
 def github_status(issue: dict) -> str:
     labels = {str(label.get("name", "")).casefold() for label in issue.get("labels", []) if isinstance(label, dict)}
-    if issue.get("state") == "open":
+    state = issue.get("state")
+    reason = issue.get("state_reason")
+    if state == "open":
         return "Backlog"
-    if labels & {"not planned", "wontfix", "duplicate", "invalid"}:
+    if state != "closed":
+        raise PlaneError("GitHub issue has unknown state")
+    cancel_labels = labels & {"not planned", "wontfix", "duplicate", "invalid"}
+    if reason == "completed":
+        if cancel_labels:
+            raise PlaneError("GitHub state_reason conflicts with cancellation label")
+        return "Done"
+    if reason == "not_planned":
         return "Cancelled"
-    return "Done"
+    if cancel_labels:
+        return "Cancelled"
+    raise PlaneError("closed GitHub issue has missing or unknown state_reason")
+
+
+def plane_state_value(value: object) -> object:
+    return value.get("id") if isinstance(value, dict) else value
 
 
 def build_plan(plane: Plane) -> list[dict]:
@@ -146,14 +162,16 @@ def build_plan(plane: Plane) -> list[dict]:
     items = plane.paged(
         f"/api/v1/workspaces/{WORKSPACE}/projects/{PROJECT_ID}/work-items/"
     )
-    existing = {
-        (item.get("external_source"), item.get("external_id")): item
-        for item in items
-        if item.get("external_source") and item.get("external_id")
-    }
-    keyed = [item for item in items if item.get("external_source") == EXTERNAL_SOURCE and item.get("external_id")]
-    if len(keyed) != len(existing):
-        raise PlaneError("duplicate Plane external identity detected")
+    identities: dict[tuple[str, str], list[dict]] = {}
+    for item in items:
+        source, external_id = item.get("external_source"), item.get("external_id")
+        if source and external_id:
+            identities.setdefault((source, external_id), []).append(item)
+    collisions = {key: values for key, values in identities.items() if len(values) > 1}
+    if collisions:
+        detail = "; ".join(f"{key[0]}:{key[1]} ids={[item.get('id') for item in values]}" for key, values in collisions.items())
+        raise PlaneError(f"duplicate Plane external identities: {detail}")
+    existing = {key: values[0] for key, values in identities.items()}
     plan = []
     for ticket in TICKETS:
         item = existing.get((EXTERNAL_SOURCE, ticket.external_id))
@@ -165,14 +183,14 @@ def build_plan(plane: Plane) -> list[dict]:
             "description_html": ticket.description(issue),
             "state": state_ids[github_status(issue)],
         }
-        if item and item.get("description_html") and "GitHub:" not in item["description_html"]:
+        if item and not str(item.get("description_html") or "").startswith(OWNERSHIP_MARKER):
             fields.pop("description_html")
         owned_fields = {"name": fields["name"], "state": fields["state"]}
         if "description_html" in fields:
             owned_fields["description_html"] = fields["description_html"]
         if item is None:
             action = "create"
-        elif all(item.get(key) == value for key, value in owned_fields.items()):
+        elif all((plane_state_value(item.get(key)) if key == "state" else item.get(key)) == value for key, value in owned_fields.items()):
             action = "noop"
         else:
             action = "update"
@@ -194,6 +212,8 @@ def apply_plan(plane: Plane, plan: list[dict]) -> list[dict]:
         if entry["action"] == "noop":
             applied.append({"ticket": entry["ticket"], "action": "noop", "id": entry["work_item_id"]})
             continue
+        if entry["action"] not in {"create", "update"}:
+            raise PlaneError(f"unknown synchronization action: {entry['action']}")
         ticket = next(ticket for ticket in TICKETS if ticket.number == entry["ticket"])
         fields = dict(entry["fields"])
         fields.update({"external_source": EXTERNAL_SOURCE, "external_id": ticket.external_id})
