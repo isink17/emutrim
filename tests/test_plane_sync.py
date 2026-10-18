@@ -51,7 +51,14 @@ class SyncTests(unittest.TestCase):
     def test_missing_item_is_created(self): self.assertEqual(self.plan(issue())["action"], "create")
     def test_duplicate_matching_key_does_not_create(self):
         items = [{"id": "x", "external_source": "github", "external_id": "isink17/emutrim#20"}, {"id": "y", "external_source": "github", "external_id": "isink17/emutrim#20"}]
-        self.assertEqual(self.plan(issue(), items)["action"], "update")
+        with self.assertRaises(MODULE.PlaneError): self.plan(issue(), items)
+    def test_unchanged_item_is_noop(self):
+        remote = issue()
+        expected = self.plan(remote)
+        item = {"id": "x", "external_source": "github", "external_id": "isink17/emutrim#20",
+                "name": expected["fields"]["name"], "state": expected["fields"]["state"],
+                "description_html": expected["fields"]["description_html"]}
+        self.assertEqual(self.plan(remote, [item])["action"], "noop")
     def test_manual_description_is_preserved(self):
         item = {"id": "x", "external_source": "github", "external_id": "isink17/emutrim#20", "description_html": "Manual owner text"}
         self.assertNotIn("description_html", self.plan(issue(), [item])["fields"])
@@ -63,6 +70,13 @@ class SyncTests(unittest.TestCase):
         from urllib.error import URLError
         with patch.object(MODULE, "urlopen", side_effect=URLError("offline")):
             with self.assertRaises(MODULE.PlaneError): MODULE.github_issue(20)
+    def test_malformed_github_payload_fails_closed(self):
+        with patch.object(MODULE, "urlopen", return_value=Response([])):
+            with self.assertRaises(MODULE.PlaneError): MODULE.github_issue(20)
+    def test_malformed_plane_page_fails_closed(self):
+        class P(MODULE.Plane):
+            def request(self, *_): return {"unexpected": []}
+        with self.assertRaisesRegex(MODULE.PlaneError, "malformed"): P("http://x", "secret").paged("/x")
     def test_plane_failure_is_not_retried(self):
         class P(MODULE.Plane):
             def request(self, *_): raise MODULE.PlaneError("401")

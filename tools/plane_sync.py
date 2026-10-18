@@ -76,7 +76,10 @@ def github_issue(number: int) -> dict:
     )
     try:
         with urlopen(request, timeout=20) as response:
-            return json.loads(response.read())
+            value = json.loads(response.read())
+            if not isinstance(value, dict):
+                raise PlaneError(f"GET GitHub issue #{number}: malformed response")
+            return value
     except (HTTPError, URLError, json.JSONDecodeError) as error:
         raise PlaneError(f"GET GitHub issue #{number}: {error}") from error
 
@@ -113,6 +116,8 @@ class Plane:
             if cursor:
                 query["cursor"] = cursor
             page = self.request("GET", path + "?" + urlencode(query))
+            if not isinstance(page, dict) or not isinstance(page.get("results"), list):
+                raise PlaneError(f"GET {path}: malformed pagination response")
             results.extend(page.get("results", []))
             cursor = page.get("next_cursor")
             if not cursor or not page.get("next_page_results"):
@@ -146,11 +151,14 @@ def build_plan(plane: Plane) -> list[dict]:
         for item in items
         if item.get("external_source") and item.get("external_id")
     }
+    keyed = [item for item in items if item.get("external_source") == EXTERNAL_SOURCE and item.get("external_id")]
+    if len(keyed) != len(existing):
+        raise PlaneError("duplicate Plane external identity detected")
     plan = []
     for ticket in TICKETS:
         item = existing.get((EXTERNAL_SOURCE, ticket.external_id))
         issue = github_issue(ticket.number)
-        if issue.get("state") not in {"open", "closed"}:
+        if not isinstance(issue, dict) or issue.get("state") not in {"open", "closed"}:
             raise PlaneError(f"GitHub issue #{ticket.number}: invalid state")
         fields = {
             "name": issue.get("title") or ticket.title,
@@ -159,10 +167,19 @@ def build_plan(plane: Plane) -> list[dict]:
         }
         if item and item.get("description_html") and "GitHub:" not in item["description_html"]:
             fields.pop("description_html")
+        owned_fields = {"name": fields["name"], "state": fields["state"]}
+        if "description_html" in fields:
+            owned_fields["description_html"] = fields["description_html"]
+        if item is None:
+            action = "create"
+        elif all(item.get(key) == value for key, value in owned_fields.items()):
+            action = "noop"
+        else:
+            action = "update"
         plan.append(
             {
                 "ticket": ticket.number,
-                "action": "update" if item else "create",
+                "action": action,
                 "work_item_id": item.get("id") if item else None,
                 "fields": fields,
                 "url": ticket.url,
@@ -174,6 +191,9 @@ def build_plan(plane: Plane) -> list[dict]:
 def apply_plan(plane: Plane, plan: list[dict]) -> list[dict]:
     applied = []
     for entry in plan:
+        if entry["action"] == "noop":
+            applied.append({"ticket": entry["ticket"], "action": "noop", "id": entry["work_item_id"]})
+            continue
         ticket = next(ticket for ticket in TICKETS if ticket.number == entry["ticket"])
         fields = dict(entry["fields"])
         fields.update({"external_source": EXTERNAL_SOURCE, "external_id": ticket.external_id})
