@@ -291,7 +291,7 @@ function Assert-Throws {
 function Assert-PairLockAvailable {
     param([int] $Port, [string] $Path)
     $observation = Invoke-NativeJobProbe -Arguments @('pair-lock', $Path)
-    if (-not $observation.ok) { throw "Could not establish current pair lock state for $Port at $($observation.stage) (Win32 $($observation.win32_error))." }
+    if ($observation.ok -isnot [bool] -or $observation.ok -ne $true) { throw "Could not establish current pair lock state for $Port at $($observation.stage) (Win32 $($observation.win32_error))." }
     if ($null -eq $observation.locked -or $observation.locked -isnot [bool]) { throw "Pair lock observation for $Port is malformed." }
     if ($observation.locked) { throw "Reservation pair $Port is held by another cooperating process." }
     return $observation
@@ -682,6 +682,8 @@ if ($syntheticOnly) {
             $heldObservation = Invoke-NativeJobProbe -Arguments @('pair-lock',$lockFixturePath)
             if (-not $heldObservation.ok -or -not $heldObservation.locked) { throw 'Compiled pair-lock probe failed the held fixture.' }
             $fixtureStream.Unlock(16384,1)
+            $releasedObservation = Invoke-NativeJobProbe -Arguments @('pair-lock',$lockFixturePath)
+            if (-not $releasedObservation.ok -or $releasedObservation.locked) { throw 'Compiled pair-lock probe failed the released fixture.' }
             $fixtureStream.Lock(0,1)
             $zeroObservation = Invoke-NativeJobProbe -Arguments @('pair-lock',$lockFixturePath)
             $fixtureStream.Unlock(0,1)
@@ -691,7 +693,7 @@ if ($syntheticOnly) {
             if ($zeroObservation.locked -or $adjacentObservation.locked) { throw 'Compiled pair-lock probe reported a boundary byte as the production lock.' }
         } finally { $fixtureStream.Dispose() }
         $report.harness_self_checks = @('mode exclusivity','running/exited process classification','PID reuse','unavailable PID','query/wait errors','malformed native JSON','exact running process rejection','current RETIRED authority identity','prior Job generation inequality','launcher PID and creation tick inequality','post-stop RETIRED identity','reservation namespace diff','cycle 2 blocked after cycle 1 failure','pair lock free/held fixtures')
-        $report.pair_lock_fixtures = [ordered]@{unheld=$freeObservation;held=$heldObservation;byte_zero=$zeroObservation;adjacent=$adjacentObservation}
+        $report.pair_lock_fixtures = [ordered]@{unheld=$freeObservation;held=$heldObservation;released=$releasedObservation;byte_zero=$zeroObservation;adjacent=$adjacentObservation}
         $report.result = 'ET22_SYNTHETIC_CLASSIFIER_PASS'
         Write-Output $report.result
     } catch {

@@ -36,8 +36,15 @@ Assert-ET21Test 'native pair-lock constants match Rust reservation contract' {
     $rust = Get-Content -Raw -LiteralPath (Join-Path $script:Et21RepoRoot 'src\reservation\acquisition_windows.rs')
     $et21 = Get-Content -Raw -LiteralPath (Join-Path $script:Et21RepoRoot 'tools\et21-windows-native-observer.c')
     $et22 = Get-Content -Raw -LiteralPath (Join-Path $script:Et21RepoRoot 'tools\et22-windows-runtime-acceptance.ps1')
-    if ($rust -notmatch 'RESERVATION_LOCK_OFFSET:\s*u32\s*=\s*16\s*\*\s*1024' -or $et21 -notmatch 'RESERVATION_LOCK_OFFSET\s*=\s*16\s*\*\s*1024' -or $et22 -notmatch 'RESERVATION_LOCK_OFFSET=16\*1024') { throw 'Pair-lock offsets do not match the Rust production constant.' }
-    if ($et21 -notmatch 'RESERVATION_LOCK_LENGTH\s*=\s*1' -or $et22 -notmatch 'RESERVATION_LOCK_LENGTH=1') { throw 'Pair-lock lengths do not remain one byte.' }
+    $rustMatch = [regex]::Match($rust, 'RESERVATION_LOCK_OFFSET:\s*u32\s*=\s*(\d+)\s*\*\s*(\d+)')
+    if (-not $rustMatch.Success) { throw 'Could not read the Rust reservation lock expression.' }
+    $expectedOffset = [uint32]$rustMatch.Groups[1].Value * [uint32]$rustMatch.Groups[2].Value
+    foreach ($source in @($et21,$et22)) {
+        $offsetMatch = [regex]::Match($source, 'RESERVATION_LOCK_OFFSET\s*=\s*(\d+)\s*\*\s*(\d+)')
+        $lengthMatch = [regex]::Match($source, 'RESERVATION_LOCK_LENGTH\s*=\s*(\d+)')
+        if (-not $offsetMatch.Success -or ([uint32]$offsetMatch.Groups[1].Value * [uint32]$offsetMatch.Groups[2].Value) -ne $expectedOffset -or -not $lengthMatch.Success -or [uint32]$lengthMatch.Groups[1].Value -ne 1) { throw 'Native pair-lock constants do not match the evaluated Rust contract.' }
+        if ($source -notmatch 'LockFileEx[\s\S]{0,300}RESERVATION_LOCK_LENGTH' -or $source -notmatch 'UnlockFileEx[\s\S]{0,300}RESERVATION_LOCK_LENGTH') { throw 'Both native lock paths must use the named length constant.' }
+    }
 }
 
 $validEntries = @('emutrim.exe','LICENSE','README.md','THIRD_PARTY_NOTICES.md')
