@@ -52,11 +52,19 @@ Assert-ET21Test 'archive traversal refused' { Assert-ET21Throws { Test-ET21Archi
 
 $temp = Join-Path ([IO.Path]::GetTempPath()) "et21-synthetic-$([guid]::NewGuid().ToString('N'))"
 
-Assert-ET21Test 'native observer rejects OpenProcess access denied even when the historical Job is absent' {
-    $savedInvoker=(Get-Item Function:\Invoke-ET21Native).ScriptBlock
-    $savedNativeObserverPath=Get-Variable Et21NativeObserverPath -Scope Script -ErrorAction SilentlyContinue
-    $savedObserverEvidenceRoot=Get-Variable Et21ObserverEvidenceRoot -Scope Script -ErrorAction SilentlyContinue
-    $savedObserverSequence=Get-Variable Et21ObserverSequence -Scope Script -ErrorAction SilentlyContinue
+Assert-ET21Test 'native observer rejects OpenProcess access denied' {
+    $savedInvokerItem=Get-Item Function:\Invoke-ET21Native -ErrorAction SilentlyContinue
+    $savedInvokerExists=$null -ne $savedInvokerItem
+    $savedInvoker=if($savedInvokerExists){$savedInvokerItem.ScriptBlock}else{$null}
+    $savedNativeObserverPathItem=Get-Variable Et21NativeObserverPath -Scope Script -ErrorAction SilentlyContinue
+    $savedObserverEvidenceRootItem=Get-Variable Et21ObserverEvidenceRoot -Scope Script -ErrorAction SilentlyContinue
+    $savedObserverSequenceItem=Get-Variable Et21ObserverSequence -Scope Script -ErrorAction SilentlyContinue
+    $savedNativeObserverPathExists=$null -ne $savedNativeObserverPathItem
+    $savedObserverEvidenceRootExists=$null -ne $savedObserverEvidenceRootItem
+    $savedObserverSequenceExists=$null -ne $savedObserverSequenceItem
+    $savedNativeObserverPath=if($savedNativeObserverPathExists){$savedNativeObserverPathItem.Value}else{$null}
+    $savedObserverEvidenceRoot=if($savedObserverEvidenceRootExists){$savedObserverEvidenceRootItem.Value}else{$null}
+    $savedObserverSequence=if($savedObserverSequenceExists){$savedObserverSequenceItem.Value}else{$null}
     $fixture=Join-Path $temp 'native-observer-fixture';[IO.Directory]::CreateDirectory($fixture)|Out-Null
     $marker=Join-Path $fixture 'synthetic-observer.exe';[IO.File]::WriteAllText($marker,'synthetic marker')
     $calls=[Collections.Generic.List[object]]::new()
@@ -66,11 +74,32 @@ Assert-ET21Test 'native observer rejects OpenProcess access denied even when the
         Assert-ET21Throws { Invoke-ET21NativeObserver @('process','24912','134358520129062354') } 'OpenProcess.*Win32 5'
         if($calls.Count -ne 1 -or $calls[0].file -cne $marker){throw 'Injected native observer mock was not invoked.'}
     } finally {
-        Set-Item Function:\Invoke-ET21Native -Value $savedInvoker
-        if($savedNativeObserverPath){$script:Et21NativeObserverPath=$savedNativeObserverPath.Value}else{Remove-Variable Et21NativeObserverPath -Scope Script -ErrorAction SilentlyContinue}
-        if($savedObserverEvidenceRoot){$script:Et21ObserverEvidenceRoot=$savedObserverEvidenceRoot.Value}else{Remove-Variable Et21ObserverEvidenceRoot -Scope Script -ErrorAction SilentlyContinue}
-        if($savedObserverSequence){$script:Et21ObserverSequence=$savedObserverSequence.Value}else{Remove-Variable Et21ObserverSequence -Scope Script -ErrorAction SilentlyContinue}
+        if($savedInvokerExists){Set-Item Function:\Invoke-ET21Native -Value $savedInvoker}else{Remove-Item Function:\Invoke-ET21Native -ErrorAction SilentlyContinue}
+        if($savedNativeObserverPathExists){$script:Et21NativeObserverPath=$savedNativeObserverPath}else{Remove-Variable Et21NativeObserverPath -Scope Script -ErrorAction SilentlyContinue}
+        if($savedObserverEvidenceRootExists){$script:Et21ObserverEvidenceRoot=$savedObserverEvidenceRoot}else{Remove-Variable Et21ObserverEvidenceRoot -Scope Script -ErrorAction SilentlyContinue}
+        if($savedObserverSequenceExists){$script:Et21ObserverSequence=$savedObserverSequence}else{Remove-Variable Et21ObserverSequence -Scope Script -ErrorAction SilentlyContinue}
     }
+}
+
+Assert-ET21Test 'native observer fixture cleanup restores values after failure' {
+    $pathExists=$null -ne (Get-Variable Et21NativeObserverPath -Scope Script -ErrorAction SilentlyContinue)
+    $rootExists=$null -ne (Get-Variable Et21ObserverEvidenceRoot -Scope Script -ErrorAction SilentlyContinue)
+    $sequenceExists=$null -ne (Get-Variable Et21ObserverSequence -Scope Script -ErrorAction SilentlyContinue)
+    $path=if($pathExists){(Get-Variable Et21NativeObserverPath -Scope Script).Value}else{$null}
+    $root=if($rootExists){(Get-Variable Et21ObserverEvidenceRoot -Scope Script).Value}else{$null}
+    $sequence=if($sequenceExists){(Get-Variable Et21ObserverSequence -Scope Script).Value}else{$null}
+    $function=(Get-Item Function:\Invoke-ET21Native).ScriptBlock
+    try {
+        try { Set-Item Function:\Invoke-ET21Native -Value { 'leaked mock' }; & { $script:Et21NativeObserverPath='leak-path';$script:Et21ObserverEvidenceRoot='leak-root';$script:Et21ObserverSequence=0;throw 'synthetic fixture failure' } } catch { }
+    } finally {
+        if($pathExists){$script:Et21NativeObserverPath=$path}else{Remove-Variable Et21NativeObserverPath -Scope Script -ErrorAction SilentlyContinue}
+        if($rootExists){$script:Et21ObserverEvidenceRoot=$root}else{Remove-Variable Et21ObserverEvidenceRoot -Scope Script -ErrorAction SilentlyContinue}
+        if($sequenceExists){$script:Et21ObserverSequence=$sequence}else{Remove-Variable Et21ObserverSequence -Scope Script -ErrorAction SilentlyContinue}
+        Set-Item Function:\Invoke-ET21Native -Value $function
+    }
+    $afterFunction=(Get-Item Function:\Invoke-ET21Native).ScriptBlock
+    if(($afterFunction.ToString()) -cne $function.ToString()){throw 'Mocked native observer function leaked after failure.'}
+    foreach($item in @(@('Et21NativeObserverPath',$pathExists,$path),@('Et21ObserverEvidenceRoot',$rootExists,$root),@('Et21ObserverSequence',$sequenceExists,$sequence))){$v=Get-Variable $item[0] -Scope Script -ErrorAction SilentlyContinue;if(($null -ne $v) -ne $item[1] -or ($item[1] -and $v.Value -cne $item[2])){throw "Fixture variable leaked: $($item[0])"}}
 }
 
 Assert-ET21Test 'native observer diagnostics retain requested PID, expected creation, access rights, stage, and error fields' {
@@ -279,14 +308,14 @@ try {
         $oldMode=$script:Et21TestMode;$script:Et21TestMode=$true
         try {
             Set-Item Function:\Get-ET21NativePairLockObservation -Value {param($path)[pscustomobject]@{ok=($global:Et21PrestartFault -ne 'lock-observation-error');locked=$(if($global:Et21PrestartFault -eq 'locked'){$true}elseif($global:Et21PrestartFault -eq 'unknown'){$null}else{$false})}}
-            Set-Item Function:\Get-ET21NativeProcessObservation -Value {param($processId,$generation,$ticks)[pscustomobject]@{ok=$true;pid=$processId;generation=$generation;creation_ticks=$(if($ticks){$ticks}else{777});state=$(if($processId -eq 501 -and $global:Et21PrestartFault -eq 'active-process'){'running'}elseif($processId -eq 501){'exited'}else{'running'});job_member=$false}}
+            Set-Item Function:\Get-ET21NativeProcessObservation -Value {param($processId,$generation,$ticks)if($global:Et21PrestartFault -eq 'access-denied'){[pscustomobject]@{ok=$false;pid=$processId;generation=$generation;creation_ticks=$ticks;state='unresolved';error='OpenProcess access denied'}}else{[pscustomobject]@{ok=$true;pid=$processId;generation=$generation;creation_ticks=$(if($ticks){$ticks}else{777});state=$(if($processId -eq 501 -and $global:Et21PrestartFault -eq 'active-process'){'running'}elseif($processId -eq 501){'exited'}else{'running'});job_member=$false}}}
             Set-Item Function:\Get-ET21NativeJobObservation -Value {param($generation)[pscustomobject]@{ok=$true;generation=$generation;job_absent=$true;active_processes=0}}
             Set-Item Function:\Get-CimInstance -Value {param($ClassName) if($global:Et21PrestartFault -eq 'unowned-process'){@([pscustomobject]@{Name='qemu-system-x86_64.exe';ProcessId=902;CommandLine='qemu'})}elseif($global:Et21PrestartFault -eq 'shutdown-helper'){@([pscustomobject]@{Name='powershell.exe';ProcessId=902;CommandLine="powershell.exe -NoProfile -NonInteractive -Command Get-CimInstance Win32_Process; emulator.exe -kill\s+5574"})}else{@()}}
             Set-Item Function:\Get-NetTCPConnection -Value {param($State,$ErrorAction) if($global:Et21PrestartFault -eq 'listener'){@([pscustomobject]@{LocalPort=5574;OwningProcess=902})}else{@()}}
             $context=[pscustomobject]@{authority=$authority;before=$before;production_inventory=(ConvertFrom-Json $global:Et21SyntheticInventoryJson);managed_root=$auth.managed_root}
             $ready=Get-ET21ControlPrestartObservation $context
             if(-not $ready.ready -or $ready.blockers.Count -ne 0 -or $ready.unrelated_process_survival_identity.pid -ne $PID){throw "clear prestart did not pass: $($ready.blockers -join '; ')"}
-            foreach($fault in @('active-process','unowned-process','shutdown-helper','listener','locked','unknown','lock-observation-error')){$global:Et21PrestartFault=$fault;$blocked=Get-ET21ControlPrestartObservation $context;if($blocked.ready){throw "$fault conflict passed shared prestart gate"}}
+            foreach($fault in @('active-process','access-denied','unowned-process','shutdown-helper','listener','locked','unknown','lock-observation-error')){$global:Et21PrestartFault=$fault;$blocked=Get-ET21ControlPrestartObservation $context;if($blocked.ready){throw "$fault conflict passed shared prestart gate"}}
             $global:Et21PrestartFault=$null
             $badInventory=ConvertFrom-Json $global:Et21SyntheticInventoryJson;$badInventory.data.avds[0].state='running';$context.production_inventory=$badInventory
             $blocked=Get-ET21ControlPrestartObservation $context
