@@ -92,7 +92,9 @@ static int process_observation(DWORD pid, uint64_t expected, const wchar_t *gene
     if (!process) {
         DWORD error = GetLastError();
         if (error != ERROR_INVALID_PARAMETER) {
-            printf("{\"ok\":false,\"stage\":\"OpenProcess\",\"win32_error\":%lu}\n", error); return 0;
+            if (generation) printf("{\"ok\":false,\"stage\":\"OpenProcess\",\"operation\":\"OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION|SYNCHRONIZE)\",\"pid\":%lu,\"expected_creation_ticks\":\"%llu\",\"generation\":\"%ls\",\"win32_error\":%lu}\n", pid, (unsigned long long)expected, generation, error);
+            else printf("{\"ok\":false,\"stage\":\"OpenProcess\",\"operation\":\"OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION|SYNCHRONIZE)\",\"pid\":%lu,\"expected_creation_ticks\":\"%llu\",\"generation\":null,\"win32_error\":%lu}\n", pid, (unsigned long long)expected, error);
+            return 0;
         }
         int member = 0, job_absent = 0; DWORD active = 0;
         if (generation && !job_fields(generation, NULL, &member, &active, &job_absent)) return 0;

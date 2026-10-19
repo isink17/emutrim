@@ -1109,13 +1109,6 @@ function Get-ET21PreflightObservation {
     if ($authority -and $authority.mode -in @('AuthorizedRetiredPair','AuthorizedSelectedPair')) {
         try { $pair = Assert-ET21RetiredPairInventory $envelope $authority $managedRoot $snapshot } catch { $blockers.Add($_.Exception.Message) }
     } elseif ($envelope.ok -ne $true -or $envelope.data.reservation_error) { $blockers.Add('Production inventory rejected the manifest or registered file identity.') }
-    $avd = if ($pair) { $pair.avd } else { $null }
-    $avdEvidence = $null
-    if ($avd) {
-        if ($avd.state -cne 'stopped') { $blockers.Add('Exact authority-bound managed AVD is not stopped.') }
-        $avdEvidence = Get-ET21ManagedAvdAcceptanceEvidence $commandRunner $Executable $avd $managedRoot $sdk $EvidenceRoot
-        foreach ($reason in $avdEvidence.blockers) { $blockers.Add([string]$reason) }
-    } else { $blockers.Add('Exact managed AVD identity is unavailable for image and RAM validation.') }
     $baseline = $null
     if ($authority -and $authority.mode -in @('AuthorizedRetiredPair','AuthorizedSelectedPair') -and $authority.baseline_identity) {
         $expectedSdk = [IO.Path]::GetFullPath((Join-Path $managedRoot 'managed\sdk'))
@@ -1129,6 +1122,13 @@ function Get-ET21PreflightObservation {
     $adbInventoryResult = Invoke-ET21Native $adb @('devices','-l') (Join-Path $EvidenceRoot 'adb-devices-before.log') 30
     $adbRows = @($adbInventoryResult.Output -split "`r?`n" | Select-Object -Skip 1 | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
     if ($adbInventoryResult.ExitCode -ne 0 -or $adbInventoryResult.Output -notmatch '(?m)^List of devices attached\s*$' -or $adbRows.Count -gt 0) { $blockers.Add('Managed ADB inventory is failed, malformed, or contains a target.') }
+    $avd = if ($pair) { $pair.avd } else { $null }
+    $avdEvidence = $null
+    if ($avd) {
+        if ($avd.state -cne 'stopped') { $blockers.Add('Exact authority-bound managed AVD is not stopped.') }
+        $avdEvidence = Get-ET21ManagedAvdAcceptanceEvidence $commandRunner $Executable $avd $managedRoot $sdk $EvidenceRoot
+        foreach ($reason in $avdEvidence.blockers) { $blockers.Add([string]$reason) }
+    } else { $blockers.Add('Exact managed AVD identity is unavailable for image and RAM validation.') }
     $prestart = Get-ET21ControlPrestartObservation ([pscustomobject]@{authority=$authority;before=$snapshot;production_inventory=$envelope;managed_root=$managedRoot})
     foreach ($reason in $prestart.blockers) { $blockers.Add([string]$reason) }
     if (-not (Test-Path -LiteralPath $emulator -PathType Leaf) -or -not (Test-Path -LiteralPath $adb -PathType Leaf)) { $blockers.Add('Managed SDK Emulator/ADB executable is missing.') }
