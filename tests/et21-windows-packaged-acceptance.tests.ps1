@@ -3,6 +3,7 @@ $ErrorActionPreference = 'Stop'
 $script:Et21TestMode = $true
 Add-Type -AssemblyName System.IO.Compression.FileSystem
 
+
 function New-ET21SyntheticCommandRunner([string] $Fault, [string] $PackageVersion = '1.0.0') {
     return {
         param($file,$arguments,$log,$timeout,$environment,$lifecycle)
@@ -29,6 +30,14 @@ function Assert-ET21Test([string] $Name, [scriptblock] $Body) {
 function Assert-ET21Throws([scriptblock] $Body, [string] $Expected) {
     try { & $Body } catch { if ($_.Exception.Message -match $Expected) { return }; throw }
     throw "Expected failure containing: $Expected"
+}
+
+Assert-ET21Test 'native pair-lock constants match Rust reservation contract' {
+    $rust = Get-Content -Raw -LiteralPath (Join-Path $script:Et21RepoRoot 'src\reservation\acquisition_windows.rs')
+    $et21 = Get-Content -Raw -LiteralPath (Join-Path $script:Et21RepoRoot 'tools\et21-windows-native-observer.c')
+    $et22 = Get-Content -Raw -LiteralPath (Join-Path $script:Et21RepoRoot 'tools\et22-windows-runtime-acceptance.ps1')
+    if ($rust -notmatch 'RESERVATION_LOCK_OFFSET:\s*u32\s*=\s*16\s*\*\s*1024' -or $et21 -notmatch 'RESERVATION_LOCK_OFFSET\s*=\s*16\s*\*\s*1024' -or $et22 -notmatch 'RESERVATION_LOCK_OFFSET=16\*1024') { throw 'Pair-lock offsets do not match the Rust production constant.' }
+    if ($et21 -notmatch 'RESERVATION_LOCK_LENGTH\s*=\s*1' -or $et22 -notmatch 'RESERVATION_LOCK_LENGTH=1') { throw 'Pair-lock lengths do not remain one byte.' }
 }
 
 $validEntries = @('emutrim.exe','LICENSE','README.md','THIRD_PARTY_NOTICES.md')

@@ -359,12 +359,12 @@ function Initialize-ET21NativeObserver {
     $jobSmoke=Invoke-ET21NativeObserver @('job-smoke',[guid]::NewGuid().ToString('N'))
     if ($jobSmoke.job_member -ne $true -or [uint32]$jobSmoke.active_before -lt 1 -or [uint32]$jobSmoke.active_after -ne 0 -or $jobSmoke.child_process_listed -ne $true -or [uint32]$jobSmoke.process_count -lt 1) { throw 'Native named-Job membership, process-list, or accounting smoke test failed.' }
     $lockPath=Join-Path $evidence 'synthetic-pair-lock.bin'
-    [IO.File]::WriteAllBytes($lockPath,[byte[]]@(0))
+    [IO.File]::WriteAllBytes($lockPath,[byte[]]::new(16386))
     $unlocked=Invoke-ET21NativeObserver @('pair-lock',$lockPath)
     $lockStream=[IO.File]::Open($lockPath,[IO.FileMode]::Open,[IO.FileAccess]::ReadWrite,[IO.FileShare]::ReadWrite)
-    try { $lockStream.Lock(0,1); $locked=Invoke-ET21NativeObserver @('pair-lock',$lockPath); $lockStream.Unlock(0,1) } finally { $lockStream.Dispose() }
-    if ($unlocked.locked -ne $false -or $locked.locked -ne $true) { throw 'Native exact pair-lock smoke test failed.' }
-    return [ordered]@{ compiler=$compiler.Source; arguments=$args; source=$source; source_sha256=(Get-ET21Hash $source); executable=$exe; executable_sha256=(Get-ET21Hash $exe); smoke=[ordered]@{ running=$self; running_repeat=$sameIdentity; exited=$exited; absent=$absent; reused=$reused; job=$jobSmoke; pair_lock_unlocked=$unlocked; pair_lock_held=$locked } }
+    try { $lockStream.Lock(16384,1); $locked=Invoke-ET21NativeObserver @('pair-lock',$lockPath); $lockStream.Unlock(16384,1); $lockStream.Lock(0,1); $byteZero=Invoke-ET21NativeObserver @('pair-lock',$lockPath); $lockStream.Unlock(0,1); $lockStream.Lock(16385,1); $adjacent=Invoke-ET21NativeObserver @('pair-lock',$lockPath); $lockStream.Unlock(16385,1) } finally { $lockStream.Dispose() }
+    if ($unlocked.locked -ne $false -or $locked.locked -ne $true -or $byteZero.locked -ne $false -or $adjacent.locked -ne $false) { throw 'Native exact pair-lock smoke test failed.' }
+    return [ordered]@{ compiler=$compiler.Source; arguments=$args; source=$source; source_sha256=(Get-ET21Hash $source); executable=$exe; executable_sha256=(Get-ET21Hash $exe); smoke=[ordered]@{ running=$self; running_repeat=$sameIdentity; exited=$exited; absent=$absent; reused=$reused; job=$jobSmoke; pair_lock_unlocked=$unlocked; pair_lock_held=$locked; pair_lock_byte_zero=$byteZero; pair_lock_adjacent=$adjacent } }
 }
 
 function Get-ET21NativeJobObservation([string] $Generation) { Invoke-ET21NativeObserver @('job',$Generation) }
