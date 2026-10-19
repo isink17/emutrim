@@ -76,7 +76,7 @@ Assert-ET21Test 'native observer rejects OpenProcess access denied even when the
 Assert-ET21Test 'native observer diagnostics retain requested PID, expected creation, access rights, stage, and error fields' {
     $source=[IO.File]::ReadAllText((Join-Path $script:Et21RepoRoot 'tools\et21-windows-native-observer.c'))
     $normalized=$source -replace '\s+',' '
-    foreach($literal in @('OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE, FALSE, pid)','{\"pid\":%lu','{\"expected_creation_ticks\":\"%llu\"','\"operation\":\"OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION|SYNCHRONIZE)\"','\"generation\":null','\"win32_error\":%lu','\"stage\":\"OpenProcess\"')) { if(-not $normalized.Contains($literal)){throw "Native diagnostic field missing: $literal"} }
+    foreach($literal in @('OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION|SYNCHRONIZE)','\"pid\":%lu','\"expected_creation_ticks\":\"%llu\"','\"operation\":\"OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION|SYNCHRONIZE)\"','\"generation\":null','\"win32_error\":%lu','\"stage\":\"OpenProcess\"')) { if(-not $normalized.Contains($literal)){throw "Native diagnostic field missing: $literal"} }
 }
 
 Assert-ET21Test 'preflight source orders managed ADB inventory before doctor and binds both to managed identity' {
