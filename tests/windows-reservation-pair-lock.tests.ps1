@@ -2,7 +2,7 @@ $ErrorActionPreference = 'Stop'
 $root = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..'))
 $temp = Join-Path ([IO.Path]::GetTempPath()) ('emutrim-pair-lock-' + [guid]::NewGuid().ToString('N'))
 [IO.Directory]::CreateDirectory($temp) | Out-Null
-$children = [Collections.Generic.List[Diagnostics.Process]]::new()
+$children = [Collections.Generic.List[object]]::new()
 
 function Invoke-Tool([string] $File, [string[]] $Arguments) {
     $psi = [Diagnostics.ProcessStartInfo]::new(); $psi.FileName = $File; $psi.UseShellExecute = $false; $psi.CreateNoWindow = $true
@@ -16,6 +16,15 @@ function Invoke-Tool([string] $File, [string[]] $Arguments) {
 }
 
 function Convert-Arg([string] $Value) { '"' + $Value.Replace('"','\"') + '"' }
+
+function Start-HeadlessProcess([string] $File, [string[]] $Arguments) {
+    $psi = [Diagnostics.ProcessStartInfo]::new(); $psi.FileName = $File; $psi.UseShellExecute = $false; $psi.CreateNoWindow = $true
+    $psi.RedirectStandardOutput = $true; $psi.RedirectStandardError = $true
+    $psi.Arguments = (@($Arguments | ForEach-Object { Convert-Arg ([string]$_) }) -join ' ')
+    $process = [Diagnostics.Process]::new(); $process.StartInfo = $psi
+    if (-not $process.Start()) { throw "Could not start headless process: $File" }
+    [pscustomobject]@{ Process=$process; OutputTask=$process.StandardOutput.ReadToEndAsync(); ErrorTask=$process.StandardError.ReadToEndAsync() }
+}
 
 try {
     $cl = Get-Command cl.exe -ErrorAction Stop
@@ -31,7 +40,7 @@ try {
     $fixture = Join-Path $temp 'fixture.lock'; [IO.File]::WriteAllBytes($fixture, [byte[]]::new(16386))
     $missing = Join-Path $temp 'missing.lock'
     $holderScriptPath = Join-Path $temp 'lock-holder.ps1'
-    [IO.File]::WriteAllText($holderScriptPath, '$s=[IO.File]::Open($args[0],[IO.FileMode]::Open,[IO.FileAccess]::ReadWrite,[IO.FileShare]::ReadWrite);try{$s.Lock([int64]$args[1],1);[Console]::WriteLine("READY");while($true){Start-Sleep -Seconds 1}}finally{$s.Unlock([int64]$args[1],1);$s.Dispose()}', [Text.Encoding]::Unicode)
+    [IO.File]::WriteAllText($holderScriptPath, '$s=[IO.File]::Open($args[0],[IO.FileMode]::Open,[IO.FileAccess]::ReadWrite,[IO.FileShare]::ReadWrite);try{$s.Lock([int64]$args[1],1);[IO.File]::WriteAllText($args[2],"READY");while($true){Start-Sleep -Seconds 1}}finally{$s.Unlock([int64]$args[1],1);$s.Dispose()}', [Text.Encoding]::Unicode)
     foreach ($source in $sources) {
         $c = Join-Path $temp ($source.Name + '.c'); $obj = Join-Path $temp ($source.Name + '.obj'); $exe = Join-Path $temp ($source.Name + '.exe')
         [IO.File]::WriteAllText($c, $source.Text, [Text.Encoding]::ASCII)
@@ -43,23 +52,24 @@ try {
             $o = $lines[0] | ConvertFrom-Json; if ($o.ok -isnot [bool] -or $o.locked -isnot [bool]) { throw "$($source.Name) invalid booleans" }; $o | Add-Member -NotePropertyName observer_pid -NotePropertyValue $r.Process.Id; return $o
         }
         $free = Observe $fixture
-        $holder = Start-Process -FilePath (Get-Command powershell.exe).Source -ArgumentList @('-NoProfile','-File',$holderScriptPath,$fixture,'16384') -PassThru -RedirectStandardOutput (Join-Path $temp ($source.Name + '-holder.out')) -RedirectStandardError (Join-Path $temp ($source.Name + '-holder.err'))
+        $holderMarker = Join-Path $temp ($source.Name + '-holder.ready')
+        $holder = Start-HeadlessProcess (Get-Command powershell.exe).Source @('-NoProfile','-File',$holderScriptPath,$fixture,'16384',$holderMarker)
         $children.Add($holder); $ready = $false
-        for($i=0;$i -lt 60;$i++){ Start-Sleep -Milliseconds 50; if((Get-Content -LiteralPath (Join-Path $temp ($source.Name + '-holder.out')) -Raw -ErrorAction SilentlyContinue) -match 'READY'){ $ready=$true; break } }
+        for($i=0;$i -lt 60;$i++){ Start-Sleep -Milliseconds 50; if(Test-Path -LiteralPath $holderMarker){ $ready=$true; break } }
         if(-not $ready){ throw "$($source.Name) lock holder did not become ready" }
         $held = Observe $fixture
         $released = $null
-        if(-not $holder.HasExited){$holder.Kill();$holder.WaitForExit(5000)}; $released = Observe $fixture
-        $zeroHolder = Start-Process -FilePath (Get-Command powershell.exe).Source -ArgumentList @('-NoProfile','-File',$holderScriptPath,$fixture,'0') -PassThru -RedirectStandardOutput (Join-Path $temp ($source.Name + '-zero.out')) -RedirectStandardError (Join-Path $temp ($source.Name + '-zero.err'))
-        $children.Add($zeroHolder); Start-Sleep -Milliseconds 300; $zero = Observe $fixture; if(-not $zeroHolder.HasExited){$zeroHolder.Kill();$zeroHolder.WaitForExit(5000)}
-        $adjHolder = Start-Process -FilePath (Get-Command powershell.exe).Source -ArgumentList @('-NoProfile','-File',$holderScriptPath,$fixture,'16385') -PassThru -RedirectStandardOutput (Join-Path $temp ($source.Name + '-adj.out')) -RedirectStandardError (Join-Path $temp ($source.Name + '-adj.err'))
-        $children.Add($adjHolder); Start-Sleep -Milliseconds 300; $adjacent = Observe $fixture; if(-not $adjHolder.HasExited){$adjHolder.Kill();$adjHolder.WaitForExit(5000)}
+        if(-not $holder.Process.HasExited){$holder.Process.Kill();$holder.Process.WaitForExit(5000)}; $holder.OutputTask.GetAwaiter().GetResult() | Out-Null; $holder.ErrorTask.GetAwaiter().GetResult() | Out-Null; $released = Observe $fixture
+        $zeroMarker = Join-Path $temp ($source.Name + '-zero.ready'); $zeroHolder = Start-HeadlessProcess (Get-Command powershell.exe).Source @('-NoProfile','-File',$holderScriptPath,$fixture,'0',$zeroMarker)
+        $children.Add($zeroHolder); $ready = $false; for($i=0;$i -lt 60;$i++){Start-Sleep -Milliseconds 50;if(Test-Path -LiteralPath $zeroMarker){$ready=$true;break}}; if(-not $ready){throw "$($source.Name) byte-zero holder did not become ready"}; $zero = Observe $fixture; if(-not $zeroHolder.Process.HasExited){$zeroHolder.Process.Kill();$zeroHolder.Process.WaitForExit(5000)}; $zeroHolder.OutputTask.GetAwaiter().GetResult() | Out-Null; $zeroHolder.ErrorTask.GetAwaiter().GetResult() | Out-Null
+        $adjMarker = Join-Path $temp ($source.Name + '-adj.ready'); $adjHolder = Start-HeadlessProcess (Get-Command powershell.exe).Source @('-NoProfile','-File',$holderScriptPath,$fixture,'16385',$adjMarker)
+        $children.Add($adjHolder); $ready = $false; for($i=0;$i -lt 60;$i++){Start-Sleep -Milliseconds 50;if(Test-Path -LiteralPath $adjMarker){$ready=$true;break}}; if(-not $ready){throw "$($source.Name) adjacent-byte holder did not become ready"}; $adjacent = Observe $fixture; if(-not $adjHolder.Process.HasExited){$adjHolder.Process.Kill();$adjHolder.Process.WaitForExit(5000)}; $adjHolder.OutputTask.GetAwaiter().GetResult() | Out-Null; $adjHolder.ErrorTask.GetAwaiter().GetResult() | Out-Null
         $missingResult = Invoke-Tool $exe @('pair-lock',(Convert-Arg $missing)); if ($missingResult.ExitCode -ne 0){throw "$($source.Name) missing fixture execution failed"}; $missingObservation=$missingResult.Output.Trim()|ConvertFrom-Json
         if($free.locked -or -not $held.locked -or $released.locked -or $zero.locked -or $adjacent.locked -or $missingObservation.ok){throw "$($source.Name) pair-lock assertions failed"}
-        if($held.observer_pid -eq $holder.Id){throw "$($source.Name) observer and lock holder PID unexpectedly matched"}
-        Write-Output ("PASS {0}: free={1} held={2} released={3} byte0={4} byte16385={5} missing_ok={6} holder_pid={7} observer_pid={8}" -f $source.Name,$free.locked,$held.locked,$released.locked,$zero.locked,$adjacent.locked,$missingObservation.ok,$holder.Id,$held.observer_pid)
+        if($held.observer_pid -eq $holder.Process.Id){throw "$($source.Name) observer and lock holder PID unexpectedly matched"}
+        Write-Output ("PASS {0}: free={1} held={2} released={3} byte0={4} byte16385={5} missing_ok={6} holder_pid={7} observer_pid={8}" -f $source.Name,$free.locked,$held.locked,$released.locked,$zero.locked,$adjacent.locked,$missingObservation.ok,$holder.Process.Id,$held.observer_pid)
     }
 } finally {
-    foreach($child in $children){ if($child -and -not $child.HasExited){$child.Kill();$child.WaitForExit(5000)};$child.Dispose() }
+    foreach($child in $children){ if($child -and $child.Process -and -not $child.Process.HasExited){$child.Process.Kill();$child.Process.WaitForExit(5000)}; if($child -and $child.OutputTask){$child.OutputTask.GetAwaiter().GetResult() | Out-Null}; if($child -and $child.ErrorTask){$child.ErrorTask.GetAwaiter().GetResult() | Out-Null}; if($child -and $child.Process){$child.Process.Dispose()} }
     if(Test-Path -LiteralPath $temp){Remove-Item -LiteralPath $temp -Recurse -Force}
 }
