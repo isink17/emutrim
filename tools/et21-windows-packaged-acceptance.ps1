@@ -306,7 +306,7 @@ function Invoke-ET21NativeObserver {
     $lines = @($result.Output -split "`r?`n" | Where-Object { $_ })
     if ($lines.Count -ne 1) { throw 'Native Windows observer did not return exactly one JSON object.' }
     $observation = $lines[0] | ConvertFrom-Json -ErrorAction Stop
-    if ($observation.ok -ne $true) { throw "Native Windows observer failed at $($observation.stage) (Win32 $($observation.win32_error))." }
+    if ($observation.ok -isnot [bool] -or $observation.ok -ne $true) { throw "Native Windows observer failed at $($observation.stage) (Win32 $($observation.win32_error))." }
     return $observation
 }
 

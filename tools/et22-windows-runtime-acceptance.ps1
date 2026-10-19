@@ -477,7 +477,7 @@ function Invoke-NativeJobProbe {
     if ($result.Output.Count -ne 1) { throw "Native Job probe returned $($result.Output.Count) lines; expected one JSON object." }
     try { $observation = $result.Output[0] | ConvertFrom-Json -ErrorAction Stop }
     catch { throw "Native Job probe returned malformed JSON: $($result.Output -join ' ')" }
-    if ($null -eq $observation.ok) { throw 'Native Job probe JSON has no ok field.' }
+    if ($observation.ok -isnot [bool]) { throw 'Native Job probe JSON has no Boolean ok field.' }
     return $observation
 }
 
