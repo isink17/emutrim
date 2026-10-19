@@ -193,15 +193,19 @@ static int job_smoke(const wchar_t *generation) {
     printf("{\"ok\":true,\"generation\":\"%ls\",\"job_member\":true,\"active_before\":%lu,\"active_after\":%lu,\"process_count\":%lu,\"child_process_listed\":true}\n", generation, before, (unsigned long)info.ActiveProcesses, process_count); return 0;
 }
 static int pair_lock_observation(const wchar_t *path) {
+    // Must match RESERVATION_LOCK_OFFSET in src/reservation/acquisition_windows.rs.
+    const DWORD RESERVATION_LOCK_OFFSET = 16 * 1024;
+    const DWORD RESERVATION_LOCK_LENGTH = 1;
     HANDLE file = CreateFileW(path, GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, NULL);
     if (file == INVALID_HANDLE_VALUE) { printf("{\"ok\":false,\"stage\":\"CreateFileW\",\"win32_error\":%lu}\n", GetLastError()); return 0; }
     OVERLAPPED overlapped = {0};
-    if (!LockFileEx(file, LOCKFILE_FAIL_IMMEDIATELY | LOCKFILE_EXCLUSIVE_LOCK, 0, 1, 0, &overlapped)) {
+    overlapped.Offset = RESERVATION_LOCK_OFFSET;
+    if (!LockFileEx(file, LOCKFILE_FAIL_IMMEDIATELY | LOCKFILE_EXCLUSIVE_LOCK, 0, RESERVATION_LOCK_LENGTH, 0, &overlapped)) {
         DWORD error = GetLastError(); CloseHandle(file);
         if (error == ERROR_LOCK_VIOLATION) { puts("{\"ok\":true,\"locked\":true}"); return 0; }
         printf("{\"ok\":false,\"stage\":\"LockFileEx\",\"win32_error\":%lu}\n", error); return 0;
     }
-    if (!UnlockFileEx(file, 0, 1, 0, &overlapped)) { DWORD error = GetLastError(); CloseHandle(file); printf("{\"ok\":false,\"stage\":\"UnlockFileEx\",\"win32_error\":%lu}\n", error); return 0; }
+    if (!UnlockFileEx(file, 0, RESERVATION_LOCK_LENGTH, 0, &overlapped)) { DWORD error = GetLastError(); CloseHandle(file); printf("{\"ok\":false,\"stage\":\"UnlockFileEx\",\"win32_error\":%lu}\n", error); return 0; }
     CloseHandle(file); puts("{\"ok\":true,\"locked\":false}"); return 0;
 }
 int wmain(int argc, wchar_t **argv) {
