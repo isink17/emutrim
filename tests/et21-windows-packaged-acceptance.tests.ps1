@@ -54,16 +54,29 @@ $temp = Join-Path ([IO.Path]::GetTempPath()) "et21-synthetic-$([guid]::NewGuid()
 
 Assert-ET21Test 'native observer rejects OpenProcess access denied even when the historical Job is absent' {
     $savedInvoker=(Get-Item Function:\Invoke-ET21Native).ScriptBlock
+    $savedNativeObserverPath=Get-Variable Et21NativeObserverPath -Scope Script -ErrorAction SilentlyContinue
+    $savedObserverEvidenceRoot=Get-Variable Et21ObserverEvidenceRoot -Scope Script -ErrorAction SilentlyContinue
+    $savedObserverSequence=Get-Variable Et21ObserverSequence -Scope Script -ErrorAction SilentlyContinue
+    $fixture=Join-Path $temp 'native-observer-fixture';[IO.Directory]::CreateDirectory($fixture)|Out-Null
+    $marker=Join-Path $fixture 'synthetic-observer.exe';[IO.File]::WriteAllText($marker,'synthetic marker')
+    $calls=[Collections.Generic.List[object]]::new()
     try {
-        Set-Item Function:\Invoke-ET21Native -Value { param($file,$arguments,$log,$timeout) [pscustomobject]@{ExitCode=0;Output='{"ok":false,"stage":"OpenProcess","operation":"OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION|SYNCHRONIZE)","pid":24912,"expected_creation_ticks":"134358520129062354","generation":null,"win32_error":5}';Error=''} }
-        $script:Et21NativeObserverPath='synthetic-observer.exe';$script:Et21ObserverEvidenceRoot=$script:Et21RepoRoot;$script:Et21ObserverSequence=0
+        Set-Item Function:\Invoke-ET21Native -Value { param($file,$arguments,$log,$timeout) $calls.Add([pscustomobject]@{file=$file;arguments=$arguments;log=$log;timeout=$timeout});[pscustomobject]@{ExitCode=0;Output='{"ok":false,"stage":"OpenProcess","operation":"OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION|SYNCHRONIZE)","pid":24912,"expected_creation_ticks":"134358520129062354","generation":null,"win32_error":5}';Error=''} }.GetNewClosure()
+        $script:Et21NativeObserverPath=$marker;$script:Et21ObserverEvidenceRoot=$fixture;$script:Et21ObserverSequence=0
         Assert-ET21Throws { Invoke-ET21NativeObserver @('process','24912','134358520129062354') } 'OpenProcess.*Win32 5'
-    } finally { Set-Item Function:\Invoke-ET21Native -Value $savedInvoker }
+        if($calls.Count -ne 1 -or $calls[0].file -cne $marker){throw 'Injected native observer mock was not invoked.'}
+    } finally {
+        Set-Item Function:\Invoke-ET21Native -Value $savedInvoker
+        if($savedNativeObserverPath){$script:Et21NativeObserverPath=$savedNativeObserverPath.Value}else{Remove-Variable Et21NativeObserverPath -Scope Script -ErrorAction SilentlyContinue}
+        if($savedObserverEvidenceRoot){$script:Et21ObserverEvidenceRoot=$savedObserverEvidenceRoot.Value}else{Remove-Variable Et21ObserverEvidenceRoot -Scope Script -ErrorAction SilentlyContinue}
+        if($savedObserverSequence){$script:Et21ObserverSequence=$savedObserverSequence.Value}else{Remove-Variable Et21ObserverSequence -Scope Script -ErrorAction SilentlyContinue}
+    }
 }
 
 Assert-ET21Test 'native observer diagnostics retain requested PID, expected creation, access rights, stage, and error fields' {
     $source=[IO.File]::ReadAllText((Join-Path $script:Et21RepoRoot 'tools\et21-windows-native-observer.c'))
-    foreach($literal in @('OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE, FALSE, pid)','"pid":%lu','"expected_creation_ticks":"%llu"','"operation":"OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION|SYNCHRONIZE)"','"generation":null','"win32_error":%lu','"stage":"OpenProcess"')) { if(-not $source.Contains($literal)){throw "Native diagnostic field missing: $literal"} }
+    $normalized=$source -replace '\s+',' '
+    foreach($literal in @('OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE, FALSE, pid)','{\"pid\":%lu','{\"expected_creation_ticks\":\"%llu\"','\"operation\":\"OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION|SYNCHRONIZE)\"','\"generation\":null','\"win32_error\":%lu','\"stage\":\"OpenProcess\"')) { if(-not $normalized.Contains($literal)){throw "Native diagnostic field missing: $literal"} }
 }
 
 Assert-ET21Test 'preflight source orders managed ADB inventory before doctor and binds both to managed identity' {
