@@ -51,6 +51,33 @@ Assert-ET21Test 'archive traversal refused' { Assert-ET21Throws { Test-ET21Archi
     Assert-ET21Test 'archive case alias refused' { Assert-ET21Throws { Test-ET21ArchiveEntries @('emutrim.exe','LICENSE','README.md','third_party_notices.md') } 'exactly' }
 
 $temp = Join-Path ([IO.Path]::GetTempPath()) "et21-synthetic-$([guid]::NewGuid().ToString('N'))"
+
+Assert-ET21Test 'native observer rejects OpenProcess access denied even when the historical Job is absent' {
+    $savedInvoker=(Get-Item Function:\Invoke-ET21Native).ScriptBlock
+    try {
+        Set-Item Function:\Invoke-ET21Native -Value { param($file,$arguments,$log,$timeout) [pscustomobject]@{ExitCode=0;Output='{"ok":false,"stage":"OpenProcess","operation":"OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION|SYNCHRONIZE)","pid":24912,"expected_creation_ticks":"134358520129062354","generation":null,"win32_error":5}';Error=''} }
+        $script:Et21NativeObserverPath='synthetic-observer.exe';$script:Et21ObserverEvidenceRoot=$script:Et21RepoRoot;$script:Et21ObserverSequence=0
+        Assert-ET21Throws { Invoke-ET21NativeObserver @('process','24912','134358520129062354') } 'OpenProcess.*Win32 5'
+    } finally { Set-Item Function:\Invoke-ET21Native -Value $savedInvoker }
+}
+
+Assert-ET21Test 'native observer diagnostics retain requested PID, expected creation, access rights, stage, and error fields' {
+    $source=[IO.File]::ReadAllText((Join-Path $script:Et21RepoRoot 'tools\et21-windows-native-observer.c'))
+    foreach($literal in @('OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE, FALSE, pid)','"pid":%lu','"expected_creation_ticks":"%llu"','"operation":"OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION|SYNCHRONIZE)"','"generation":null','"win32_error":%lu','"stage":"OpenProcess"')) { if(-not $source.Contains($literal)){throw "Native diagnostic field missing: $literal"} }
+}
+
+Assert-ET21Test 'preflight source orders managed ADB inventory before doctor and binds both to managed identity' {
+    $source=[IO.File]::ReadAllText((Join-Path $script:Et21RepoRoot 'tools\et21-windows-packaged-acceptance.ps1'))
+    $start=$source.IndexOf('function Get-ET21PreflightObservation')
+    $end=$source.IndexOf('function Invoke-ET21Preflight', $start)
+    if($start -lt 0 -or $end -le $start){throw 'Preflight function source was not found.'}
+    $body=$source.Substring($start,$end-$start)
+    $adbPath=$body.IndexOf('$adb = Join-Path $sdk ''platform-tools\adb.exe''')
+    $adbInventory=$body.IndexOf("@('devices','-l')")
+    $doctor=$body.IndexOf('Get-ET21ManagedAvdAcceptanceEvidence')
+    if($adbPath -lt 0 -or $adbInventory -lt $adbPath -or $doctor -le $adbInventory){throw 'Preflight does not prove managed ADB inventory before doctor evaluation.'}
+    if($body.IndexOf('$adbInventoryResult = Invoke-ET21Native $adb') -lt 0){throw 'Managed ADB inventory is not invoked through the managed executable path.'}
+}
     $sdkRoot=Join-Path $temp 'sdk';$imageRoot=Join-Path $sdkRoot 'system-images\android-37\google_apis\x86_64';[IO.Directory]::CreateDirectory($imageRoot)|Out-Null;[IO.File]::WriteAllText((Join-Path $imageRoot 'source.properties'),"Pkg.Revision=1`nAndroidVersion.ApiLevel=37`nSystemImage.Abi=x86_64`nSystemImage.TagId=google_apis`n")
     Assert-ET21Test 'image SDK-relative and prefixed slash forms resolve' {foreach($v in @('system-images\android-37\google_apis\x86_64','system-images/android-37/google_apis/x86_64','android-37/google_apis/x86_64')){if((Resolve-ET21ManagedSystemImage $sdkRoot $v).path -ine $imageRoot){throw 'resolution failed'}}}
     Assert-ET21Test 'missing, traversal and outside system image paths block' {Assert-ET21Throws {Resolve-ET21ManagedSystemImage $sdkRoot 'missing\x86_64'} 'missing';Assert-ET21Throws {Resolve-ET21ManagedSystemImage $sdkRoot '..\outside'} 'traversal';Assert-ET21Throws {Resolve-ET21ManagedSystemImage $sdkRoot (Join-Path $temp 'outside')} 'outside'}
