@@ -12,8 +12,27 @@ function New-ET21SyntheticCommandRunner([string] $Fault, [string] $PackageVersio
         elseif ($arguments[0] -ceq '-version') { $output='Android Emulator 37.2.12.0 build 16428233' }
         elseif ($arguments[0] -ceq '-accel-check') { $output="accel:`r`n0`r`nWHPX(10.0.26200) is installed and usable.`r`naccel`r`n" }
         elseif ($arguments[0] -ceq 'version') { $output='Android Debug Bridge version 1.0.41' }
-        elseif ($arguments[0] -ceq 'devices') { if($arguments -contains '--json'){$output=$global:Et21SyntheticInventoryJson}else{$output='List of devices attached'} }
-        elseif ($arguments[0] -ceq 'doctor') { $output=@{ok=$true;data=@{failures=0;checks=@(@{name='avd_config';status='ok'},@{name='system_image';status='ok';message=('system image: '+$global:Et21SyntheticImageRoot)},@{name='image';status='ok';message='image: API 37 / ABI x86_64 / tag google_apis / pages not tagged 16 KB'},@{name='ram';status='ok';message='RAM: 4096 MB compatible'})}} | ConvertTo-Json -Compress -Depth 6 }
+        elseif ($arguments[0] -ceq 'devices') {
+            if($arguments -contains '--json'){$output=$global:Et21SyntheticInventoryJson}
+            else {
+                if($Fault -eq 'adb-exception' -or $Fault -eq 'adb-timeout'){throw "synthetic ADB $Fault"}
+                if($Fault -eq 'adb-malformed'){$output='unexpected inventory'}
+                elseif($Fault -eq 'adb-row'){$output="List of devices attached`r`nemulator-5574 device product:sdk_gphone"}
+                else{$output='List of devices attached'}
+                if($Fault -eq 'adb-failure'){$exit=9}
+            }
+        }
+        elseif ($arguments[0] -ceq 'doctor') {
+            if($Fault -eq 'doctor-10061'){$exit=10061;$output='connect failed (10061)'}
+            elseif($Fault -eq 'doctor-malformed'){$output='{not-json'}
+            else {
+                $checks=@(@{name='avd_config';status='ok'},@{name='system_image';status='ok';message=('system image: '+$global:Et21SyntheticImageRoot)},@{name='image';status='ok';message='image: API 37 / ABI x86_64 / tag google_apis / pages not tagged 16 KB'},@{name='ram';status='ok';message='RAM: 4096 MB compatible'})
+                if($Fault -eq 'doctor-missing-check'){$checks=@($checks|Where-Object name -ne 'ram')}
+                if($Fault -eq 'doctor-check-failure'){$checks[1].status='failed'}
+                $failures=if($Fault -eq 'doctor-failure-count'){1}else{0}
+                $output=@{ok=$true;data=@{failures=$failures;checks=$checks}} | ConvertTo-Json -Compress -Depth 6
+            }
+        }
         elseif ($arguments[0] -ceq 'start' -and $Fault -ceq 'start-timeout') { throw 'Command timed out; synthetic unresolved child identity preserved.' }
         elseif ($arguments[0] -ceq 'start' -and $Fault -ceq 'start-failure') { $exit=7; $output='synthetic start failure' }
         elseif ($arguments[0] -ceq 'status') { $output=@{ok=($Fault -cne 'status-failure');data=@{serial='emulator-5574';identity='emulator';boot_complete=$true}} | ConvertTo-Json -Compress; if($Fault -ceq 'status-failure'){$exit=9} }
@@ -362,6 +381,42 @@ try {
     $syntheticPreflight=$script:Et21SyntheticPreflight; $syntheticRuntime=$script:Et21SyntheticRuntime; $syntheticNegative=$script:Et21SyntheticNegativeControl; $syntheticPostflight=$script:Et21SyntheticPostflight
     $global:Et21SyntheticPreflight=$syntheticPreflight; $global:Et21SyntheticRuntime=$syntheticRuntime; $global:Et21SyntheticNegativeControl=$syntheticNegative; $global:Et21SyntheticPostflight=$syntheticPostflight
     $global:Et21TestRuntimeObserver = { param($phase,$context) switch($phase){'prestart'{$global:Et21SyntheticPreflight};'started'{$global:Et21SyntheticRuntime};'negative-control'{$global:Et21SyntheticNegativeControl};'poststop'{$global:Et21SyntheticPostflight};default{throw "unexpected observer phase: $phase"}} }
+
+    foreach($fault in @('adb-failure','adb-malformed','adb-row','adb-exception','adb-timeout','doctor-10061','doctor-malformed','doctor-missing-check','doctor-check-failure','doctor-failure-count')) {
+        Assert-ET21Test "CONTROL ADB/doctor fails closed on $fault" {
+            $oldRunner=$script:Et21CommandRunner
+            try {
+                $script:Et21CommandRunner=New-ET21SyntheticCommandRunner $fault
+                $parent=Join-Path $temp "evidence-order-$fault";[IO.Directory]::CreateDirectory($parent)|Out-Null
+                $report=Test-ET21AcceptanceControlFlow $plan $auth $packageZip "$packageZip.sha256" $exeHash $parent
+                if($report.result -ne 'CONTROL_RUNTIME_BLOCKED_BEFORE_LAUNCH' -or $report.emulator_launches -ne 0){throw "Fault $fault was accepted: result=$($report.result), launches=$($report.emulator_launches), errors=$($report.errors -join '; ')"}
+            } finally { $script:Et21CommandRunner=$oldRunner }
+        }
+    }
+    Assert-ET21Test 'CONTROL managed ADB identity, inventory ordering, and valid empty inventory are proven' {
+        $calls=[Collections.Generic.List[object]]::new();$oldRunner=$script:Et21CommandRunner
+        try {
+            $base=New-ET21SyntheticCommandRunner ''
+            $script:Et21CommandRunner={param($file,$arguments,$log,$timeout,$environment,$lifecycle)$calls.Add([pscustomobject]@{file=$file;arguments=@($arguments);environment=$environment});& $base $file $arguments $log $timeout $environment $lifecycle}.GetNewClosure()
+            $parent=Join-Path $temp 'evidence-adb-order';[IO.Directory]::CreateDirectory($parent)|Out-Null
+            $report=Test-ET21AcceptanceControlFlow $plan $auth $packageZip "$packageZip.sha256" $exeHash $parent
+            $adbCalls=@($report.scenario.commands|Where-Object {$_.executable -like '*platform-tools*adb.exe'})
+            if($report.result -ne 'ET21_SYNTHETIC_EXECUTOR_PASS' -or $adbCalls.Count -ne 2 -or -not (@($adbCalls|Where-Object {$_.arguments -join ' ' -ceq 'version'})) -or -not (@($adbCalls|Where-Object {$_.arguments -join ' ' -ceq 'devices -l'}))){throw 'Managed ADB identity or invocation evidence was incomplete.'}
+            $doctorIndex=@($report.scenario.commands|ForEach-Object {$_.arguments -join ' '}|Select-String -Pattern '^doctor ' | Select-Object -First 1).LineNumber
+            $devicesIndex=@($report.scenario.commands|ForEach-Object {$_.arguments -join ' '}|Select-String -Pattern '^devices -l$' | Select-Object -First 1).LineNumber
+            if($devicesIndex -ge $doctorIndex){throw "ADB inventory did not precede doctor: devices=$devicesIndex doctor=$doctorIndex"}
+        } finally { $script:Et21CommandRunner=$oldRunner }
+    }
+    Assert-ET21Test 'CONTROL successful inventory does not override failed port readiness' {
+        $old=$global:Et21TestRuntimeObserver;$oldRunner=$script:Et21CommandRunner
+        try {
+            $script:Et21CommandRunner=New-ET21SyntheticCommandRunner ''
+            $global:Et21TestRuntimeObserver={param($phase,$context) if($phase -ceq 'prestart'){$x=$global:Et21SyntheticPreflight|Select-Object *;$x.ready=$false;$x.blockers=@('synthetic port readiness failed');$x}else{switch($phase){'started'{$global:Et21SyntheticRuntime};'negative-control'{$global:Et21SyntheticNegativeControl};'poststop'{$global:Et21SyntheticPostflight}}}}
+            $parent=Join-Path $temp 'evidence-port-readiness';[IO.Directory]::CreateDirectory($parent)|Out-Null
+            $report=Test-ET21AcceptanceControlFlow $plan $auth $packageZip "$packageZip.sha256" $exeHash $parent
+            if($report.result -ne 'CONTROL_RUNTIME_BLOCKED_BEFORE_LAUNCH' -or $report.emulator_launches -ne 0){throw "Failed port readiness was overridden by successful inventory: result=$($report.result), launches=$($report.emulator_launches), errors=$($report.errors -join '; ')"}
+        } finally {$global:Et21TestRuntimeObserver=$old;$script:Et21CommandRunner=$oldRunner}
+    }
     Assert-ET21Test 'full CONTROL executor rejects package substitution before commands' {
         $report=Test-ET21AcceptanceControlFlow $plan $auth $packageZip "$packageZip.sha256" ('0'*64) (Join-Path $temp 'evidence-substitution')
         if($report.emulator_launches -ne 0 -or $report.result -ne 'CONTROL_RUNTIME_BLOCKED_BEFORE_LAUNCH'){throw 'Substituted package entered executor.'}
