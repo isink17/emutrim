@@ -390,8 +390,10 @@ function Get-ET21ExactActiveControlOwnership {
     $inventoryResult=& $CommandRunner $Executable @('devices','--json') (Join-Path $EvidenceRoot 'cleanup-ownership-inventory.json') 30 @{EMUTRIM_HOME=$ManagedRoot} $false
     if ($inventoryResult.ExitCode -ne 0) { throw 'Production inventory could not authenticate failure cleanup ownership.' }
     $inventory=$inventoryResult.Output | ConvertFrom-Json -ErrorAction Stop
-    $matches=@($inventory.data.reservations | Where-Object { [int]$_.console_port -eq $port -and [int]$_.adb_port -eq ($port + 1) -and $_.state -ceq 'verified-active' -and $_.locked -eq $true -and $_.avd_name -ceq [string]$Authority.expected_avd_name -and (Get-ET21CanonicalPath ([string]$_.avd_path)) -ieq (Get-ET21CanonicalPath ([string]$Authority.expected_avd_path)) })
+    $matches=@($inventory.data.reservations | Where-Object { [int]$_.console_port -eq $port -and [int]$_.adb_port -eq ($port + 1) -and $_.state -ceq 'verified-active' -and $_.avd_name -ceq [string]$Authority.expected_avd_name -and (Get-ET21CanonicalPath ([string]$_.avd_path)) -ieq (Get-ET21CanonicalPath ([string]$Authority.expected_avd_path)) })
     if ($inventory.ok -ne $true -or $inventory.data.reservation_error -or $matches.Count -ne 1) { throw 'Production observer did not authenticate exact active selected-pair ownership.' }
+    $lock = Get-ET21NativePairLockObservation (Join-Path $snapshot.root $recordName)
+    if (-not (Test-ET21PairLockState $lock $false)) { throw 'Selected-pair lock observation did not prove the transient acquisition lock was released.' }
     return [ordered]@{verified=$true;record=$snapshot.files[$recordName];process=$process;job=$job;production_inventory=$inventory}
 }
 
@@ -511,7 +513,7 @@ function Get-ET21ControlRuntimeObservation {
             $inventory = $deviceResult.Output | ConvertFrom-Json -ErrorAction Stop
             if ($inventory.ok -ne $true -or $inventory.data.reservation_error -or @($inventory.data.targets | Where-Object { $_.serial -ceq "emulator-$port" -and $_.identity -ceq 'emulator' }).Count -ne 1) { throw 'Production inventory does not prove the exact selected emulator target.' }
             if (@($inventory.data.reservations | Where-Object { [int]$_.console_port -eq $port -and [int]$_.adb_port -eq ($port + 1) -and $_.state -ceq 'verified-active' -and $_.avd_name -ceq [string]$Context.authority.expected_avd_name -and (Get-ET21CanonicalPath ([string]$_.avd_path)) -ieq (Get-ET21CanonicalPath ([string]$Context.authority.expected_avd_path)) }).Count -ne 1) { throw 'Production reservation observer does not prove the exact active selected AVD pair.' }
-            if (-not (Test-ET21PairLockState $lock $true)) { throw 'Native selected-pair lock observation did not prove the active pair is held.' }
+            if (-not (Test-ET21PairLockState $lock $false)) { throw 'Native selected-pair lock observation did not prove the transient acquisition lock was released.' }
             $memberList = Get-ET21NativeJobProcesses ([string]$job.generation)
             if (-not $memberList.ok -or [string]$memberList.generation -cne [string]$job.generation -or [uint32]$memberList.active_processes -ne [uint32]$process.active_processes) { throw 'Could not enumerate a stable complete selected Job process list.' }
             $memberPids = @($memberList.process_ids | ForEach-Object { [uint32]$_ })
