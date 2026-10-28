@@ -367,6 +367,79 @@ try {
         $result=& $runner $env:ComSpec @('/d','/c','echo %ET21_SYNTHETIC_RUNNER_TOKEN%') $log 10 $environment $false
         if($result.ExitCode -ne 0 -or $result.Output.Trim() -cne 'bound'){throw "Native runner argument binding failed: exit=$($result.ExitCode), output='$($result.Output)'"}
     }
+    Assert-ET21Test 'native runner resolves in child PowerShell script scope' {
+        $source = [IO.File]::ReadAllText((Join-Path $script:Et21RepoRoot 'tools\et21-windows-packaged-acceptance.ps1'))
+        $entry = "if (`$MyInvocation.InvocationName -ne '.') { Invoke-ET21Main }"
+        if (-not $source.Contains($entry)) { throw 'Acceptance entrypoint changed.' }
+        $probe = @'
+$ErrorActionPreference = 'Stop'
+$runner = New-ET21NativeCommandRunner
+$log = Join-Path $PSScriptRoot 'scope-native.log'
+$trace = [Collections.Generic.List[object]]::new()
+$envBefore = $env:ET21_SCOPE_TOKEN
+$result = Invoke-ET21RecordedCommand $trace $runner $env:ComSpec @('/d','/c','echo %ET21_SCOPE_TOKEN%') $log 12 @{ET21_SCOPE_TOKEN='child-only'} $true
+if ($result.ExitCode -ne 0 -or $result.Output.Trim() -cne 'child-only' -or $env:ET21_SCOPE_TOKEN -cne $envBefore) { throw 'Native invocation or environment scope mismatch.' }
+if ($trace.Count -ne 1 -or $trace[0].timeout_seconds -ne 12 -or $trace[0].lifecycle -ne $true -or $trace[0].arguments[2] -cne 'echo %ET21_SCOPE_TOKEN%' -or -not (Test-Path -LiteralPath $log)) { throw 'Recorded command evidence mismatch.' }
+function Get-ET21ControlRuntimeObservation { param($phase,$context) return "$phase-$($context.marker)" }
+$observer = New-ET21RuntimeObserver
+if ((& $observer 'started' @{marker='observed'}) -cne 'started-observed') { throw 'Started observer callback mismatch.' }
+if ((& $observer 'poststop' @{marker='observed'}) -cne 'poststop-observed') { throw 'Poststop observer callback mismatch.' }
+$cleanupRoot = Join-Path $PSScriptRoot 'scope-cleanup'
+[IO.Directory]::CreateDirectory($cleanupRoot) | Out-Null
+$cleanup = New-ET21TimeoutCleanupHandler 'C:\synthetic\emutrim.exe' $PSScriptRoot $cleanupRoot $runner $null
+$savedHandler = $script:Et21TimeoutHandler
+try {
+    function Get-ET21NativeProcessObservation { param($processId,$generation,$ticks) throw 'observer must not run for unauthorized timeout' }
+    $timedOut = [pscustomobject]@{primary_error='timeout';pid=41;creation_ticks=900;lifecycle=$false;arguments=@()}
+    $cleanupResult = & $cleanup $timedOut
+    if ($cleanupResult -cne 'cleanup_authority_unavailable') { throw "Non-lifecycle timeout was not refused: $cleanupResult" }
+    $cleanupEvidence = Get-Content -Raw -LiteralPath (Join-Path $cleanupRoot 'timed-out-start-cleanup.json') | ConvertFrom-Json
+    if ($cleanupEvidence.authenticated_stop -ne $null -or $cleanupEvidence.result -cne 'unresolved' -or $cleanupEvidence.cleanup_error) { throw 'Unauthorized timeout cleanup proof was incomplete.' }
+    if ($script:Et21TimeoutHandler -ne $savedHandler) { throw 'Timeout handler was not restored after unauthorized cleanup.' }
+} finally { Remove-Item Function:\Get-ET21NativeProcessObservation -ErrorAction SilentlyContinue }
+$wrongArgsRoot = Join-Path $PSScriptRoot 'scope-wrong-arguments-cleanup'
+[IO.Directory]::CreateDirectory($wrongArgsRoot) | Out-Null
+$wrongArgsCleanup = New-ET21TimeoutCleanupHandler 'C:\synthetic\emutrim.exe' $PSScriptRoot $wrongArgsRoot $runner $null
+$wrongArgsResult = & $wrongArgsCleanup ([pscustomobject]@{primary_error='timeout';pid=42;creation_ticks=901;lifecycle=$true;arguments=@('start','WrongAvd')})
+$wrongArgsEvidence = Get-Content -Raw -LiteralPath (Join-Path $wrongArgsRoot 'timed-out-start-cleanup.json') | ConvertFrom-Json
+if ($wrongArgsResult -cne 'cleanup_authority_unavailable' -or $wrongArgsEvidence.cleanup_error -or $wrongArgsEvidence.authenticated_stop -ne $null) { throw "Wrong-argument timeout was not refused: $wrongArgsResult" }
+$missingArgsRoot = Join-Path $PSScriptRoot 'scope-missing-arguments-cleanup'
+[IO.Directory]::CreateDirectory($missingArgsRoot) | Out-Null
+$missingArgsCleanup = New-ET21TimeoutCleanupHandler 'C:\synthetic\emutrim.exe' $PSScriptRoot $missingArgsRoot $runner $null
+$missingArgsResult = & $missingArgsCleanup ([pscustomobject]@{primary_error='timeout';pid=45;creation_ticks=904;lifecycle=$true;arguments=@('start')})
+$missingArgsEvidence = Get-Content -Raw -LiteralPath (Join-Path $missingArgsRoot 'timed-out-start-cleanup.json') | ConvertFrom-Json
+if ($missingArgsResult -cne 'cleanup_authority_unavailable' -or $missingArgsEvidence.cleanup_error -or $missingArgsEvidence.authenticated_stop -ne $null) { throw "Missing-argument timeout was not refused: $missingArgsResult" }
+$nonStartRoot = Join-Path $PSScriptRoot 'scope-non-start-cleanup'
+[IO.Directory]::CreateDirectory($nonStartRoot) | Out-Null
+$nonStartCleanup = New-ET21TimeoutCleanupHandler 'C:\synthetic\emutrim.exe' $PSScriptRoot $nonStartRoot $runner $null
+$nonStartResult = & $nonStartCleanup ([pscustomobject]@{primary_error='timeout';pid=46;creation_ticks=905;lifecycle=$true;arguments=@('status','ControlAvd')})
+$nonStartEvidence = Get-Content -Raw -LiteralPath (Join-Path $nonStartRoot 'timed-out-start-cleanup.json') | ConvertFrom-Json
+if ($nonStartResult -cne 'cleanup_authority_unavailable' -or $nonStartEvidence.cleanup_error -or $nonStartEvidence.authenticated_stop -ne $null) { throw "Non-start timeout was not refused: $nonStartResult" }
+$recognizedRoot = Join-Path $PSScriptRoot 'scope-recognized-cleanup'
+[IO.Directory]::CreateDirectory($recognizedRoot) | Out-Null
+$observed = $null
+function Get-ET21NativeProcessObservation { param($processId,$generation,$ticks) $script:observed=[pscustomobject]@{pid=$processId;generation=$generation;ticks=$ticks}; return [pscustomobject]@{ok=$true;pid=$processId;creation_ticks=$ticks;state='running';job_member=$false} }
+$recognizedCleanup = New-ET21TimeoutCleanupHandler 'C:\synthetic\emutrim.exe' $PSScriptRoot $recognizedRoot $runner $null
+$recognizedResult = & $recognizedCleanup ([pscustomobject]@{primary_error='timeout';pid=43;creation_ticks=902;lifecycle=$true;arguments=@('start','ControlAvd')})
+$recognizedEvidence = Get-Content -Raw -LiteralPath (Join-Path $recognizedRoot 'timed-out-start-cleanup.json') | ConvertFrom-Json
+if ($recognizedResult -cne 'unresolved' -or $recognizedEvidence.cleanup_error -or $recognizedEvidence.authenticated_stop -ne $null -or $observed.pid -ne 43 -or $observed.ticks -ne 902 -or $script:Et21TimeoutHandler -ne $savedHandler) { throw 'Recognized unowned timeout cleanup did not preserve exact observer evidence.' }
+Remove-Item Function:\Get-ET21NativeProcessObservation -ErrorAction SilentlyContinue
+$resolutionRoot = Join-Path $PSScriptRoot 'scope-resolution-error-cleanup'
+[IO.Directory]::CreateDirectory($resolutionRoot) | Out-Null
+$resolutionCleanup = New-ET21TimeoutCleanupHandler 'C:\synthetic\emutrim.exe' $PSScriptRoot $resolutionRoot $runner $null
+$resolutionResult = & $resolutionCleanup ([pscustomobject]@{primary_error='timeout';pid=44;creation_ticks=903;lifecycle=$true;arguments=@('start','ControlAvd')})
+$resolutionEvidence = Get-Content -Raw -LiteralPath (Join-Path $resolutionRoot 'timed-out-start-cleanup.json') | ConvertFrom-Json
+if ($resolutionResult -cne 'unresolved' -or $resolutionEvidence.cleanup_error -notmatch 'Get-ET21NativeProcessObservation' -or $resolutionEvidence.authenticated_stop -ne $null) { throw 'Nested timeout-observer resolution error was not recorded.' }
+Write-Output 'SCRIPT_SCOPE_PASS'
+'@
+        $copy = Join-Path $temp 'scope-runner.ps1'
+        [IO.File]::WriteAllText($copy, $source.Replace($entry,$probe), [Text.UTF8Encoding]::new($false))
+        $wrapper = Join-Path $temp 'scope-wrapper.ps1'
+        [IO.File]::WriteAllText($wrapper, "& '$copy'", [Text.UTF8Encoding]::new($false))
+        $child = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
+        $output = & $child -NoProfile -NonInteractive -File $wrapper 2>&1
+        if ($LASTEXITCODE -ne 0 -or ($output -join "`n") -notmatch 'SCRIPT_SCOPE_PASS') { throw "Script-scope regression failed: $output" }
+    }
     $auth.baseline_identity.managed_sdk_path = $syntheticSdk
     $auth.baseline_identity.executable_path = Join-Path $syntheticSdk 'emulator\emulator.exe'
     $auth.baseline_identity.executable_sha256 = Get-ET21Hash $auth.baseline_identity.executable_path

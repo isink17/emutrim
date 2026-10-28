@@ -175,7 +175,19 @@ function Get-ET21CanonicalPath([string] $Path) {
 }
 
 function New-ET21NativeCommandRunner {
-    return { param($file,$commandArgs,$log,$timeout,$environment,$lifecycle) Invoke-ET21Native $file $commandArgs $log $timeout $null $environment -Lifecycle:$lifecycle }.GetNewClosure()
+    $nativeInvoker = ${function:Invoke-ET21Native}
+    return { param($file,$commandArgs,$log,$timeout,$environment,$lifecycle) & $nativeInvoker $file $commandArgs $log $timeout $null $environment -Lifecycle:$lifecycle }.GetNewClosure()
+}
+
+function New-ET21RuntimeObserver {
+    $runtimeObserver = ${function:Get-ET21ControlRuntimeObservation}
+    return { param($phase,$context) & $runtimeObserver $phase $context }.GetNewClosure()
+}
+
+function New-ET21TimeoutCleanupHandler {
+    param($Executable, $ManagedRoot, $EvidenceRoot, $CommandRunner, $Preflight)
+    $timeoutCleanup = ${function:Invoke-ET21AuthenticatedTimeoutCleanup}
+    return { param($timeoutEvidence) & $timeoutCleanup $timeoutEvidence $Executable $ManagedRoot $EvidenceRoot $CommandRunner $Preflight }.GetNewClosure()
 }
 
 function New-ET21EvidenceRoot {
@@ -400,7 +412,7 @@ function Get-ET21ExactActiveControlOwnership {
 function Invoke-ET21AuthenticatedTimeoutCleanup {
     param($TimedOut, [string] $Executable, [string] $ManagedRoot, [string] $EvidenceRoot, [scriptblock] $CommandRunner, $Preflight)
     $proof = [ordered]@{ primary_error=$TimedOut.primary_error; timed_out_pid=$TimedOut.pid; timed_out_creation_ticks=$TimedOut.creation_ticks; authenticated_stop=$null; process=$null; job=$null; adb_quiescent=$false; console_quiescent=$false; adb_port_quiescent=$false; unrelated_process_survived=$false; result='unresolved' }
-    if (-not $TimedOut.lifecycle -or $TimedOut.arguments.Count -lt 2 -or $TimedOut.arguments[0] -cne 'start' -or $TimedOut.arguments[1] -cne 'ControlAvd' -and $TimedOut.arguments[1] -cne $script:Et21AuthorizedAvdName) {
+    if ((-not $TimedOut.lifecycle) -or ($TimedOut.arguments.Count -lt 2) -or ($TimedOut.arguments[0] -cne 'start') -or (($TimedOut.arguments[1] -cne 'ControlAvd') -and ($TimedOut.arguments[1] -cne $script:Et21AuthorizedAvdName))) {
         Write-ET21CreateOnly (Join-Path $EvidenceRoot 'timed-out-start-cleanup.json') ($proof | ConvertTo-Json -Depth 12)
         return 'cleanup_authority_unavailable'
     }
@@ -1245,7 +1257,7 @@ function Invoke-ET21ControlScenario {
         $Before = $verifiedSnapshot
     }
     $script:Et21ScenarioHostChecks = [ordered]@{baseline_executable_path=$baselineExe;baseline_executable_sha256=$runtimeEmulatorHash;baseline_version=$baselineVersion.Output.Trim();baseline_version_exit_code=$baselineVersion.ExitCode;whpx_command=@($baselineExe,'-accel-check');whpx_exit_code=$accel.ExitCode;whpx_output=$accel.Output.Trim();managed_sdk_path=$managedSdk;managed_adb_path=$adb;managed_adb_sha256=(Get-ET21Hash $adb);managed_adb_version=$adbVersion.Output.Trim();managed_adb_version_exit_code=$adbVersion.ExitCode;adb_inventory=$adbInventory.Output;adb_inventory_exit_code=$adbInventory.ExitCode;avd_doctor=$doctorJson;selected_managed_avd=$selectedAvd;production_inventory_before=$inventoryEnvelope}
-    $observer = if ($observers) { $observers } elseif ($script:Et21TestMode) { { param($phase,$context) if($phase -eq 'prestart'){$script:Et21SyntheticPreflight}elseif($phase -eq 'started'){$script:Et21SyntheticRuntime}elseif($phase -eq 'negative-control'){$script:Et21SyntheticNegativeControl}else{$script:Et21SyntheticPostflight} }.GetNewClosure() } else { { param($phase,$context) Get-ET21ControlRuntimeObservation $phase $context }.GetNewClosure() }
+    $observer = if ($observers) { $observers } elseif ($script:Et21TestMode) { { param($phase,$context) if($phase -eq 'prestart'){$script:Et21SyntheticPreflight}elseif($phase -eq 'started'){$script:Et21SyntheticRuntime}elseif($phase -eq 'negative-control'){$script:Et21SyntheticNegativeControl}else{$script:Et21SyntheticPostflight} }.GetNewClosure() } else { New-ET21RuntimeObserver }
     $script:Et21ScenarioHostChecks = [ordered]@{baseline_executable_path=$baselineExe;baseline_executable_sha256=$runtimeEmulatorHash;baseline=$baseline;baseline_version=$baselineVersion.Output.Trim();baseline_version_exit_code=$baselineVersion.ExitCode;whpx_command=@($baselineExe,'-accel-check');whpx_exit_code=$accel.ExitCode;whpx_output=$accel.Output.Trim();managed_sdk_path=$managedSdk;managed_adb_path=$adb;managed_adb_sha256=(Get-ET21Hash $adb);managed_adb_version=$adbVersion.Output.Trim();managed_adb_version_exit_code=$adbVersion.ExitCode;adb_inventory=$adbInventory.Output;adb_inventory_exit_code=$adbInventory.ExitCode;avd_doctor=$doctorJson;avd_acceptance=$doctorEvidence;selected_managed_avd=$selectedAvd;production_inventory_before=$inventoryEnvelope}
     $pre = & $observer 'prestart' ([pscustomobject]@{authority=$Authority;before=$Before;baseline=$Auth.baseline_identity;adb=$adb;production_inventory=$inventoryEnvelope;managed_root=$ManagedRoot})
     $script:Et21ControlPreflight = $pre
@@ -1259,7 +1271,7 @@ function Invoke-ET21ControlScenario {
     $script:Et21LaunchInvoked = $true
     $script:Et21AuthorizedAvdName = [string]$Authority.expected_avd_name
     $script:Et21ControlAuthority = $Authority
-    $script:Et21TimeoutHandler = { param($timeout) Invoke-ET21AuthenticatedTimeoutCleanup $timeout $Executable $ManagedRoot $EvidenceRoot $commandRunner $pre }.GetNewClosure()
+    $script:Et21TimeoutHandler = New-ET21TimeoutCleanupHandler $Executable $ManagedRoot $EvidenceRoot $commandRunner $pre
     try { $start = & $commandRunner $Executable $startArgs (Join-Path $EvidenceRoot 'control-start.log') 900 @{ EMUTRIM_HOME=$ManagedRoot } $true }
     finally { $script:Et21TimeoutHandler = $null }
     if ($start.ExitCode -ne 0) { throw "Packaged CONTROL start failed with exit $($start.ExitCode)." }
@@ -1390,7 +1402,7 @@ function Invoke-ET21Acceptance {
                 $cleanup.exit_code=$cleanupCommand.ExitCode
                 if ($cleanupCommand.ExitCode -ne 0) { throw "Authenticated failure cleanup returned exit $($cleanupCommand.ExitCode)." }
                 if ($script:Et21ControlRuntime -and $script:Et21ControlPreflight) {
-                    $postObserver=if($global:Et21TestRuntimeObserver){$global:Et21TestRuntimeObserver}else{{param($phase,$context) Get-ET21ControlRuntimeObservation $phase $context}.GetNewClosure()}
+                    $postObserver=if($global:Et21TestRuntimeObserver){$global:Et21TestRuntimeObserver}else{New-ET21RuntimeObserver}
                     $cleanup.process_job_observation=& $postObserver 'poststop' ([pscustomobject]@{runtime=$script:Et21ControlRuntime;stop=$cleanupCommand;authority=$authority;before=$script:Et21AcceptanceInitialSnapshot;managed_root=$auth.managed_root;command_runner=$runner;preflight=$script:Et21ControlPreflight})
                 } else { $cleanup.process_job_observation=[ordered]@{state='unresolved';reason='Exact runtime process and Job identity was not established before the primary failure.'} }
             } catch { $cleanup.error=$_.Exception.Message; $cleanup.process_job_observation=[ordered]@{state='unresolved';reason=$cleanup.error} }
