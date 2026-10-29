@@ -60,16 +60,38 @@ Assert-ET21Test 'status rejects string boot_completed' { $x='{"ok":true,"data":{
 Assert-ET21Test 'status rejects wrong serial' { $x=$validStatus | Select-Object *;$x.data=$validStatus.data | Select-Object *;$x.data.serial='emulator-5576';Assert-ET21Throws { Assert-ET21ControlStatus $x 'emulator-5574' } 'exact booted' }
 Assert-ET21Test 'status rejects wrong identity' { $x=$validStatus | Select-Object *;$x.data=$validStatus.data | Select-Object *;$x.data.identity='device';Assert-ET21Throws { Assert-ET21ControlStatus $x 'emulator-5574' } 'exact booted' }
 Assert-ET21Test 'status rejects invalid response envelope' { $x='{"data":{"serial":"emulator-5574","identity":"emulator","boot_completed":true}}' | ConvertFrom-Json;Assert-ET21Throws { Assert-ET21ControlStatus $x 'emulator-5574' } 'envelope is invalid' }
+Assert-ET21Test 'fully qualified path syntax accepts drive, UNC and extended-length forms' {
+    foreach($path in @('C:\tools\emutrim.exe','\\server\share\emutrim.exe','\\?\C:\tools\emutrim.exe','\\?\UNC\server\share\emutrim.exe')) { if(-not (Test-ET21FullyQualifiedWindowsPath $path)){throw "Qualified Windows path rejected: $path"} }
+}
+Assert-ET21Test 'fully qualified path syntax rejects ordinary, drive-relative and root-relative forms' {
+    foreach($path in @($null,'','emutrim.exe','folder\emutrim.exe','C:emutrim.exe','\emutrim.exe','\\server')) { if(Test-ET21FullyQualifiedWindowsPath $path){throw "Non-qualified Windows path accepted: [$path]"} }
+}
 Assert-ET21Test 'poststop executable requires existing packaged emutrim.exe' {
     $root=Join-Path ([IO.Path]::GetTempPath()) ('et21-poststop-executable-'+[guid]::NewGuid().ToString('N'));[IO.Directory]::CreateDirectory($root)|Out-Null
     try {
         $exe=Join-Path $root 'emutrim.exe';[IO.File]::WriteAllText($exe,'synthetic packaged executable')
         if((Assert-ET21PostStopExecutable $exe) -cne $exe){throw 'Poststop executable path was changed.'}
+        Assert-ET21Throws { Assert-ET21PostStopExecutable $null } 'exact packaged'
         Assert-ET21Throws { Assert-ET21PostStopExecutable '' } 'exact packaged'
+        Assert-ET21Throws { Assert-ET21PostStopExecutable 'emutrim.exe' } 'exact packaged'
+        Assert-ET21Throws { Assert-ET21PostStopExecutable 'C:emutrim.exe' } 'exact packaged'
+        Assert-ET21Throws { Assert-ET21PostStopExecutable '\emutrim.exe' } 'exact packaged'
         Assert-ET21Throws { Assert-ET21PostStopExecutable (Join-Path $root 'missing.exe') } 'exact packaged'
         $wrong=Join-Path $root 'emulator.exe';[IO.File]::WriteAllText($wrong,'synthetic emulator executable')
         Assert-ET21Throws { Assert-ET21PostStopExecutable $wrong } 'exact packaged'
     } finally { Remove-Item -LiteralPath $root -Recurse -Force }
+}
+Assert-ET21Test 'synthetic start timeout preserves classification without issuing a serial stop' {
+    $root=Join-Path ([IO.Path]::GetTempPath()) ('et21-timeout-cleanup-'+[guid]::NewGuid().ToString('N'));[IO.Directory]::CreateDirectory($root)|Out-Null
+    $savedObserver=(Get-Item Function:\Get-ET21NativeProcessObservation).ScriptBlock;$savedHandler=$script:Et21TimeoutHandler;$calls=[Collections.Generic.List[object]]::new()
+    Set-Item Function:\Get-ET21NativeProcessObservation -Value { param($processId,$generation,$ticks) $calls.Add([pscustomobject]@{pid=$processId;generation=$generation;ticks=$ticks});[pscustomobject]@{ok=$true;pid=$processId;creation_ticks=$ticks;state='running';job_member=$false} }.GetNewClosure()
+    $runner={param($file,$arguments,$log,$timeout,$environment,$lifecycle)$calls.Add([pscustomobject]@{file=$file;arguments=@($arguments)});[pscustomobject]@{ExitCode=0;Output='';Error=''}}.GetNewClosure()
+    try {
+        $timeout=[pscustomobject]@{primary_error='command timed out';pid=410;creation_ticks=9100;lifecycle=$true;arguments=@('start','ControlAvd')}
+        $result=Invoke-ET21AuthenticatedTimeoutCleanup $timeout 'C:\synthetic\emutrim.exe' $root $root $runner $null
+        $proof=Get-Content -Raw -LiteralPath (Join-Path $root 'timed-out-start-cleanup.json') | ConvertFrom-Json
+        if($result -cne 'unresolved' -or $proof.result -cne 'unresolved' -or $proof.primary_error -cne 'command timed out' -or $proof.timed_out_pid -ne 410 -or [uint64]$proof.timed_out_creation_ticks -ne 9100 -or $null -ne $proof.authenticated_stop -or $calls.Count -ne 1 -or $calls[0].pid -ne 410 -or $calls[0].ticks -ne 9100){throw "Synthetic timeout classification or no-stop behavior changed: result=$result proof=$($proof|ConvertTo-Json -Compress -Depth 4) calls=$($calls.Count)"}
+    } finally { Set-Item Function:\Get-ET21NativeProcessObservation -Value $savedObserver;$script:Et21TimeoutHandler=$savedHandler;Remove-Item -LiteralPath $root -Recurse -Force }
 }
 
 Assert-ET21Test 'native pair-lock constants match Rust reservation contract' {
@@ -574,11 +596,13 @@ Write-Output 'SCRIPT_SCOPE_PASS'
 
     foreach($fault in @('start-failure','start-timeout','status-failure','stop-failure')) {
         Assert-ET21Test "full executor fails closed on $fault" {
-            $script:Et21CommandRunner=New-ET21SyntheticCommandRunner $fault
+            $baseRunner=New-ET21SyntheticCommandRunner $fault;$calls=[pscustomobject]@{stops=0};$script:Et21CommandRunner={param($file,$arguments,$log,$timeout,$environment,$lifecycle)if($arguments[0] -ceq 'stop'){$calls.stops++};& $baseRunner $file $arguments $log $timeout $environment $lifecycle}.GetNewClosure()
             $parent=Join-Path $temp "evidence-$fault"; [IO.Directory]::CreateDirectory($parent)|Out-Null
             $report=Test-ET21AcceptanceControlFlow $plan $auth $packageZip "$packageZip.sha256" $exeHash $parent
             if($report.result -ne 'ET21_SYNTHETIC_EXECUTOR_FAIL' -or $report.emulator_launches -ne 1){throw "Expected post-launch failure: $($report.result), $($report.errors -join '; ')"}
             if($fault -in @('status-failure','stop-failure') -and -not $report.failure_cleanup.attempted){throw 'Failure cleanup did not attempt authenticated stop after exact runtime identity was observed.'}
+            if($fault -eq 'start-failure' -and ($calls.stops -ne 0 -or $report.failure_cleanup.attempted)){throw 'Failure cleanup stopped a runtime without captured ownership.'}
+            if($fault -eq 'stop-failure' -and ($report.result -match '_PASS$' -or $report.failure_cleanup.process_job_observation.state -cne 'unresolved' -or -not $report.failure_cleanup.error)){throw 'Failed authenticated cleanup was not retained as unresolved.'}
         }
     }
     $script:Et21CommandRunner=New-ET21SyntheticCommandRunner ''
@@ -595,8 +619,16 @@ Write-Output 'SCRIPT_SCOPE_PASS'
     Assert-ET21Test 'started observer failure after owner identity triggers authenticated cleanup' {
         $old=$global:Et21TestRuntimeObserver;$oldRunner=$script:Et21CommandRunner;$baseRunner=New-ET21SyntheticCommandRunner '';$calls=[pscustomobject]@{stops=0};$global:Et21FailurePoststopContext=$null;$script:Et21CommandRunner={param($file,$arguments,$log,$timeout,$environment,$lifecycle)if($arguments[0] -ceq 'stop'){$calls.stops++};& $baseRunner $file $arguments $log $timeout $environment $lifecycle}.GetNewClosure()
         $global:Et21TestRuntimeObserver={param($phase,$context) switch($phase){'prestart'{$global:Et21SyntheticPreflight};'started'{$script:Et21ControlRuntime=$global:Et21SyntheticRuntime;throw 'synthetic topology observer failure'};'negative-control'{$global:Et21SyntheticNegativeControl};'poststop'{$global:Et21FailurePoststopContext=$context;$global:Et21SyntheticPostflight}}}
-        try{$parent=Join-Path $temp 'evidence-started-observer-failure';[IO.Directory]::CreateDirectory($parent)|Out-Null;$report=Test-ET21AcceptanceControlFlow $plan $auth $packageZip "$packageZip.sha256" $exeHash $parent;if($report.result -ne 'ET21_SYNTHETIC_EXECUTOR_FAIL' -or $report.emulator_launches -ne 1 -or -not $report.failure_cleanup.attempted -or $report.failure_cleanup.exit_code -ne 0 -or $calls.stops -ne 1){throw "Observer failure cleanup incomplete: result=$($report.result), cleanup=$($report.failure_cleanup | ConvertTo-Json -Compress -Depth 5), stopCount=$($calls.stops)"};$expectedExe=Join-Path $report.extraction_path 'emutrim.exe';if($global:Et21FailurePoststopContext.executable -cne $expectedExe){throw 'Failure cleanup poststop did not receive the exact packaged executable.'}}
+        try{$parent=Join-Path $temp 'evidence-started-observer-failure';[IO.Directory]::CreateDirectory($parent)|Out-Null;$report=Test-ET21AcceptanceControlFlow $plan $auth $packageZip "$packageZip.sha256" $exeHash $parent;if($report.result -ne 'ET21_SYNTHETIC_EXECUTOR_FAIL' -or $report.emulator_launches -ne 1 -or -not $report.failure_cleanup.attempted -or $report.failure_cleanup.exit_code -ne 0 -or $report.failure_cleanup.ownership.verified -ne $true -or -not $report.failure_cleanup.ownership.synthetic -or $calls.stops -ne 1){throw "Observer failure cleanup incomplete: result=$($report.result), cleanup=$($report.failure_cleanup | ConvertTo-Json -Compress -Depth 5), stopCount=$($calls.stops)"};$expectedExe=Join-Path $report.extraction_path 'emutrim.exe';if($global:Et21FailurePoststopContext.executable -cne $expectedExe){throw 'Failure cleanup poststop did not receive the exact packaged executable.'}}
         finally{$global:Et21TestRuntimeObserver=$old;$script:Et21CommandRunner=$oldRunner;$global:Et21FailurePoststopContext=$null}
+    }
+    Assert-ET21Test 'failure cleanup rejects invalid exact ownership before issuing stop' {
+        $oldObserver=$global:Et21TestRuntimeObserver;$oldRunner=$script:Et21CommandRunner;$oldTestMode=$script:Et21TestMode;$savedOwnership=(Get-Item Function:\Get-ET21ExactActiveControlOwnership).ScriptBlock;$baseRunner=New-ET21SyntheticCommandRunner '';$calls=[pscustomobject]@{stops=0;checks=0}
+        $script:Et21CommandRunner={param($file,$arguments,$log,$timeout,$environment,$lifecycle)if($arguments[0] -ceq 'stop'){$calls.stops++};& $baseRunner $file $arguments $log $timeout $environment $lifecycle}.GetNewClosure()
+        Set-Item Function:\Get-ET21ExactActiveControlOwnership -Value { param($executable,$managedRoot,$authority,$runtime,$runner,$evidenceRoot) $calls.checks++;[ordered]@{verified=$false;reason='synthetic exact-identity mismatch'} }.GetNewClosure()
+        $global:Et21TestRuntimeObserver={param($phase,$context) switch($phase){'prestart'{$global:Et21SyntheticPreflight};'started'{$script:Et21ControlRuntime=$global:Et21SyntheticRuntime;$script:Et21TestMode=$false;throw 'synthetic failure after exact runtime capture'};'negative-control'{$global:Et21SyntheticNegativeControl};'poststop'{$global:Et21SyntheticPostflight}}}
+        try{$parent=Join-Path $temp 'evidence-invalid-cleanup-ownership';[IO.Directory]::CreateDirectory($parent)|Out-Null;$report=Test-ET21AcceptanceControlFlow $plan $auth $packageZip "$packageZip.sha256" $exeHash $parent;if($report.result -match '_PASS$' -or $report.failure_cleanup.attempted -or $report.failure_cleanup.ownership.verified -ne $false -or $calls.checks -ne 1 -or $calls.stops -ne 0){throw "Invalid cleanup ownership was accepted: result=$($report.result), cleanup=$($report.failure_cleanup|ConvertTo-Json -Compress -Depth 5), calls=$($calls|ConvertTo-Json -Compress)"}}
+        finally{$global:Et21TestRuntimeObserver=$oldObserver;$script:Et21CommandRunner=$oldRunner;$script:Et21TestMode=$oldTestMode;Set-Item Function:\Get-ET21ExactActiveControlOwnership -Value $savedOwnership}
     }
     Assert-ET21Test 'full executor rejects unexpected nonselected reservation mutation' {
         $old=$script:Et21SnapshotProvider;$calls=[pscustomobject]@{count=0};$stableBefore=$before

@@ -184,8 +184,16 @@ function New-ET21RuntimeObserver {
     return { param($phase,$context) & $runtimeObserver $phase $context }.GetNewClosure()
 }
 
+function Test-ET21FullyQualifiedWindowsPath([string] $Path) {
+    if ([string]::IsNullOrWhiteSpace($Path)) { return $false }
+    $normalized = $Path.Replace('/', '\')
+    if ($normalized.StartsWith('\\?\UNC\', [StringComparison]::OrdinalIgnoreCase)) { $normalized = '\\' + $normalized.Substring(8) }
+    elseif ($normalized.StartsWith('\\?\', [StringComparison]::OrdinalIgnoreCase)) { $normalized = $normalized.Substring(4) }
+    return ($normalized -match '^(?:[A-Za-z]:\\|\\\\(?![.?]\\)[^\\]+\\[^\\]+\\)')
+}
+
 function Assert-ET21PostStopExecutable([string] $Executable) {
-    if ([string]::IsNullOrWhiteSpace($Executable) -or -not [IO.Path]::IsPathRooted($Executable) -or [IO.Path]::GetFileName($Executable) -cne 'emutrim.exe' -or -not (Test-Path -LiteralPath $Executable -PathType Leaf)) {
+    if (-not (Test-ET21FullyQualifiedWindowsPath $Executable) -or [IO.Path]::GetFileName($Executable) -cne 'emutrim.exe' -or -not (Test-Path -LiteralPath $Executable -PathType Leaf)) {
         throw 'Post-stop production inventory requires the exact packaged emutrim.exe path.'
     }
     return $Executable
