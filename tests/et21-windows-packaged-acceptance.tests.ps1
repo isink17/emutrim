@@ -35,7 +35,7 @@ function New-ET21SyntheticCommandRunner([string] $Fault, [string] $PackageVersio
         }
         elseif ($arguments[0] -ceq 'start' -and $Fault -ceq 'start-timeout') { throw 'Command timed out; synthetic unresolved child identity preserved.' }
         elseif ($arguments[0] -ceq 'start' -and $Fault -ceq 'start-failure') { $exit=7; $output='synthetic start failure' }
-        elseif ($arguments[0] -ceq 'status') { $output=@{ok=($Fault -cne 'status-failure');data=@{serial='emulator-5574';identity='emulator';boot_complete=$true}} | ConvertTo-Json -Compress; if($Fault -ceq 'status-failure'){$exit=9} }
+        elseif ($arguments[0] -ceq 'status') { $output=@{ok=($Fault -cne 'status-failure');data=@{serial='emulator-5574';identity='emulator';boot_completed=$true}} | ConvertTo-Json -Compress; if($Fault -ceq 'status-failure'){$exit=9} }
         elseif ($arguments[0] -ceq 'stop' -and $Fault -ceq 'stop-failure') { $exit=8; $output='synthetic stop failure' }
         else { $output='ok' }
         [pscustomobject]@{ExitCode=$exit;Output=$output;Error='';Pid=900;CreationTicks=1000;DurationMs=1}
@@ -49,6 +49,27 @@ function Assert-ET21Test([string] $Name, [scriptblock] $Body) {
 function Assert-ET21Throws([scriptblock] $Body, [string] $Expected) {
     try { & $Body } catch { if ($_.Exception.Message -match $Expected) { return }; throw }
     throw "Expected failure containing: $Expected"
+}
+
+$validStatus = '{"ok":true,"data":{"serial":"emulator-5574","identity":"emulator","boot_completed":true}}' | ConvertFrom-Json
+Assert-ET21Test 'status accepts canonical boot_completed Boolean true' { Assert-ET21ControlStatus $validStatus 'emulator-5574' }
+Assert-ET21Test 'status rejects boot_completed false' { $x=$validStatus | Select-Object *;$x.data=$validStatus.data | Select-Object *;$x.data.boot_completed=$false;Assert-ET21Throws { Assert-ET21ControlStatus $x 'emulator-5574' } 'exact booted' }
+Assert-ET21Test 'status rejects missing boot_completed' { $x='{"ok":true,"data":{"serial":"emulator-5574","identity":"emulator"}}' | ConvertFrom-Json;Assert-ET21Throws { Assert-ET21ControlStatus $x 'emulator-5574' } 'data is incomplete' }
+Assert-ET21Test 'status rejects null boot_completed' { $x='{"ok":true,"data":{"serial":"emulator-5574","identity":"emulator","boot_completed":null}}' | ConvertFrom-Json;Assert-ET21Throws { Assert-ET21ControlStatus $x 'emulator-5574' } 'exact booted' }
+Assert-ET21Test 'status rejects string boot_completed' { $x='{"ok":true,"data":{"serial":"emulator-5574","identity":"emulator","boot_completed":"true"}}' | ConvertFrom-Json;Assert-ET21Throws { Assert-ET21ControlStatus $x 'emulator-5574' } 'exact booted' }
+Assert-ET21Test 'status rejects wrong serial' { $x=$validStatus | Select-Object *;$x.data=$validStatus.data | Select-Object *;$x.data.serial='emulator-5576';Assert-ET21Throws { Assert-ET21ControlStatus $x 'emulator-5574' } 'exact booted' }
+Assert-ET21Test 'status rejects wrong identity' { $x=$validStatus | Select-Object *;$x.data=$validStatus.data | Select-Object *;$x.data.identity='device';Assert-ET21Throws { Assert-ET21ControlStatus $x 'emulator-5574' } 'exact booted' }
+Assert-ET21Test 'status rejects invalid response envelope' { $x='{"data":{"serial":"emulator-5574","identity":"emulator","boot_completed":true}}' | ConvertFrom-Json;Assert-ET21Throws { Assert-ET21ControlStatus $x 'emulator-5574' } 'envelope is invalid' }
+Assert-ET21Test 'poststop executable requires existing packaged emutrim.exe' {
+    $root=Join-Path ([IO.Path]::GetTempPath()) ('et21-poststop-executable-'+[guid]::NewGuid().ToString('N'));[IO.Directory]::CreateDirectory($root)|Out-Null
+    try {
+        $exe=Join-Path $root 'emutrim.exe';[IO.File]::WriteAllText($exe,'synthetic packaged executable')
+        if((Assert-ET21PostStopExecutable $exe) -cne $exe){throw 'Poststop executable path was changed.'}
+        Assert-ET21Throws { Assert-ET21PostStopExecutable '' } 'exact packaged'
+        Assert-ET21Throws { Assert-ET21PostStopExecutable (Join-Path $root 'missing.exe') } 'exact packaged'
+        $wrong=Join-Path $root 'emulator.exe';[IO.File]::WriteAllText($wrong,'synthetic emulator executable')
+        Assert-ET21Throws { Assert-ET21PostStopExecutable $wrong } 'exact packaged'
+    } finally { Remove-Item -LiteralPath $root -Recurse -Force }
 }
 
 Assert-ET21Test 'native pair-lock constants match Rust reservation contract' {
@@ -454,7 +475,8 @@ Write-Output 'SCRIPT_SCOPE_PASS'
     $script:Et21SyntheticPostflight = [pscustomobject]@{ready=$true;owned_processes_terminated=$true;job_active_processes=0;job_absent=$true;console_quiescent=$true;adb_quiescent=$true;ports_quiescent=$true;reservation_state='RETIRED';unrelated_process_survived=$true}
     $syntheticPreflight=$script:Et21SyntheticPreflight; $syntheticRuntime=$script:Et21SyntheticRuntime; $syntheticNegative=$script:Et21SyntheticNegativeControl; $syntheticPostflight=$script:Et21SyntheticPostflight
     $global:Et21SyntheticPreflight=$syntheticPreflight; $global:Et21SyntheticRuntime=$syntheticRuntime; $global:Et21SyntheticNegativeControl=$syntheticNegative; $global:Et21SyntheticPostflight=$syntheticPostflight
-    $global:Et21TestRuntimeObserver = { param($phase,$context) switch($phase){'prestart'{$global:Et21SyntheticPreflight};'started'{$global:Et21SyntheticRuntime};'negative-control'{$global:Et21SyntheticNegativeControl};'poststop'{$global:Et21SyntheticPostflight};default{throw "unexpected observer phase: $phase"}} }
+    $global:Et21SyntheticPoststopContexts = [Collections.Generic.List[object]]::new()
+    $global:Et21TestRuntimeObserver = { param($phase,$context) switch($phase){'prestart'{$global:Et21SyntheticPreflight};'started'{$global:Et21SyntheticRuntime};'negative-control'{$global:Et21SyntheticNegativeControl};'poststop'{$global:Et21SyntheticPoststopContexts.Add($context);$global:Et21SyntheticPostflight};default{throw "unexpected observer phase: $phase"}} }
 
     foreach($fault in @('adb-failure','adb-malformed','adb-row','adb-exception','adb-timeout','doctor-10061','doctor-malformed','doctor-missing-check','doctor-check-failure','doctor-failure-count')) {
         Assert-ET21Test "CONTROL ADB/doctor fails closed on $fault" {
@@ -496,9 +518,11 @@ Write-Output 'SCRIPT_SCOPE_PASS'
         if($report.emulator_launches -ne 0 -or $report.result -ne 'CONTROL_RUNTIME_BLOCKED_BEFORE_LAUNCH'){throw 'Substituted package entered executor.'}
     }
     Assert-ET21Test 'full CONTROL executor follows synthetic start/status/stop proof flow' {
+        $global:Et21SyntheticPoststopContexts.Clear()
         $evidenceParent=Join-Path $temp 'evidence-pass';[IO.Directory]::CreateDirectory($evidenceParent)|Out-Null
         $report=Test-ET21AcceptanceControlFlow $plan $auth $packageZip "$packageZip.sha256" $exeHash $evidenceParent
         $startEvidence=@($report.scenario.commands | Where-Object { $_.arguments -contains 'start' }); if($report.result -ne 'ET21_SYNTHETIC_EXECUTOR_PASS' -or $report.emulator_launches -ne 1 -or $report.scenario.commands.Count -lt 10 -or $startEvidence.Count -ne 1 -or @($startEvidence[0].arguments | Where-Object { $_ -like '--reservation-port=*' }).Count -ne 1 -or @($startEvidence[0].arguments | Where-Object { $_ -like '--reservation-sha256=*' }).Count -ne 1){throw "Synthetic executor incomplete or unbound start evidence: $($report.result) count=$($report.scenario.commands.Count) startCount=$($startEvidence.Count) errors=$($report.errors -join "; "); failure_location=$($report.failure_location)"}
+        $expectedExe=Join-Path $report.extraction_path 'emutrim.exe';if($global:Et21SyntheticPoststopContexts.Count -ne 1 -or $global:Et21SyntheticPoststopContexts[0].executable -cne $expectedExe){throw 'Normal poststop did not receive the exact packaged executable.'}
     }
     Assert-ET21Test 'active package version accepts exact 1.0.0' {
         $report=Test-ET21AcceptanceControlFlow $plan $auth $packageZip "$packageZip.sha256" $exeHash (Join-Path $temp 'evidence-version-1.0.0')
@@ -569,10 +593,10 @@ Write-Output 'SCRIPT_SCOPE_PASS'
         try{$parent=Join-Path $temp 'evidence-incomplete';[IO.Directory]::CreateDirectory($parent)|Out-Null;$report=Test-ET21AcceptanceControlFlow $plan $auth $packageZip "$packageZip.sha256" $exeHash $parent;if($report.result -ne 'ET21_SYNTHETIC_EXECUTOR_FAIL' -or $report.emulator_launches -ne 1){throw "Incomplete evidence result=$($report.result), errors=$($report.errors -join '; ')"}}finally{$global:Et21TestRuntimeObserver=$old}
     }
     Assert-ET21Test 'started observer failure after owner identity triggers authenticated cleanup' {
-        $old=$global:Et21TestRuntimeObserver;$oldRunner=$script:Et21CommandRunner;$baseRunner=New-ET21SyntheticCommandRunner '';$calls=[pscustomobject]@{stops=0};$script:Et21CommandRunner={param($file,$arguments,$log,$timeout,$environment,$lifecycle)if($arguments[0] -ceq 'stop'){$calls.stops++};& $baseRunner $file $arguments $log $timeout $environment $lifecycle}.GetNewClosure()
-        $global:Et21TestRuntimeObserver={param($phase,$context) switch($phase){'prestart'{$global:Et21SyntheticPreflight};'started'{$script:Et21ControlRuntime=$global:Et21SyntheticRuntime;throw 'synthetic topology observer failure'};'negative-control'{$global:Et21SyntheticNegativeControl};'poststop'{$global:Et21SyntheticPostflight}}}
-        try{$parent=Join-Path $temp 'evidence-started-observer-failure';[IO.Directory]::CreateDirectory($parent)|Out-Null;$report=Test-ET21AcceptanceControlFlow $plan $auth $packageZip "$packageZip.sha256" $exeHash $parent;if($report.result -ne 'ET21_SYNTHETIC_EXECUTOR_FAIL' -or $report.emulator_launches -ne 1 -or -not $report.failure_cleanup.attempted -or $report.failure_cleanup.exit_code -ne 0 -or $calls.stops -ne 1){throw "Observer failure cleanup incomplete: result=$($report.result), cleanup=$($report.failure_cleanup | ConvertTo-Json -Compress -Depth 5), stopCount=$($calls.stops)"}}
-        finally{$global:Et21TestRuntimeObserver=$old;$script:Et21CommandRunner=$oldRunner}
+        $old=$global:Et21TestRuntimeObserver;$oldRunner=$script:Et21CommandRunner;$baseRunner=New-ET21SyntheticCommandRunner '';$calls=[pscustomobject]@{stops=0};$global:Et21FailurePoststopContext=$null;$script:Et21CommandRunner={param($file,$arguments,$log,$timeout,$environment,$lifecycle)if($arguments[0] -ceq 'stop'){$calls.stops++};& $baseRunner $file $arguments $log $timeout $environment $lifecycle}.GetNewClosure()
+        $global:Et21TestRuntimeObserver={param($phase,$context) switch($phase){'prestart'{$global:Et21SyntheticPreflight};'started'{$script:Et21ControlRuntime=$global:Et21SyntheticRuntime;throw 'synthetic topology observer failure'};'negative-control'{$global:Et21SyntheticNegativeControl};'poststop'{$global:Et21FailurePoststopContext=$context;$global:Et21SyntheticPostflight}}}
+        try{$parent=Join-Path $temp 'evidence-started-observer-failure';[IO.Directory]::CreateDirectory($parent)|Out-Null;$report=Test-ET21AcceptanceControlFlow $plan $auth $packageZip "$packageZip.sha256" $exeHash $parent;if($report.result -ne 'ET21_SYNTHETIC_EXECUTOR_FAIL' -or $report.emulator_launches -ne 1 -or -not $report.failure_cleanup.attempted -or $report.failure_cleanup.exit_code -ne 0 -or $calls.stops -ne 1){throw "Observer failure cleanup incomplete: result=$($report.result), cleanup=$($report.failure_cleanup | ConvertTo-Json -Compress -Depth 5), stopCount=$($calls.stops)"};$expectedExe=Join-Path $report.extraction_path 'emutrim.exe';if($global:Et21FailurePoststopContext.executable -cne $expectedExe){throw 'Failure cleanup poststop did not receive the exact packaged executable.'}}
+        finally{$global:Et21TestRuntimeObserver=$old;$script:Et21CommandRunner=$oldRunner;$global:Et21FailurePoststopContext=$null}
     }
     Assert-ET21Test 'full executor rejects unexpected nonselected reservation mutation' {
         $old=$script:Et21SnapshotProvider;$calls=[pscustomobject]@{count=0};$stableBefore=$before

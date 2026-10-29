@@ -184,6 +184,27 @@ function New-ET21RuntimeObserver {
     return { param($phase,$context) & $runtimeObserver $phase $context }.GetNewClosure()
 }
 
+function Assert-ET21PostStopExecutable([string] $Executable) {
+    if ([string]::IsNullOrWhiteSpace($Executable) -or -not [IO.Path]::IsPathRooted($Executable) -or [IO.Path]::GetFileName($Executable) -cne 'emutrim.exe' -or -not (Test-Path -LiteralPath $Executable -PathType Leaf)) {
+        throw 'Post-stop production inventory requires the exact packaged emutrim.exe path.'
+    }
+    return $Executable
+}
+
+function Assert-ET21ControlStatus {
+    param($Response, [string] $ExpectedSerial)
+    if ($null -eq $Response -or $Response -isnot [Management.Automation.PSCustomObject] -or $null -eq $Response.PSObject.Properties['ok'] -or $Response.ok -isnot [bool] -or -not $Response.ok) {
+        throw 'Packaged status response envelope is invalid.'
+    }
+    $data = $Response.data
+    if ($null -eq $data -or $data -isnot [Management.Automation.PSCustomObject] -or $null -eq $data.PSObject.Properties['serial'] -or $null -eq $data.PSObject.Properties['identity'] -or $null -eq $data.PSObject.Properties['boot_completed']) {
+        throw 'Packaged status response data is incomplete.'
+    }
+    if ([string]$data.serial -cne $ExpectedSerial -or [string]$data.identity -cne 'emulator' -or $data.boot_completed -isnot [bool] -or -not $data.boot_completed) {
+        throw 'Packaged status did not report the exact booted CONTROL emulator.'
+    }
+}
+
 function New-ET21TimeoutCleanupHandler {
     param($Executable, $ManagedRoot, $EvidenceRoot, $CommandRunner, $Preflight)
     $timeoutCleanup = ${function:Invoke-ET21AuthenticatedTimeoutCleanup}
@@ -558,6 +579,7 @@ function Get-ET21ControlRuntimeObservation {
             return [ordered]@{match=($observation.job_member -eq $true); unrelated_process=$observation}
         }
         'poststop' {
+            [void](Assert-ET21PostStopExecutable ([string]$Context.executable))
             $snapshot = Get-ET21ReservationSnapshot $root
             Assert-ET21CompleteNamespaceSnapshot $snapshot
             if ($Context.before) { Assert-ET21ReservationUnchanged $Context.before $snapshot $recordName }
@@ -1283,15 +1305,15 @@ function Invoke-ET21ControlScenario {
     $status = & $commandRunner $Executable $statusArgs (Join-Path $EvidenceRoot 'control-status.json') 60 @{ EMUTRIM_HOME=$ManagedRoot } $false
     if ($status.ExitCode -ne 0) { throw "Packaged CONTROL status failed with exit $($status.ExitCode)." }
     $statusJson = $status.Output | ConvertFrom-Json -ErrorAction Stop
-    if ($status.ExitCode -ne 0 -or $statusJson.ok -ne $true -or $statusJson.data.serial -cne $selectedSerial -or $statusJson.data.identity -ne 'emulator' -or $statusJson.data.boot_complete -ne $true) { throw 'Packaged status did not report the exact booted CONTROL emulator.' }
-    $runtime.boot_complete = $statusJson.data.boot_complete
+    Assert-ET21ControlStatus $statusJson $selectedSerial
+    $runtime.boot_complete = $statusJson.data.boot_completed
     $negative = & $observer 'negative-control' ([pscustomobject]@{ runtime=$runtime; status=$statusJson; authority=$Authority })
     if ($negative.match -ne $false) { throw 'CONTROL negative control was not distinguished from selected ownership.' }
     $stopStarted = [DateTime]::UtcNow
     $stopArgs = @('stop',$selectedSerial)
     $stop = & $commandRunner $Executable $stopArgs (Join-Path $EvidenceRoot 'control-stop.log') 180 @{ EMUTRIM_HOME=$ManagedRoot } $true
     if ($stop.ExitCode -ne 0) { throw "Authenticated CONTROL stop failed with exit $($stop.ExitCode)." }
-    $post = & $observer 'poststop' ([pscustomobject]@{ runtime=$runtime; stop=$stop; authority=$Authority; before=$Before; managed_root=$ManagedRoot; command_runner=$commandRunner; preflight=$pre })
+    $post = & $observer 'poststop' ([pscustomobject]@{ runtime=$runtime; stop=$stop; authority=$Authority; before=$Before; managed_root=$ManagedRoot; executable=$Executable; command_runner=$commandRunner; preflight=$pre })
     if ($post.ready -ne $true -or $post.owned_processes_terminated -ne $true -or $post.job_active_processes -ne 0 -or (-not $post.job_absent -and $post.job_active_processes -ne 0) -or -not $post.console_quiescent -or -not $post.adb_quiescent -or -not $post.ports_quiescent -or $post.reservation_state -cne 'RETIRED' -or -not $post.unrelated_process_survived) { throw 'CONTROL stop cleanup or final RETIRED authority proof failed.' }
     $after = if ($script:Et21SnapshotProvider) { & $script:Et21SnapshotProvider } else { Get-ET21ReservationSnapshot (Join-Path (Get-ET21KnownFolderLocalAppData) 'EmuTrim\reservations-v1') }
     Assert-ET21CompleteNamespaceSnapshot $after
@@ -1403,7 +1425,7 @@ function Invoke-ET21Acceptance {
                 if ($cleanupCommand.ExitCode -ne 0) { throw "Authenticated failure cleanup returned exit $($cleanupCommand.ExitCode)." }
                 if ($script:Et21ControlRuntime -and $script:Et21ControlPreflight) {
                     $postObserver=if($global:Et21TestRuntimeObserver){$global:Et21TestRuntimeObserver}else{New-ET21RuntimeObserver}
-                    $cleanup.process_job_observation=& $postObserver 'poststop' ([pscustomobject]@{runtime=$script:Et21ControlRuntime;stop=$cleanupCommand;authority=$authority;before=$script:Et21AcceptanceInitialSnapshot;managed_root=$auth.managed_root;command_runner=$runner;preflight=$script:Et21ControlPreflight})
+                    $cleanup.process_job_observation=& $postObserver 'poststop' ([pscustomobject]@{runtime=$script:Et21ControlRuntime;stop=$cleanupCommand;authority=$authority;before=$script:Et21AcceptanceInitialSnapshot;managed_root=$auth.managed_root;executable=$exe;command_runner=$runner;preflight=$script:Et21ControlPreflight})
                 } else { $cleanup.process_job_observation=[ordered]@{state='unresolved';reason='Exact runtime process and Job identity was not established before the primary failure.'} }
             } catch { $cleanup.error=$_.Exception.Message; $cleanup.process_job_observation=[ordered]@{state='unresolved';reason=$cleanup.error} }
             $report.failure_cleanup=$cleanup
