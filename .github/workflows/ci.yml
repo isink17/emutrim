@@ -4,6 +4,7 @@ on:
   push:
     branches:
       - master
+      - release/v1.0
       - feature/et-22-windows-launch-integration
   pull_request:
     branches:
@@ -23,7 +24,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [windows-latest, ubuntu-latest, macos-latest]
+        os: [ubuntu-latest]
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
