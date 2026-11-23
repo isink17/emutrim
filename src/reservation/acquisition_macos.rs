@@ -216,6 +216,25 @@ fn identity(metadata: &Metadata) -> Inode {
     }
 }
 
+/// Darwin assigns st_dev at mount time, so a persisted device number goes stale across
+/// reboots. Persisted identity is the inode, bound to the live volume of the namespace root.
+fn namespace_volume(root: &Path, metadata: &Metadata) -> io::Result<u64> {
+    let parent = root
+        .parent()
+        .ok_or_else(|| invalid("namespace has no parent"))?;
+    if fs::symlink_metadata(parent)?.dev() != metadata.dev() {
+        return Err(invalid("reservation namespace is on a different volume"));
+    }
+    Ok(metadata.dev())
+}
+
+fn registered(persisted: Inode, device: u64) -> Inode {
+    Inode {
+        device,
+        inode: persisted.inode,
+    }
+}
+
 fn private_file(path: &Path, write: bool) -> io::Result<File> {
     let before = fs::symlink_metadata(path)?;
     if !before.is_file()
@@ -269,6 +288,7 @@ pub(crate) struct Namespace {
     root: PathBuf,
     manifest: Manifest,
     manifest_inode: Inode,
+    device: u64,
 }
 
 impl Namespace {
@@ -321,8 +341,9 @@ impl Namespace {
         let mut file = private_file(&manifest_path, false)?;
         let manifest: Manifest = serde_json::from_slice(&bounded_read(&mut file, 16 * 1024)?)
             .map_err(|_| invalid("incomplete or malformed namespace manifest"))?;
+        let device = namespace_volume(root, &metadata)?;
         if manifest.schema_version != 1
-            || manifest.root != identity(&metadata)
+            || registered(manifest.root, device) != identity(&metadata)
             || manifest.pairs.len() != CONSOLE_PORT_COUNT
         {
             return Err(invalid("namespace manifest identity mismatch"));
@@ -331,6 +352,7 @@ impl Namespace {
             root: root.into(),
             manifest,
             manifest_inode: identity(&file.metadata()?),
+            device,
         };
         namespace.check_namespace()?;
         Ok(namespace)
@@ -342,7 +364,7 @@ impl Namespace {
         if !metadata.is_dir()
             || metadata.uid() != uid()?
             || metadata.mode() & 0o7777 != 0o700
-            || identity(&metadata) != self.manifest.root
+            || identity(&metadata) != registered(self.manifest.root, self.device)
         {
             return Err(invalid("reservation namespace changed"));
         }
@@ -366,7 +388,10 @@ impl Namespace {
         self.check_namespace()?;
         let path = self.root.join(format!("{port}.lock"));
         let mut file = private_file(&path, true)?;
-        let inode = self.manifest.pairs[usize::from((port - FIRST_CONSOLE_PORT) / 2)];
+        let inode = registered(
+            self.manifest.pairs[usize::from((port - FIRST_CONSOLE_PORT) / 2)],
+            self.device,
+        );
         if identity(&file.metadata()?) != inode {
             return Err(invalid("registered lock inode changed"));
         }

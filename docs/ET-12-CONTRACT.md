@@ -194,7 +194,10 @@ as a runtime override.
 The implementation initializes the current master schema's persistent
 reservation records and a manifest registering each lock file's device/inode.
 It validates directory/file ownership, modes, ACLs and inode identity, rejects
-unsupported storage, and refuses incomplete or malformed initialization. Each
+unsupported storage, and refuses incomplete or malformed initialization. Darwin
+assigns `st_dev` at mount time, so the persisted device number goes stale after
+a reboot; registered identity is the persisted inode on the live volume of the
+namespace root, which must match its parent's volume. Each
 acquisition opens and locks the registered persistent lock inode before reading
 state or probing both loopback sockets. It never unlinks or replaces that inode.
 Socket probes close before Emulator could bind.

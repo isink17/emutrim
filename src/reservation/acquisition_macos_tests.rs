@@ -809,3 +809,42 @@ fn acl_grants_root_symlinks_and_missing_inodes_are_refused() {
     assert!(reopened.acquire(5554, fixture.avd()).is_err());
     assert!(!fixture.root.join("5554.lock").exists());
 }
+
+fn rewrite_manifest_devices(fixture: &Fixture, device: u64) {
+    let path = fixture.root.join("manifest.json");
+    let mut manifest: serde_json::Value =
+        serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    manifest["root"]["device"] = device.into();
+    for pair in manifest["pairs"].as_array_mut().unwrap() {
+        pair["device"] = device.into();
+    }
+    fs::write(&path, serde_json::to_vec(&manifest).unwrap()).unwrap();
+}
+
+#[test]
+fn device_number_from_previous_boot_keeps_namespace_usable_and_inodes_bound() {
+    use std::os::unix::fs::MetadataExt;
+    let _sockets = SOCKETS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let fixture = Fixture::new();
+    drop(fixture.open());
+    let live = fs::metadata(&fixture.root).unwrap().dev() as u64;
+    rewrite_manifest_devices(&fixture, live + 2);
+
+    let namespace = Namespace::open(&fixture.root).unwrap();
+    let inventory = crate::reservation::inspect_at(&fixture.root).unwrap();
+    assert_eq!(inventory.len(), 65);
+    assert!(inventory.iter().all(|item| item.record.is_some()));
+    drop(namespace.acquire(5554, fixture.avd()).unwrap());
+    assert_eq!(fixture.read(5554).state, State::Reserved);
+
+    let path = fixture.root.join("5556.lock");
+    let original = fs::read(&path).unwrap();
+    fs::rename(&path, fixture.root.join("old.lock")).unwrap();
+    fs::write(&path, &original).unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+    assert!(namespace.acquire(5556, fixture.avd()).is_err());
+    assert!(crate::reservation::inspect_at(&fixture.root).is_err());
+    assert_eq!(fs::read(&path).unwrap(), original);
+}
