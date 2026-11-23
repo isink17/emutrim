@@ -11,6 +11,8 @@ mod reservation;
 mod reservation_acquisition;
 mod reservation_schema;
 mod slim;
+#[cfg(test)]
+mod test_support;
 
 use adb::protocol::remaining_until;
 use adb::shell::{boot_completed, metadata, shell_v2, DeviceMetadata};

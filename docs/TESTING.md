@@ -15,7 +15,7 @@ Platform-only unit tests:
 - **Windows:** `platform::windows::tests`, `reservation_acquisition::windows::tests` (Job, `LockFileEx`, handle and process identity).
 - **Apple Silicon macOS:** `reservation/acquisition_macos_tests.rs` and the macOS observer tests.
 
-Test counts therefore differ by host. On 2026-11-23, macOS arm64 ran 260 unit tests and 4 CLI tests. Windows runs more because of its Job and lock tests.
+Test counts therefore differ by host. On 2026-11-23, macOS arm64 ran 264 unit tests and 4 CLI tests. Windows runs more because of its Job and lock tests.
 
 ## Status levels
 
