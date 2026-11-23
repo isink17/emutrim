@@ -320,7 +320,17 @@ fn persist_intent_then_spawn<T>(
     persist_intent: impl FnOnce() -> io::Result<()>,
     spawn: impl FnOnce() -> io::Result<T>,
 ) -> Result<T, IntentSpawnError> {
+    persist_intent_then_spawn_with_hook(persist_intent, spawn, || {})
+}
+
+#[cfg(any(test, windows, all(target_os = "macos", target_arch = "aarch64")))]
+fn persist_intent_then_spawn_with_hook<T>(
+    persist_intent: impl FnOnce() -> io::Result<()>,
+    spawn: impl FnOnce() -> io::Result<T>,
+    before_spawn: impl FnOnce(),
+) -> Result<T, IntentSpawnError> {
     persist_intent().map_err(IntentSpawnError::Intent)?;
+    before_spawn();
     spawn().map_err(IntentSpawnError::Spawn)
 }
 
@@ -330,7 +340,21 @@ pub(crate) fn run_reserved_transaction<L: OwnedLaunch, T>(
     spawn: impl FnOnce() -> io::Result<L>,
     verify: impl FnOnce(&mut L) -> io::Result<T>,
 ) -> io::Result<T> {
-    let mut launch = match persist_intent_then_spawn(|| reservation.launch_intent(), spawn) {
+    run_reserved_transaction_with_hook(reservation, spawn, verify, || {})
+}
+
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+pub(crate) fn run_reserved_transaction_with_hook<L: OwnedLaunch, T>(
+    reservation: &mut crate::reservation_acquisition::Reservation<'_>,
+    spawn: impl FnOnce() -> io::Result<L>,
+    verify: impl FnOnce(&mut L) -> io::Result<T>,
+    before_spawn: impl FnOnce(),
+) -> io::Result<T> {
+    let mut launch = match persist_intent_then_spawn_with_hook(
+        || reservation.launch_intent(),
+        spawn,
+        before_spawn,
+    ) {
         Ok(launch) => launch,
         Err(IntentSpawnError::Intent(primary)) => {
             return Err(quarantine_error(
