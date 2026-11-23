@@ -2,9 +2,15 @@
 
 ## Scope and source
 
-This document accompanies Draft PR #41, `ET-21: consolidate Windows preflight and reservation hardening`.
-The confirmed PR source branch is `integration/et21-windows-hardening-20261020` at
-`03d6a19fcc4bba05bb8cf57aaabbbdae66c4c698`. The PR targets `release/v1.0` and remains Draft.
+This document was written for PR #41, `ET-21: consolidate Windows preflight and reservation hardening`, while it
+was a Draft. At the time, the PR source branch `integration/et21-windows-hardening-20261020` was at
+`03d6a19fcc4bba05bb8cf57aaabbbdae66c4c698`.
+
+Current status: PR #41 was merged into `release/v1.0` on 2026-11-23 at head
+`0c6a0bda0ef9dbf24d73ce5df54670f8077a7cc0` as merge commit `5e9f59de63bf288c3639d3b76e302502d00e0747`. That was a
+development-stage merge validated only by local macOS checks. Automatic CI, native Windows tests, and Windows runtime
+acceptance are deferred to release qualification. ET-4 Phase A, RESET, and post-RESET are not qualified, and the WHPX
+`hr=80070005` failure remains unresolved.
 
 This is a development handoff, not release, Windows-host, ET-4, or runtime qualification evidence.
 
@@ -24,7 +30,7 @@ unresolved. Phase A, RESET, and post-RESET physical acceptance have not passed. 
 AVD, snapshot, or CONTROL action is implied by this handoff.
 
 Historical evidence remains outside Git in sanitized local test-lab locations such as
-`C:\Users\Ivan\.emutrim-et4-clean-testlab` and the corresponding fresh-testlab/evidence trees. SDK packages, AVD
+`%USERPROFILE%\.emutrim-et4-clean-testlab` and the corresponding fresh-testlab/evidence trees. SDK packages, AVD
 images, snapshots, binaries, logs, authorization material, and host-specific details are intentionally not copied here.
 
 ## macOS portability
