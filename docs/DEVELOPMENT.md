@@ -37,7 +37,6 @@ The script deliberately leaves `ANDROID_HOME`, `ANDROID_SDK_ROOT`, `ANDROID_AVD_
 | Console auth token (read) | `~/.emulator_console_auth_token` | Owned by the Android Emulator |
 | `tune-avd` without `--managed` | the user AVD's `config.ini` and `config.ini.emutrim.bak` | Edits the selected external AVD on purpose |
 | Unmanaged emulator launches | Emulator defaults (`~/.android`, …) | No overrides are passed |
-| Unit tests in `managed/setup.rs` | Transient directories directly under `$HOME`, for example `~/.emutrim-emulator-home-<pid>` or `~/Test User EmuTrim-<pid>-<n>` | Tests need a path under the real home. They are removed on success but left behind if a test panics |
 | CodeGraph | `.codegraph/` in the worktree, plus `~/Library/Caches/codegraph` and `~/Library/Application Support/codegraph` | The shared MCP server reads the repository-local index. Moving it would split the CLI and MCP views |
 | Cargo registry | `~/.cargo/registry` | Shared dependency cache. Not redirected |
 | Plain `cargo` without the script | `./target/` | Ignored. Safe to remove by hand when it is no longer needed |
