@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 set -euo pipefail
+ruby "$(dirname "$0")/check-release-isolation-ci.rb" "$(dirname "$0")/../workflows/ci.yml"
 root=$(mktemp -d)
 trap 'rm -rf "$root"' EXIT
 artifacts="$root/artifacts"

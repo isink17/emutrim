@@ -291,7 +291,7 @@ function Assert-Throws {
 function Assert-PairLockAvailable {
     param([int] $Port, [string] $Path)
     $observation = Invoke-NativeJobProbe -Arguments @('pair-lock', $Path)
-    if (-not $observation.ok) { throw "Could not establish current pair lock state for $Port at $($observation.stage) (Win32 $($observation.win32_error))." }
+    if ($observation.ok -isnot [bool] -or $observation.ok -ne $true) { throw "Could not establish current pair lock state for $Port at $($observation.stage) (Win32 $($observation.win32_error))." }
     if ($null -eq $observation.locked -or $observation.locked -isnot [bool]) { throw "Pair lock observation for $Port is malformed." }
     if ($observation.locked) { throw "Reservation pair $Port is held by another cooperating process." }
     return $observation
@@ -477,7 +477,7 @@ function Invoke-NativeJobProbe {
     if ($result.Output.Count -ne 1) { throw "Native Job probe returned $($result.Output.Count) lines; expected one JSON object." }
     try { $observation = $result.Output[0] | ConvertFrom-Json -ErrorAction Stop }
     catch { throw "Native Job probe returned malformed JSON: $($result.Output -join ' ')" }
-    if ($null -eq $observation.ok) { throw 'Native Job probe JSON has no ok field.' }
+    if ($observation.ok -isnot [bool]) { throw 'Native Job probe JSON has no Boolean ok field.' }
     return $observation
 }
 
@@ -521,15 +521,19 @@ static int process_observation(DWORD pid) {
     printf("{\"ok\":true,\"pid\":%lu,\"creation_ticks\":\"%llu\",\"state\":\"running\"}\n",pid,(unsigned long long)ticks.QuadPart); return 0;
 }
 static int pair_lock_observation(const wchar_t *path) {
+    // Must match RESERVATION_LOCK_OFFSET in src/reservation/acquisition_windows.rs.
+    const DWORD RESERVATION_LOCK_OFFSET=16*1024;
+    const DWORD RESERVATION_LOCK_LENGTH=1;
     HANDLE file=CreateFileW(path,GENERIC_READ|GENERIC_WRITE,FILE_SHARE_READ|FILE_SHARE_WRITE|FILE_SHARE_DELETE,NULL,OPEN_EXISTING,FILE_FLAG_OPEN_REPARSE_POINT,NULL);
     if (file==INVALID_HANDLE_VALUE) { DWORD e=GetLastError(); printf("{\"ok\":false,\"stage\":\"CreateFileW\",\"win32_error\":%lu}\n",e); return 0; }
     OVERLAPPED overlapped={0};
-    if (!LockFileEx(file,LOCKFILE_FAIL_IMMEDIATELY|LOCKFILE_EXCLUSIVE_LOCK,0,1,0,&overlapped)) {
+    overlapped.Offset=RESERVATION_LOCK_OFFSET;
+    if (!LockFileEx(file,LOCKFILE_FAIL_IMMEDIATELY|LOCKFILE_EXCLUSIVE_LOCK,0,RESERVATION_LOCK_LENGTH,0,&overlapped)) {
         DWORD e=GetLastError(); CloseHandle(file);
         if (e==ERROR_LOCK_VIOLATION) { printf("{\"ok\":true,\"locked\":true}\n"); return 0; }
         printf("{\"ok\":false,\"stage\":\"LockFileEx\",\"win32_error\":%lu}\n",e); return 0;
     }
-    if (!UnlockFileEx(file,0,1,0,&overlapped)) { DWORD e=GetLastError(); CloseHandle(file); printf("{\"ok\":false,\"stage\":\"UnlockFileEx\",\"win32_error\":%lu}\n",e); return 0; }
+    if (!UnlockFileEx(file,0,RESERVATION_LOCK_LENGTH,0,&overlapped)) { DWORD e=GetLastError(); CloseHandle(file); printf("{\"ok\":false,\"stage\":\"UnlockFileEx\",\"win32_error\":%lu}\n",e); return 0; }
     CloseHandle(file); printf("{\"ok\":true,\"locked\":false}\n"); return 0;
 }
 static int parse_pid(const wchar_t *text, DWORD *pid) {
@@ -670,15 +674,26 @@ if ($syntheticOnly) {
         $lockFixturePath = Join-Path $evidenceRoot 'pair-lock-fixture.lock'
         $fixtureStream = [IO.File]::Open($lockFixturePath,[IO.FileMode]::CreateNew,[IO.FileAccess]::ReadWrite,([IO.FileShare]::ReadWrite -bor [IO.FileShare]::Delete))
         try {
+            $fixtureStream.SetLength(16386)
             $freeObservation = Invoke-NativeJobProbe -Arguments @('pair-lock',$lockFixturePath)
             if (-not $freeObservation.ok -or $freeObservation.locked) { throw 'Compiled pair-lock probe failed the unlocked fixture.' }
-            $fixtureStream.Lock(0,1)
+            if ($fixtureStream.Length -lt 16385) { throw 'Pair-lock fixture is shorter than the production lock offset.' }
+            $fixtureStream.Lock(16384,1)
             $heldObservation = Invoke-NativeJobProbe -Arguments @('pair-lock',$lockFixturePath)
             if (-not $heldObservation.ok -or -not $heldObservation.locked) { throw 'Compiled pair-lock probe failed the held fixture.' }
+            $fixtureStream.Unlock(16384,1)
+            $releasedObservation = Invoke-NativeJobProbe -Arguments @('pair-lock',$lockFixturePath)
+            if (-not $releasedObservation.ok -or $releasedObservation.locked) { throw 'Compiled pair-lock probe failed the released fixture.' }
+            $fixtureStream.Lock(0,1)
+            $zeroObservation = Invoke-NativeJobProbe -Arguments @('pair-lock',$lockFixturePath)
             $fixtureStream.Unlock(0,1)
+            $fixtureStream.Lock(16385,1)
+            $adjacentObservation = Invoke-NativeJobProbe -Arguments @('pair-lock',$lockFixturePath)
+            $fixtureStream.Unlock(16385,1)
+            if ($zeroObservation.locked -or $adjacentObservation.locked) { throw 'Compiled pair-lock probe reported a boundary byte as the production lock.' }
         } finally { $fixtureStream.Dispose() }
         $report.harness_self_checks = @('mode exclusivity','running/exited process classification','PID reuse','unavailable PID','query/wait errors','malformed native JSON','exact running process rejection','current RETIRED authority identity','prior Job generation inequality','launcher PID and creation tick inequality','post-stop RETIRED identity','reservation namespace diff','cycle 2 blocked after cycle 1 failure','pair lock free/held fixtures')
-        $report.pair_lock_fixtures = [ordered]@{unheld=$freeObservation;held=$heldObservation}
+        $report.pair_lock_fixtures = [ordered]@{unheld=$freeObservation;held=$heldObservation;released=$releasedObservation;byte_zero=$zeroObservation;adjacent=$adjacentObservation}
         $report.result = 'ET22_SYNTHETIC_CLASSIFIER_PASS'
         Write-Output $report.result
     } catch {

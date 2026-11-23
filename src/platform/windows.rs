@@ -2812,6 +2812,25 @@ mod tests {
 
     #[test]
     fn repeated_spawn_in_job_releases_process_and_job_handles() {
+        const NAME: &str =
+            "platform::windows::tests::repeated_spawn_in_job_releases_process_and_job_handles";
+        const CHILD_ENV: &str = "EMUTRIM_TEST_ISOLATED_SPAWN_HANDLE_COUNT";
+        if std::env::var_os(CHILD_ENV).is_none() {
+            let output = Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", NAME, "--test-threads=1", "--nocapture"])
+                .env(CHILD_ENV, "1")
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "isolated spawn handle-count test failed:\n{}{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            print!("{}", String::from_utf8_lossy(&output.stdout));
+            return;
+        }
+
         fn handle_count() -> u32 {
             let mut count = 0;
             assert_ne!(
@@ -2821,6 +2840,12 @@ mod tests {
             count
         }
 
+        let cold = handle_count();
+        let status = Command::new(helper_executable(std::ffi::OsStr::new("cmd")).unwrap())
+            .args(["/d", "/c", "exit 0"])
+            .status()
+            .unwrap();
+        assert!(status.success());
         let baseline = handle_count();
         for _ in 0..8 {
             let job = PersistentJob::create_unique().unwrap();
@@ -2840,7 +2865,7 @@ mod tests {
         let after = handle_count();
         assert!(
             after <= baseline + 4,
-            "synthetic spawn handle count grew from {baseline} to {after}"
+            "synthetic spawn handle count grew from {baseline} to {after} after cold count {cold}"
         );
     }
 
