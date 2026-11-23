@@ -1,10 +1,11 @@
 # Disposable emulator test lab
 
 Development-created disposable Android Emulator assets belong under one
-EmuTrim home:
+EmuTrim home. For local development, `scripts/dev-env.sh` sets it to the
+ignored worktree directory `.emutrim-dev/` (see [DEVELOPMENT.md](DEVELOPMENT.md)):
 
 ```sh
-export EMUTRIM_HOME="$HOME/.emutrim-testlab"
+source scripts/dev-env.sh   # EMUTRIM_HOME=<worktree>/.emutrim-dev
 ```
 
 The managed payload uses `managed/sdk`, `managed/avd`, `managed/tmp`, and the
