@@ -44,20 +44,23 @@ impl ProcessWatch {
     pub fn open(pid: u32) -> io::Result<Self> {
         Ok(Self {
             pid,
-            start_time: process_start_time(pid)?,
+            start_time: process_status(pid)?.0,
         })
     }
 
     pub fn is_alive(&self) -> io::Result<bool> {
-        match process_start_time(self.pid) {
-            Ok(start_time) => Ok(start_time == self.start_time),
+        match process_status(self.pid) {
+            // A zombie has exited. Integrated reset stops the emulator it spawned
+            // itself, so its unreaped child stays a zombie until EmuTrim exits.
+            Ok((start_time, zombie)) => Ok(start_time == self.start_time && !zombie),
             Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
             Err(error) => Err(error),
         }
     }
 }
 
-fn process_start_time(pid: u32) -> io::Result<String> {
+/// Start time and whether the process is a zombie.
+fn process_status(pid: u32) -> io::Result<(String, bool)> {
     if pid == 0 || pid > i32::MAX as u32 {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -66,7 +69,7 @@ fn process_start_time(pid: u32) -> io::Result<String> {
     }
     let pid_arg = pid.to_string();
     let output = Command::new(PS)
-        .args(["-o", "lstart=", "-p", &pid_arg])
+        .args(["-o", "lstart=,stat=", "-p", &pid_arg])
         .output()?;
     if !output.status.success() {
         return Err(io::Error::new(
@@ -74,10 +77,10 @@ fn process_start_time(pid: u32) -> io::Result<String> {
             format!("process {pid} unavailable"),
         ));
     }
-    parse_process_start_time(&output.stdout, pid)
+    parse_process_status(&output.stdout, pid)
 }
 
-fn parse_process_start_time(output: &[u8], pid: u32) -> io::Result<String> {
+fn parse_process_status(output: &[u8], pid: u32) -> io::Result<(String, bool)> {
     let text = std::str::from_utf8(output)
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "ps start time is not UTF-8"))?;
     let mut lines = text.lines().map(str::trim).filter(|line| !line.is_empty());
@@ -93,7 +96,15 @@ fn parse_process_start_time(output: &[u8], pid: u32) -> io::Result<String> {
             "malformed ps start time output",
         ));
     }
-    Ok(start_time.to_owned())
+    match start_time.rsplit_once(char::is_whitespace) {
+        Some((start_time, stat)) if !stat.is_empty() && !start_time.trim().is_empty() => {
+            Ok((start_time.trim().to_owned(), stat.starts_with('Z')))
+        }
+        _ => Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "malformed ps process status output",
+        )),
+    }
 }
 
 fn parse_lsof_pids(output: &[u8]) -> io::Result<Option<u32>> {
@@ -300,14 +311,34 @@ mod tests {
     }
 
     #[test]
-    fn process_start_time_parser_requires_one_nonempty_row() {
+    fn process_status_parser_requires_one_row_with_start_time_and_state() {
         assert_eq!(
-            parse_process_start_time(b"Mon Sep 29 18:20:49 2026\n", 99).unwrap(),
-            "Mon Sep 29 18:20:49 2026"
+            parse_process_status(b"Mon Sep 29 18:20:49 2026     Ss\n", 99).unwrap(),
+            ("Mon Sep 29 18:20:49 2026".to_owned(), false)
         );
-        assert!(parse_process_start_time(b"", 99).is_err());
-        assert!(parse_process_start_time(b"first\nsecond\n", 99).is_err());
-        assert!(parse_process_start_time(b"\xff", 99).is_err());
+        assert_eq!(
+            parse_process_status(b"Mon Sep 29 18:20:49 2026     Z\n", 99).unwrap(),
+            ("Mon Sep 29 18:20:49 2026".to_owned(), true)
+        );
+        assert!(parse_process_status(b"", 99).is_err());
+        assert!(parse_process_status(b"Ss\n", 99).is_err());
+        assert!(parse_process_status(b"first\nsecond\n", 99).is_err());
+        assert!(parse_process_status(b"\xff", 99).is_err());
+    }
+
+    #[test]
+    fn unreaped_exited_child_is_not_alive() {
+        let mut child = Command::new("/usr/bin/true").spawn().unwrap();
+        let watch = ProcessWatch::open(child.id()).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while watch.is_alive().unwrap() {
+            assert!(
+                Instant::now() < deadline,
+                "exited child still reported alive"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        child.wait().unwrap();
     }
 
     #[test]
