@@ -959,14 +959,10 @@ system-images/android-37.1/google_apis_ps16k/arm64-v8a 1.0.0 description\n";
 
     #[test]
     fn prepare_managed_dirs_creates_emulator_home() {
-        let home = env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" })
-            .map(PathBuf::from)
-            .unwrap_or_else(env::temp_dir);
-        let root = home.join(format!(".emutrim-emulator-home-{}", std::process::id()));
-        let layout = fixture_layout(root.clone());
+        let root = temp_root("emulator home");
+        let layout = fixture_layout(root.to_path_buf());
         prepare_managed_dirs(&layout).unwrap();
         assert!(layout.tmp.join("emulator-home").is_dir());
-        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -1042,7 +1038,7 @@ system-images/android-37.1/google_apis_ps16k/arm64-v8a 1.0.0 description\n";
     #[test]
     fn existing_manifest_keeps_its_image_and_avd_name() {
         let root = temp_root("existing managed");
-        let layout = fixture_layout(root.clone());
+        let layout = fixture_layout(root.to_path_buf());
         fs::create_dir_all(&layout.managed).unwrap();
         let manifest = serde_json::json!({
             "schema": 1,
@@ -1062,13 +1058,12 @@ system-images/android-37.1/google_apis_ps16k/arm64-v8a 1.0.0 description\n";
         assert_eq!(name, "ExistingManaged");
         assert!(!fresh);
         assert!(tool.is_none());
-        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
     fn managed_paths_with_spaces_keep_native_boundaries() {
         let root = temp_root("Test User EmuTrim");
-        let layout = fixture_layout(root.clone());
+        let layout = fixture_layout(root.to_path_buf());
         assert!(layout.sdk.to_string_lossy().contains("Test User EmuTrim"));
         assert_eq!(
             crate::avd::emulator_path(&layout.sdk),
@@ -1082,13 +1077,12 @@ system-images/android-37.1/google_apis_ps16k/arm64-v8a 1.0.0 description\n";
             layout.avd.join("EmuTrim_Managed.avd"),
             root.join("managed/avd/EmuTrim_Managed.avd")
         );
-        let _ = fs::remove_dir_all(root);
     }
 
     #[test]
     fn partial_owned_avd_is_recoverable_but_mismatched_ini_is_rejected() {
         let root = temp_root("partial managed AVD");
-        let layout = fixture_layout(root.clone());
+        let layout = fixture_layout(root.to_path_buf());
         fs::create_dir_all(&layout.avd).unwrap();
         let image = parse_images("system-images;android-37.0;google_apis;x86_64")
             .pop()
@@ -1101,13 +1095,12 @@ system-images/android-37.1/google_apis_ps16k/arm64-v8a 1.0.0 description\n";
         let ini = layout.avd.join("EmuTrim_Managed.ini");
         fs::write(&ini, "path=C:\\outside\\owned.avd\n").unwrap();
         assert!(validate_avd(&layout, "EmuTrim_Managed", &image).is_err());
-        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
     fn setup_repairs_only_owned_api37_ram_and_is_idempotent() {
         let root = temp_root("managed API 37 RAM repair");
-        let layout = fixture_layout(root.clone());
+        let layout = fixture_layout(root.to_path_buf());
         prepare_managed_dirs(&layout).unwrap();
         let image = parse_images("system-images;android-37.0;google_apis;x86_64")
             .pop()
@@ -1132,7 +1125,6 @@ system-images/android-37.1/google_apis_ps16k/arm64-v8a 1.0.0 description\n";
         assert!(repaired.contains("custom.key=keep\n"));
         assert!(!repair_managed_avd_ram(&layout, "EmuTrim_Managed", &image).unwrap());
         assert_eq!(fs::read_to_string(&config).unwrap(), repaired);
-        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -1151,19 +1143,83 @@ system-images/android-37.1/google_apis_ps16k/arm64-v8a 1.0.0 description\n";
 
         assert!(repair_managed_avd_ram(&layout, "EmuTrim_Managed", &image).is_err());
         assert_eq!(fs::read_to_string(config).unwrap(), original);
-        fs::remove_dir_all(root).unwrap();
     }
 
-    fn temp_root(label: &str) -> PathBuf {
+    struct TempRoot(PathBuf);
+
+    impl TempRoot {
+        /// `create_dir` fails on an existing path, so a pre-existing directory is never claimed.
+        fn claim(path: PathBuf) -> Self {
+            fs::create_dir(&path).unwrap();
+            Self(path)
+        }
+    }
+
+    impl std::ops::Deref for TempRoot {
+        type Target = Path;
+        fn deref(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TempRoot {
+        fn drop(&mut self) {
+            if let Err(error) = fs::remove_dir_all(&self.0) {
+                if !std::thread::panicking() {
+                    panic!("removing test root {}: {error}", self.0.display());
+                }
+            }
+        }
+    }
+
+    fn temp_base() -> PathBuf {
+        let base = env::temp_dir();
+        // macOS temp sits under the /var symlink, which managed path checks reject.
+        #[cfg(not(windows))]
+        let base = base.canonicalize().unwrap();
+        base
+    }
+
+    fn temp_root(label: &str) -> TempRoot {
         static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-        let home = env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" })
-            .map(PathBuf::from)
-            .unwrap_or_else(env::temp_dir);
-        home.join(format!(
-            "{label}-{}-{}",
+        TempRoot::claim(temp_base().join(format!(
+            "emutrim-setup-{label}-{}-{}",
             std::process::id(),
             NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-        ))
+        )))
+    }
+
+    #[test]
+    fn temp_roots_are_unique_owned_and_removed_after_normal_exit_and_panic() {
+        let base = temp_base();
+        let (first, second) = (temp_root("isolation"), temp_root("isolation"));
+        assert_ne!(first.0, second.0);
+        assert_eq!(first.parent(), Some(base.as_path()));
+        let paths = [first.0.clone(), second.0.clone()];
+        fs::write(first.join("owned"), "x").unwrap();
+        drop((first, second));
+        assert!(paths.iter().all(|path| !path.exists()));
+
+        let mut unwound = None;
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let root = temp_root("panic");
+            fs::create_dir_all(root.join("managed/avd")).unwrap();
+            unwound = Some(root.0.clone());
+            panic!("expected test panic");
+        }));
+        assert!(result.is_err());
+        assert!(!unwound.unwrap().exists());
+    }
+
+    #[test]
+    fn temp_root_never_claims_or_removes_a_pre_existing_directory() {
+        let outer = temp_root("pre-existing");
+        let unrelated = outer.join("unrelated");
+        fs::create_dir(&unrelated).unwrap();
+        fs::write(unrelated.join("keep"), "keep").unwrap();
+        let claimed = std::panic::catch_unwind(|| TempRoot::claim(unrelated.clone()));
+        assert!(claimed.is_err());
+        assert_eq!(fs::read_to_string(unrelated.join("keep")).unwrap(), "keep");
     }
 
     fn fixture_layout(root: PathBuf) -> Layout {
@@ -1199,7 +1255,6 @@ system-images/android-37.1/google_apis_ps16k/arm64-v8a 1.0.0 description\n";
     #[cfg(windows)]
     fn windows_batch_invocation_preserves_argument_with_spaces() {
         let root = temp_root("batch tool with spaces");
-        fs::create_dir_all(&root).unwrap();
         let script = root.join("fake sdkmanager.bat");
         fs::write(&script, "@echo off\r\necho [%~1]\r\n").unwrap();
         let output = batch_process(&script, &["value with spaces".to_owned()])
@@ -1214,7 +1269,6 @@ system-images/android-37.1/google_apis_ps16k/arm64-v8a 1.0.0 description\n";
             String::from_utf8_lossy(&output.stderr)
         );
         assert!(String::from_utf8_lossy(&output.stdout).contains("[value with spaces]"));
-        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
