@@ -79,10 +79,10 @@ States (`reservation_schema.rs`): `RESERVED`, `SOCKETS_CONFIRMED`, `LAUNCH_INTEN
 | | macOS (Apple Silicon) | Windows |
 | --- | --- | --- |
 | Lock | `File::try_lock` on `<port>.lock` | `LockFileEx`, offset 16384, length 1 |
-| After a successful stop | Record stays; on next acquire any post-intent state becomes `QUARANTINED` | `stop` retires to `RETIRED` when the Job is empty and both ports bind |
-| Reusable states | `SAFE_ABORT`, `RESERVED`, `SOCKETS_CONFIRMED`. Post-intent records are never reused (ET-12 owner decision: quarantine-only v1) | The same, plus `RETIRED`. Other post-intent records stay unavailable. `--reservation-sha256` pins an exact record |
+| After a successful stop | `stop` retires to `RETIRED` when the recorded console owner (PID and `lstart`) has exited, neither port has a listener, and both ports bind | `stop` retires to `RETIRED` when the Job is empty and both ports bind |
+| Reusable states | `SAFE_ABORT`, `RESERVED`, `SOCKETS_CONFIRMED`, and `RETIRED` with a recorded macOS owner. `VERIFIED_ACTIVE` with a recorded owner is skipped untouched; other post-intent records become `QUARANTINED` | The same, plus `RETIRED`. Other post-intent records stay unavailable. `--reservation-sha256` pins an exact record |
 
-On macOS each verified launch therefore uses up one of the 65 pairs permanently. Exhausting the pool is a fail-closed availability error.
+On macOS, `VERIFIED_ACTIVE` stores the verified console owner's PID and start time (`macos_process`). `stop` locks the pair before shutdown and holds the lock until `RETIRED` is durable. A crash, failed stop, or record without a recorded owner leaves the pair unavailable. Exhausting the pool is a fail-closed availability error.
 
 ## Windows process ownership
 
@@ -109,7 +109,7 @@ Open or unqualified:
 - Historical PID 24912 / Win32 error 5 is unexplained.
 - macOS runtime acceptance for quarantine-only launch is pending (ET-12).
 - ET-21 5576 orphan recovery exists as a design only (`ET21-5576-ORPHAN-RECOVERY-DESIGN.md`).
-- Automatic macOS retirement is deferred by owner decision.
+- macOS retirement proves the exact console owner exited and both ports are free; it does not prove every emulator descendant exited (see ET-12).
 - `stats` is Windows-only. macOS `terminate_launch_descendants` and `tcp_listener_image` return unsupported.
 
 macOS tests do not validate Windows-only runtime behaviour. See [TESTING.md](TESTING.md).

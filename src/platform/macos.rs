@@ -48,6 +48,22 @@ impl ProcessWatch {
         })
     }
 
+    /// A watch on an identity recorded earlier; a different start time means PID reuse.
+    pub fn recorded(pid: u32, start_time: &str) -> Self {
+        Self {
+            pid,
+            start_time: start_time.to_owned(),
+        }
+    }
+
+    pub fn pid(&self) -> u32 {
+        self.pid
+    }
+
+    pub fn start_time(&self) -> &str {
+        &self.start_time
+    }
+
     pub fn is_alive(&self) -> io::Result<bool> {
         match process_status(self.pid) {
             // A zombie has exited. Integrated reset stops the emulator it spawned
@@ -57,6 +73,25 @@ impl ProcessWatch {
             Err(error) => Err(error),
         }
     }
+}
+
+/// The live console owner of `port`, proven to descend from `launch_pid`.
+pub fn launch_console_owner(port: u16, launch_pid: u32) -> io::Result<ProcessWatch> {
+    let changed = || {
+        io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "console owner is not the verified launch",
+        )
+    };
+    let owner = console_owner_pid(port)?.ok_or_else(changed)?;
+    if !belongs_to_launch(owner, launch_pid)? {
+        return Err(changed());
+    }
+    let watch = ProcessWatch::open(owner)?;
+    if console_owner_pid(port)? != Some(owner) || !watch.is_alive()? {
+        return Err(changed());
+    }
+    Ok(watch)
 }
 
 /// Start time and whether the process is a zombie.

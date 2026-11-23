@@ -109,7 +109,7 @@ impl StopOps for SystemStopOps {
         name: &str,
         owner_pid: u32,
     ) -> io::Result<Option<Box<dyn StopRetirement + '_>>> {
-        #[cfg(windows)]
+        #[cfg(any(windows, all(target_os = "macos", target_arch = "aarch64")))]
         if let Some(authority) = crate::reservation_acquisition::open_retirement_authority(
             port, serial, name, owner_pid,
         )? {
@@ -117,6 +117,16 @@ impl StopOps for SystemStopOps {
         }
         let _ = (port, serial, name, owner_pid);
         Ok(None)
+    }
+}
+
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+impl StopRetirement for crate::reservation_acquisition::Retirement {
+    fn recheck(&self, port: u16, owner_pid: u32) -> io::Result<()> {
+        crate::reservation_acquisition::Retirement::recheck(self, port, owner_pid)
+    }
+    fn retire(&mut self) -> io::Result<()> {
+        crate::reservation_acquisition::Retirement::retire(self)
     }
 }
 

@@ -281,6 +281,7 @@ fn malformed_manifest_and_replaced_registered_file_fail_closed() {
             avd: None,
             state: State::SafeAbort,
             windows_job: None,
+            macos_process: None,
         })
         .unwrap(),
     )
@@ -342,6 +343,7 @@ fn retired_pair_reacquisition_clears_old_job_and_keeps_new_avd() {
                 process_id: Some(12345),
                 process_creation_ticks: Some(67890),
             }),
+            macos_process: None,
         },
     );
     let namespace = fixture.open();
@@ -379,6 +381,7 @@ fn authorized_acquisition_accepts_fresh_safe_abort_with_null_initial_metadata() 
         avd: None,
         state: State::SafeAbort,
         windows_job: None,
+        macos_process: None,
     };
     write_pair_record(&fixture.0, &record);
     let bytes = fs::read(fixture.0.join(format!("{port}.lock"))).unwrap();
@@ -414,6 +417,7 @@ fn authorized_acquisition_matches_hash_retired_state_avd_and_quiescent_prior_job
             process_id: Some(u32::MAX),
             process_creation_ticks: Some(67890),
         }),
+        macos_process: None,
     };
     let bytes = serde_json::to_vec(&record).unwrap();
     write_pair_record(&fixture.0, &record);
@@ -449,6 +453,7 @@ fn authorized_acquisition_refuses_hash_avd_or_state_mismatch_without_write() {
             process_id: Some(u32::MAX),
             process_creation_ticks: Some(67890),
         }),
+        macos_process: None,
     };
     write_pair_record(&fixture.0, &record);
     let original = fs::read(fixture.0.join(format!("{port}.lock"))).unwrap();
@@ -518,6 +523,7 @@ fn authorized_acquisition_rejects_bad_hash_and_running_prior_process_without_wri
                     .creation_ticks(),
             ),
         }),
+        macos_process: None,
     };
     write_pair_record(&fixture.0, &record);
     let original = fs::read(fixture.0.join(format!("{port}.lock"))).unwrap();
@@ -570,6 +576,7 @@ fn authorized_acquisition_rejects_nonquiescent_prior_job_without_write() {
             process_id: Some(u32::MAX),
             process_creation_ticks: Some(67890),
         }),
+        macos_process: None,
     };
     write_pair_record(&fixture.0, &record);
     let original = fs::read(fixture.0.join(format!("{port}.lock"))).unwrap();
@@ -628,6 +635,7 @@ fn other_post_intent_states_remain_unavailable() {
                 avd: Some(fixture.avd()),
                 state,
                 windows_job,
+                macos_process: None,
             },
         );
         assert!(
@@ -658,6 +666,7 @@ fn retirement_authority_holds_pair_lock_and_persists_retired_with_identity() {
                 process_id: Some(12345),
                 process_creation_ticks: Some(67890),
             }),
+            macos_process: None,
         },
     );
     let mut retirement = fixture
@@ -702,6 +711,7 @@ fn retirement_refuses_occupied_console_or_adb_socket() {
                     process_id: Some(12345),
                     process_creation_ticks: Some(67890),
                 }),
+                macos_process: None,
             },
         );
         let mut retirement = fixture
@@ -747,6 +757,7 @@ fn active_synthetic_job_member_prevents_retirement() {
                 process_id: Some(12345),
                 process_creation_ticks: Some(67890),
             }),
+            macos_process: None,
         },
     );
     let mut command = Command::new(std::env::current_exe().unwrap());

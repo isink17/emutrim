@@ -1,6 +1,6 @@
 use super::Namespace;
 use crate::reservation_acquisition::native_namespace_path;
-use crate::reservation_schema::{AvdIdentity, Record, State};
+use crate::reservation_schema::{AvdIdentity, MacosProcessIdentity, Record, State};
 use std::fs::{self, OpenOptions};
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{Ipv4Addr, SocketAddrV4, TcpListener};
@@ -28,6 +28,14 @@ fn record(state: State) -> Record {
         }),
         state,
         windows_job: None,
+        macos_process: None,
+    }
+}
+
+fn owner() -> MacosProcessIdentity {
+    MacosProcessIdentity {
+        pid: 42,
+        start_time: "Mon Nov 23 21:04:24 2026".into(),
     }
 }
 
@@ -39,6 +47,7 @@ fn test_record(port: u16, state: State) -> Record {
         avd: record(state).avd,
         state,
         windows_job: None,
+        macos_process: None,
     }
 }
 
@@ -481,7 +490,7 @@ fn reserved_spawn_error_quarantines_without_verification_or_cleanup() {
         },
         |_| {
             events.borrow_mut().push("verify");
-            Ok(())
+            Ok(((), owner()))
         },
     )
     .unwrap_err();
@@ -508,7 +517,7 @@ fn launch_intent_hook_observes_quarantine_only_concurrency_boundary() {
     let result = crate::lifecycle::run_reserved_transaction_with_hook(
         &mut reservation,
         || Ok(launch),
-        |_| Ok::<_, io::Error>(()),
+        |_| Ok::<_, io::Error>(((), owner())),
         || {
             observed.set(
                 fixture.read(TEST_PORT).state == State::LaunchIntent
@@ -545,7 +554,7 @@ fn spawned_state_persistence_failure_cleans_up_and_never_verifies() {
         },
         |_| {
             events.borrow_mut().push("verify");
-            Ok(())
+            Ok(((), owner()))
         },
     )
     .unwrap_err();
@@ -587,7 +596,7 @@ fn verification_failure_cleans_and_quarantines_and_surfaces_cleanup_failure() {
         },
         |launch| {
             launch.events.borrow_mut().push("verify");
-            Err::<(), _>(io::Error::new(
+            Err::<((), MacosProcessIdentity), _>(io::Error::new(
                 io::ErrorKind::PermissionDenied,
                 "QEMU mismatch",
             ))
@@ -628,16 +637,17 @@ fn fully_verified_reserved_launch_persists_verified_active_and_refuses_reuse() {
                 .events
                 .borrow_mut()
                 .push("verified identity and boot");
-            Ok("ready")
+            Ok(("ready", owner()))
         },
     )
     .unwrap();
     assert_eq!(result, "ready");
     assert_eq!(*events.borrow(), ["spawn", "verified identity and boot"]);
     assert_eq!(fixture.read(TEST_PORT).state, State::VerifiedActive);
+    assert_eq!(fixture.read(TEST_PORT).macos_process, Some(owner()));
     drop(reservation);
     assert!(namespace.acquire(TEST_PORT, fixture.avd()).is_err());
-    assert_eq!(fixture.read(TEST_PORT).state, State::Quarantined);
+    assert_eq!(fixture.read(TEST_PORT).state, State::VerifiedActive);
 }
 
 #[test]
@@ -648,16 +658,16 @@ fn verified_active_is_only_reached_from_spawned_and_is_never_reused() {
     let fixture = Fixture::new();
     let namespace = fixture.open_test_pair();
     let mut guard = namespace.acquire(TEST_PORT, fixture.avd()).unwrap();
-    assert!(guard.verified_active().is_err());
+    assert!(guard.verified_active(owner()).is_err());
     guard.confirm_sockets().unwrap();
-    assert!(guard.verified_active().is_err());
+    assert!(guard.verified_active(owner()).is_err());
     guard.launch_intent().unwrap();
-    assert!(guard.verified_active().is_err());
+    assert!(guard.verified_active(owner()).is_err());
     guard.spawned_unverified().unwrap();
-    guard.verified_active().unwrap();
+    guard.verified_active(owner()).unwrap();
     drop(guard);
     assert!(namespace.acquire(TEST_PORT, fixture.avd()).is_err());
-    assert_eq!(fixture.read(TEST_PORT).state, State::Quarantined);
+    assert_eq!(fixture.read(TEST_PORT).state, State::VerifiedActive);
 }
 
 #[test]
@@ -847,4 +857,303 @@ fn device_number_from_previous_boot_keeps_namespace_usable_and_inodes_bound() {
     assert!(namespace.acquire(5556, fixture.avd()).is_err());
     assert!(crate::reservation::inspect_at(&fixture.root).is_err());
     assert_eq!(fs::read(&path).unwrap(), original);
+}
+
+struct Owner(Child);
+
+impl Owner {
+    fn start() -> Self {
+        Self(Command::new("/bin/sleep").arg("60").spawn().unwrap())
+    }
+    fn identity(&self) -> MacosProcessIdentity {
+        let watch = crate::platform::ProcessWatch::open(self.0.id()).unwrap();
+        MacosProcessIdentity {
+            pid: watch.pid(),
+            start_time: watch.start_time().into(),
+        }
+    }
+    fn exit(&mut self) {
+        self.0.kill().unwrap();
+        self.0.wait().unwrap();
+    }
+}
+
+impl Drop for Owner {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+fn verified_active(namespace: &Namespace, fixture: &Fixture, port: u16, owner: &Owner) {
+    let mut guard = namespace.acquire(port, fixture.avd()).unwrap();
+    guard.confirm_sockets().unwrap();
+    guard.launch_intent().unwrap();
+    guard.spawned_unverified().unwrap();
+    guard.verified_active(owner.identity()).unwrap();
+}
+
+fn authority(fixture: &Fixture, port: u16, owner: &Owner) -> Option<super::Retirement> {
+    Namespace::open(&fixture.root)
+        .unwrap()
+        .open_for_retirement(port, &format!("emulator-{port}"), "Alpha", owner.0.id())
+        .unwrap()
+}
+
+fn lock_bytes(fixture: &Fixture, port: u16) -> Vec<u8> {
+    fs::read(fixture.root.join(format!("{port}.lock"))).unwrap()
+}
+
+#[test]
+fn stop_retirement_requires_exit_then_pair_is_reused_with_fresh_identity() {
+    let _sockets = SOCKETS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let fixture = Fixture::new();
+    let namespace = fixture.open_test_pair();
+    let mut owner = Owner::start();
+    verified_active(&namespace, &fixture, TEST_PORT, &owner);
+    let recorded = fixture.read(TEST_PORT);
+    assert_eq!(recorded.macos_process, Some(owner.identity()));
+
+    let mut retirement = authority(&fixture, TEST_PORT, &owner).unwrap();
+    let error = retirement.retire().unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
+    assert_eq!(fixture.read(TEST_PORT), recorded);
+
+    owner.exit();
+    retirement.retire().unwrap();
+    let retired = fixture.read(TEST_PORT);
+    assert_eq!(retired.state, State::Retired);
+    assert_eq!(retired.macos_process, recorded.macos_process);
+    drop(retirement);
+
+    let mut next = namespace.acquire(TEST_PORT, fixture.avd()).unwrap();
+    assert_eq!(fixture.read(TEST_PORT).state, State::Reserved);
+    assert_eq!(fixture.read(TEST_PORT).macos_process, None);
+    next.confirm_sockets().unwrap();
+}
+
+#[test]
+fn occupied_console_or_adb_port_blocks_retirement() {
+    let _sockets = SOCKETS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let fixture = Fixture::new();
+    let namespace = fixture.open_test_pair();
+    let mut owner = Owner::start();
+    verified_active(&namespace, &fixture, TEST_PORT, &owner);
+    let mut retirement = authority(&fixture, TEST_PORT, &owner).unwrap();
+    owner.exit();
+    for occupied in [TEST_PORT, TEST_PORT + 1] {
+        let listener = TcpListener::bind(SocketAddrV4::new(Ipv4Addr::LOCALHOST, occupied)).unwrap();
+        assert!(retirement.retire().is_err());
+        assert_eq!(fixture.read(TEST_PORT).state, State::VerifiedActive);
+        drop(listener);
+    }
+    retirement.retire().unwrap();
+    assert_eq!(fixture.read(TEST_PORT).state, State::Retired);
+}
+
+#[test]
+fn other_process_or_launch_identity_gets_no_retirement_authority() {
+    let _sockets = SOCKETS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let fixture = Fixture::new();
+    let namespace = fixture.open_test_pair();
+    let owner = Owner::start();
+    let other = Owner::start();
+    verified_active(&namespace, &fixture, TEST_PORT, &owner);
+    let before = lock_bytes(&fixture, TEST_PORT);
+    let open = |serial: &str, name: &str, pid: u32| {
+        Namespace::open(&fixture.root)
+            .unwrap()
+            .open_for_retirement(TEST_PORT, serial, name, pid)
+            .unwrap()
+            .is_some()
+    };
+    let serial = format!("emulator-{TEST_PORT}");
+    assert!(!open(&serial, "Alpha", other.0.id()));
+    assert!(!open("emulator-5554", "Alpha", owner.0.id()));
+    assert!(!open(&serial, "Beta", owner.0.id()));
+
+    // Same PID, different start time: a reused PID never proves the recorded launch.
+    let mut stale = fixture.read(TEST_PORT);
+    stale.macos_process.as_mut().unwrap().start_time = "Thu Jan  1 00:00:00 1970".into();
+    fs::write(
+        fixture.root.join(format!("{TEST_PORT}.lock")),
+        serde_json::to_vec(&stale).unwrap(),
+    )
+    .unwrap();
+    assert!(!open(&serial, "Alpha", owner.0.id()));
+    fs::write(fixture.root.join(format!("{TEST_PORT}.lock")), &before).unwrap();
+    assert!(open(&serial, "Alpha", owner.0.id()));
+    assert_eq!(lock_bytes(&fixture, TEST_PORT), before);
+}
+
+#[test]
+fn quarantined_and_unowned_post_intent_records_are_never_retired_or_rewritten() {
+    let _sockets = SOCKETS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let fixture = Fixture::new();
+    let namespace = fixture.open();
+    let owner = Owner::start();
+    let mut quarantined = test_record(TEST_PORT, State::Quarantined);
+    quarantined.macos_process = Some(owner.identity());
+    let legacy_active = test_record(TEST_PORT + 2, State::VerifiedActive);
+    for record in [&quarantined, &legacy_active] {
+        fs::write(
+            fixture.root.join(format!("{}.lock", record.port)),
+            serde_json::to_vec(record).unwrap(),
+        )
+        .unwrap();
+    }
+    let before = lock_bytes(&fixture, TEST_PORT);
+    let serial = format!("emulator-{TEST_PORT}");
+    assert!(Namespace::open(&fixture.root)
+        .unwrap()
+        .open_for_retirement(TEST_PORT, &serial, "Alpha", owner.0.id())
+        .unwrap()
+        .is_none());
+    let error = namespace.acquire(TEST_PORT, fixture.avd()).err().unwrap();
+    assert_eq!(
+        crate::reservation_acquisition::Unavailable::of(&error),
+        Some(crate::reservation_acquisition::Unavailable::Quarantined)
+    );
+    assert_eq!(lock_bytes(&fixture, TEST_PORT), before);
+    // A VERIFIED_ACTIVE record without a recorded owner cannot be retired; acquisition
+    // keeps quarantining it as before.
+    assert!(Namespace::open(&fixture.root)
+        .unwrap()
+        .open_for_retirement(
+            TEST_PORT + 2,
+            &format!("emulator-{}", TEST_PORT + 2),
+            "Alpha",
+            owner.0.id()
+        )
+        .unwrap()
+        .is_none());
+    assert!(namespace.acquire(TEST_PORT + 2, fixture.avd()).is_err());
+    assert_eq!(fixture.read(TEST_PORT + 2).state, State::Quarantined);
+}
+
+#[test]
+fn retired_pair_goes_to_exactly_one_concurrent_acquirer() {
+    let _sockets = SOCKETS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let fixture = Fixture::new();
+    let namespace = fixture.open_test_pair();
+    let mut owner = Owner::start();
+    verified_active(&namespace, &fixture, TEST_PORT, &owner);
+    let mut retirement = authority(&fixture, TEST_PORT, &owner).unwrap();
+    owner.exit();
+    // The stop holds the pair lock until retirement is durable.
+    assert_eq!(
+        crate::reservation_acquisition::Unavailable::of(
+            &namespace.acquire(TEST_PORT, fixture.avd()).err().unwrap()
+        ),
+        Some(crate::reservation_acquisition::Unavailable::LockHeld)
+    );
+    retirement.retire().unwrap();
+    drop(retirement);
+
+    let barrier = std::sync::Barrier::new(8);
+    let winners = AtomicUsize::new(0);
+    std::thread::scope(|scope| {
+        for _ in 0..8 {
+            scope.spawn(|| {
+                let namespace = Namespace::open(&fixture.root).unwrap();
+                let result = namespace.acquire(TEST_PORT, fixture.avd());
+                if result.is_ok() {
+                    winners.fetch_add(1, Ordering::SeqCst);
+                }
+                barrier.wait();
+            });
+        }
+    });
+    assert_eq!(winners.load(Ordering::SeqCst), 1);
+    assert_eq!(fixture.read(TEST_PORT).state, State::Reserved);
+}
+
+#[test]
+fn failed_or_abandoned_retirement_leaves_pair_unavailable() {
+    let _sockets = SOCKETS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let fixture = Fixture::new();
+    let namespace = fixture.open_test_pair();
+    let mut owner = Owner::start();
+    verified_active(&namespace, &fixture, TEST_PORT, &owner);
+    let recorded = lock_bytes(&fixture, TEST_PORT);
+
+    let mut retirement = authority(&fixture, TEST_PORT, &owner).unwrap();
+    assert!(retirement.retire().is_err());
+    drop(retirement);
+    owner.exit();
+    assert_eq!(lock_bytes(&fixture, TEST_PORT), recorded);
+    // Without a stop that observed the exit, the dead owner proves nothing.
+    assert!(Namespace::open(&fixture.root)
+        .unwrap()
+        .open_for_retirement(
+            TEST_PORT,
+            &format!("emulator-{TEST_PORT}"),
+            "Alpha",
+            owner.0.id()
+        )
+        .is_err());
+    let error = namespace.acquire(TEST_PORT, fixture.avd()).err().unwrap();
+    assert_eq!(
+        crate::reservation_acquisition::Unavailable::of(&error),
+        Some(crate::reservation_acquisition::Unavailable::PostIntent)
+    );
+    assert_eq!(lock_bytes(&fixture, TEST_PORT), recorded);
+}
+
+#[test]
+fn retirement_touches_only_its_own_pair() {
+    let _sockets = SOCKETS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let fixture = Fixture::new();
+    let namespace = fixture.test_pair_namespace();
+    let mut owner = Owner::start();
+    let neighbour = Owner::start();
+    verified_active(&namespace, &fixture, TEST_PORT, &owner);
+    verified_active(&namespace, &fixture, TEST_PORT + 2, &neighbour);
+    fs::write(
+        fixture.root.join("5554.lock"),
+        serde_json::to_vec(&test_record(5554, State::Quarantined)).unwrap(),
+    )
+    .unwrap();
+    let others: Vec<_> = (5554..=5682)
+        .step_by(2)
+        .filter(|port| *port != TEST_PORT)
+        .map(|port| (port, lock_bytes(&fixture, port)))
+        .collect();
+    let mut retirement = authority(&fixture, TEST_PORT, &owner).unwrap();
+    owner.exit();
+    retirement.retire().unwrap();
+    for (port, bytes) in others {
+        assert_eq!(lock_bytes(&fixture, port), bytes, "pair {port} changed");
+    }
+}
+
+#[test]
+fn repeated_start_stop_cycles_reuse_one_pair_beyond_pool_size() {
+    let _sockets = SOCKETS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let fixture = Fixture::new();
+    let namespace = fixture.open_test_pair();
+    for _ in 0..66 {
+        let mut owner = Owner::start();
+        verified_active(&namespace, &fixture, TEST_PORT, &owner);
+        let mut retirement = authority(&fixture, TEST_PORT, &owner).unwrap();
+        owner.exit();
+        retirement.retire().unwrap();
+    }
+    assert_eq!(fixture.read(TEST_PORT).state, State::Retired);
 }

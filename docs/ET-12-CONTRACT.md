@@ -130,6 +130,20 @@ shared state-order test. The intent test now reads and asserts the persistence
 error, and a focused test reads and asserts the spawn error, without lint
 allowances.
 
+## Owner decision (2026-11-23): macOS retirement after a proven stop
+
+This supersedes the deferral below for one path only. `VERIFIED_ACTIVE` now
+records the verified console owner (`macos_process`: PID and `ps` start
+time). `stop` takes the pair lock before shutdown and writes `RETIRED` only
+after that exact owner has exited (a zombie counts as exited; a different
+start time means PID reuse), neither port has a TCP listener, and both
+loopback ports bind. Acquisition reuses such a `RETIRED` record under the same
+lock. It skips a `VERIFIED_ACTIVE` record with a recorded owner without
+rewriting it, and leaves `QUARANTINED` untouched. Crashes, failed stops,
+legacy records without an owner, and every other post-intent state keep the
+earlier fail-closed behaviour. Complete descendant quiescence is still not
+proven; the accepted proof is port quiescence plus exit of the exact owner.
+
 ## Deferred boundary: retirement and reconciliation
 
 This wave does not implement automatic retirement or reuse. Any uncertain

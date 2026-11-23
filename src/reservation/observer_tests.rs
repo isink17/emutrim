@@ -13,6 +13,7 @@ fn observer_preserves_unknown_and_quarantine_semantics() {
         }),
         state: State::Quarantined,
         windows_job: None,
+        macos_process: None,
     };
     let items = inventory_items(vec![
         ReservationInfo {
@@ -53,6 +54,7 @@ fn observer_reports_retired_with_auditable_identity_and_without_quarantine() {
             process_id: Some(42),
             process_creation_ticks: Some(1234),
         }),
+        macos_process: None,
     };
     let item = inventory_items(vec![ReservationInfo {
         port: 5554,

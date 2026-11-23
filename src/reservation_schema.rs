@@ -38,6 +38,16 @@ pub(crate) struct Record {
     pub state: State,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub windows_job: Option<WindowsJobIdentity>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub macos_process: Option<MacosProcessIdentity>,
+}
+
+/// The verified console owner of a macOS launch; `start_time` is `ps -o lstart=`.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct MacosProcessIdentity {
+    pub pid: u32,
+    pub start_time: String,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -114,8 +124,29 @@ impl Record {
                 return Err(invalid("invalid Windows Job ownership metadata"));
             }
         }
-        if record.state == State::Retired && record.windows_job.is_none() {
-            return Err(invalid("retired record lacks Windows Job identity"));
+        if let Some(process) = &record.macos_process {
+            if record.windows_job.is_some()
+                || process.pid == 0
+                || process.pid > i32::MAX as u32
+                || process.start_time.is_empty()
+                || process.start_time.len() > 64
+                || !process
+                    .start_time
+                    .bytes()
+                    .all(|byte| byte.is_ascii_graphic() || byte == b' ')
+                || !matches!(
+                    record.state,
+                    State::VerifiedActive | State::Retired | State::Quarantined
+                )
+            {
+                return Err(invalid("invalid macOS process ownership metadata"));
+            }
+        }
+        if record.state == State::Retired
+            && record.windows_job.is_none()
+            && record.macos_process.is_none()
+        {
+            return Err(invalid("retired record lacks launch process identity"));
         }
         Ok(record)
     }
