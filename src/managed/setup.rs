@@ -509,7 +509,11 @@ pub(super) fn run(layout: &Layout) -> io::Result<()> {
             if !package_installed(layout, package)? {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
-                    format!("SDK package {package} remains absent after installation"),
+                    // sdkmanager exits 0 when it skips packages whose licenses were declined.
+                    format!(
+                        "SDK package {package} remains absent after installation; if licenses were not accepted, accept them interactively and rerun: {}",
+                        install_hint(&tool, layout, &missing)
+                    ),
                 ));
             }
         }
