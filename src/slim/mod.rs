@@ -159,18 +159,10 @@ pub fn slim(addr: SocketAddr, serial: &str, options: &Options) -> io::Result<usi
         ));
     }
     let planned = targets(&installed, &options.keep, &options.skip);
-    for package in &planned {
-        println!(
-            "  {} {}",
-            if options.dry_run {
-                "would disable"
-            } else {
-                "disable"
-            },
-            package
-        );
-    }
     if options.dry_run {
+        for package in &planned {
+            println!("  would disable {package}");
+        }
         return Ok(planned.len());
     }
 
@@ -212,6 +204,7 @@ pub fn slim(addr: SocketAddr, serial: &str, options: &Options) -> io::Result<usi
     for package in planned {
         let output = run(addr, serial, &format!("pm disable-user --user 0 {package}"))?;
         if output.contains("disabled-user") || output.contains("new state") {
+            println!("  disable {package}");
             changed += 1;
         } else {
             return Err(io::Error::other(format!(
