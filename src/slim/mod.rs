@@ -48,7 +48,11 @@ fn persist_state(addr: SocketAddr, serial: &str, state: &State) -> io::Result<()
             "state record read-back did not match; no guest changes made",
         ));
     }
+    // Read-back only proves the page cache. Without sync a cold boot after an
+    // emulator kill can leave an empty record while the guest stays slimmed.
+    run(addr, serial, "sync")?;
     run(addr, serial, &format!("mv {temporary} {STATE_PATH}"))?;
+    run(addr, serial, "sync")?;
     if run(addr, serial, &format!("cat {STATE_PATH}"))? != encoded {
         return Err(io::Error::other(
             "state record verification failed; no guest changes made",
@@ -60,6 +64,7 @@ fn persist_state(addr: SocketAddr, serial: &str, state: &State) -> io::Result<()
 fn persist_remaining(addr: SocketAddr, serial: &str, state: &State) -> io::Result<()> {
     if state.disabled.is_empty() && state.settings.is_empty() {
         run(addr, serial, &format!("rm -f {STATE_PATH}"))?;
+        run(addr, serial, "sync")?;
         Ok(())
     } else {
         persist_state(addr, serial, state)
