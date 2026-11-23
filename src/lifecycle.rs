@@ -160,8 +160,7 @@ fn run_reserved_launch(
             .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "AVD config has no parent"))?
             .to_path_buf(),
     };
-    let mut unavailable = 0usize;
-    let mut occupied = 0usize;
+    let mut skipped = SkippedPairs::default();
     let candidates = reservation_candidates(requested_port);
     for port in candidates.iter().copied() {
         #[cfg(windows)]
@@ -189,7 +188,7 @@ fn run_reserved_launch(
                 ));
             }
             Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
-                unavailable += 1;
+                skipped.count(&error);
                 continue;
             }
             Err(error) => {
@@ -203,7 +202,7 @@ fn run_reserved_launch(
             &mut reservation,
             |reservation| reservation.confirm_sockets(),
             |reservation| reservation.abort_before_intent(),
-            &mut occupied,
+            &mut skipped.socket_occupied,
             |reservation, error| quarantine_error(reservation, error),
         )? {
             continue;
@@ -237,10 +236,62 @@ fn run_reserved_launch(
             },
         );
     }
-    Err(io::Error::new(
-        io::ErrorKind::AddrNotAvailable,
-        format!("no safe Emulator console/ADB reservation available in {} ({} pair(s); {unavailable} unavailable, {occupied} socket-occupied)", if requested_port.is_some() { "the explicitly requested pair" } else { "the supported pool" }, reservation_candidates(requested_port).len()),
-    ))
+    Err(skipped.exhausted(requested_port.is_some(), candidates.len()))
+}
+
+/// Pairs skipped during one acquisition pass, by the reason acquisition proved.
+#[cfg(any(windows, all(target_os = "macos", target_arch = "aarch64")))]
+#[derive(Debug, Default)]
+struct SkippedPairs {
+    quarantined: usize,
+    lock_held: usize,
+    post_intent: usize,
+    unclassified: usize,
+    socket_occupied: usize,
+}
+
+#[cfg(any(windows, all(target_os = "macos", target_arch = "aarch64")))]
+impl SkippedPairs {
+    fn count(&mut self, error: &io::Error) {
+        use crate::reservation_acquisition::Unavailable;
+        *match Unavailable::of(error) {
+            Some(Unavailable::Quarantined) => &mut self.quarantined,
+            Some(Unavailable::LockHeld) => &mut self.lock_held,
+            #[cfg(windows)]
+            Some(Unavailable::PostIntent) => &mut self.post_intent,
+            None => &mut self.unclassified,
+        } += 1;
+    }
+
+    fn exhausted(&self, explicit: bool, candidates: usize) -> io::Error {
+        let scope = if explicit {
+            "the explicitly requested pair"
+        } else {
+            "the supported pool"
+        };
+        let mut reasons = format!(
+            "{} quarantined, {} locked by another reservation holder, {} socket-occupied",
+            self.quarantined, self.lock_held, self.socket_occupied
+        );
+        if self.post_intent > 0 {
+            reasons.push_str(&format!(", {} post-intent", self.post_intent));
+        }
+        if self.unclassified > 0 {
+            reasons.push_str(&format!(
+                ", {} unavailable (unclassified)",
+                self.unclassified
+            ));
+        }
+        let mut message = format!(
+            "no safe Emulator console/ADB reservation available in {scope} ({candidates} pair(s): {reasons})"
+        );
+        if self.quarantined > 0 {
+            message.push_str(
+                "; quarantined reservations were not reclaimed automatically (inspect with `emutrim devices`)",
+            );
+        }
+        io::Error::new(io::ErrorKind::AddrNotAvailable, message)
+    }
 }
 
 #[cfg(any(test, windows, all(target_os = "macos", target_arch = "aarch64")))]
@@ -1431,5 +1482,165 @@ mod tests {
         unrelated.kill().unwrap();
         unrelated.wait().unwrap();
         assert!(unrelated_alive, "unrelated process was killed");
+    }
+
+    #[test]
+    #[cfg(any(windows, all(target_os = "macos", target_arch = "aarch64")))]
+    fn exhausted_pool_counts_each_skip_reason_and_states_quarantine_is_kept() {
+        use crate::reservation_acquisition::Unavailable;
+        let mut skipped = SkippedPairs::default();
+        for error in [
+            Unavailable::Quarantined.error(),
+            Unavailable::Quarantined.error(),
+            Unavailable::LockHeld.error(),
+            io::Error::new(io::ErrorKind::WouldBlock, "untyped"),
+        ] {
+            skipped.count(&error);
+        }
+        skipped.socket_occupied = 1;
+        let error = skipped.exhausted(false, 5);
+        assert_eq!(error.kind(), io::ErrorKind::AddrNotAvailable);
+        assert_eq!(
+            error.to_string(),
+            "no safe Emulator console/ADB reservation available in the supported pool (5 pair(s): \
+             2 quarantined, 1 locked by another reservation holder, 1 socket-occupied, \
+             1 unavailable (unclassified)); quarantined reservations were not reclaimed \
+             automatically (inspect with `emutrim devices`)"
+        );
+    }
+
+    #[test]
+    #[cfg(any(windows, all(target_os = "macos", target_arch = "aarch64")))]
+    fn exhausted_pool_without_quarantine_omits_reclaim_note() {
+        let mut skipped = SkippedPairs::default();
+        skipped.count(&crate::reservation_acquisition::Unavailable::LockHeld.error());
+        assert_eq!(
+            skipped.exhausted(true, 1).to_string(),
+            "no safe Emulator console/ADB reservation available in the explicitly requested pair \
+             (1 pair(s): 0 quarantined, 1 locked by another reservation holder, 0 socket-occupied)"
+        );
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn windows_post_intent_pairs_are_counted_separately_from_quarantine() {
+        use crate::reservation_acquisition::Unavailable;
+        let mut skipped = SkippedPairs::default();
+        skipped.count(&Unavailable::PostIntent.error());
+        skipped.count(&Unavailable::Quarantined.error());
+        let message = skipped.exhausted(false, 2).to_string();
+        assert!(message.contains("(2 pair(s): 1 quarantined, 0 locked by another reservation holder, 0 socket-occupied, 1 post-intent)"));
+        assert!(message.contains("not reclaimed automatically"));
+    }
+
+    #[test]
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    fn pool_diagnostics_classify_real_candidates_without_reclaiming_quarantine() {
+        use crate::reservation_acquisition::{Namespace, Unavailable};
+        use crate::reservation_schema::{AvdIdentity, Record, State};
+
+        let root = crate::test_support::temp_root("quarantine-diagnostics");
+        let path = root.join("reservations");
+        let namespace = Namespace::open(&path).unwrap();
+        let avd = AvdIdentity {
+            name: "Alpha".into(),
+            path: root.join("Alpha.avd"),
+        };
+        let write = |port: u16, state: State| {
+            let record = Record {
+                schema_version: 1,
+                port,
+                serial: format!("emulator-{port}"),
+                avd: Some(avd.clone()),
+                state,
+                windows_job: None,
+            };
+            std::fs::write(
+                path.join(format!("{port}.lock")),
+                serde_json::to_vec(&record).unwrap(),
+            )
+            .unwrap();
+        };
+        let state = |port: u16| {
+            Record::parse(
+                &std::fs::read(path.join(format!("{port}.lock"))).unwrap(),
+                port,
+            )
+            .unwrap()
+            .state
+        };
+        write(5554, State::Quarantined);
+        write(5556, State::VerifiedActive);
+        write(5558, State::LaunchIntent);
+        write(5560, State::SpawnedUnverified);
+        let held = namespace.acquire(5562, avd.clone()).unwrap();
+        std::fs::write(path.join("5566.lock"), b"not a reservation record").unwrap();
+
+        let pass = || {
+            let candidates = [5554, 5556, 5558, 5560, 5562];
+            let mut skipped = SkippedPairs::default();
+            std::thread::scope(|scope| {
+                scope
+                    .spawn(|| {
+                        let concurrent = Namespace::open(&path).unwrap();
+                        for port in candidates {
+                            let error = concurrent.acquire(port, avd.clone()).err().unwrap();
+                            assert_eq!(error.kind(), io::ErrorKind::WouldBlock, "{port}");
+                            skipped.count(&error);
+                        }
+                    })
+                    .join()
+                    .unwrap();
+            });
+            assert_eq!(
+                skipped.quarantined + skipped.lock_held + skipped.unclassified,
+                candidates.len()
+            );
+            skipped
+        };
+        for _ in 0..2 {
+            let skipped = pass();
+            assert_eq!((skipped.quarantined, skipped.lock_held), (4, 1));
+            assert_eq!(skipped.unclassified, 0);
+            for port in [5554, 5556, 5558, 5560] {
+                assert_eq!(state(port), State::Quarantined, "{port}");
+            }
+        }
+
+        let mut all_quarantined = SkippedPairs::default();
+        for port in [5554, 5556, 5558, 5560] {
+            all_quarantined.count(&namespace.acquire(port, avd.clone()).err().unwrap());
+        }
+        assert!(all_quarantined
+            .exhausted(false, 4)
+            .to_string()
+            .contains("(4 pair(s): 4 quarantined, 0 locked by another reservation holder, 0 socket-occupied); quarantined reservations were not reclaimed"));
+
+        let malformed = namespace.acquire(5566, avd.clone()).err().unwrap();
+        assert_ne!(malformed.kind(), io::ErrorKind::WouldBlock);
+        assert_eq!(Unavailable::of(&malformed), None);
+        assert_eq!(
+            std::fs::read(path.join("5566.lock")).unwrap(),
+            b"not a reservation record"
+        );
+
+        let mut skipped = SkippedPairs::default();
+        let mut acquired = None;
+        for port in [5554, 5564] {
+            match namespace.acquire(port, avd.clone()) {
+                Ok(reservation) => {
+                    acquired = Some((port, reservation));
+                    break;
+                }
+                Err(error) => skipped.count(&error),
+            }
+        }
+        assert_eq!(skipped.quarantined, 1);
+        assert_eq!(acquired.as_ref().map(|(port, _)| *port), Some(5564));
+        assert_eq!(state(5564), State::Reserved);
+        drop(acquired);
+        drop(held);
+        assert!(namespace.acquire(5562, avd.clone()).is_ok());
+        assert_eq!(state(5554), State::Quarantined);
     }
 }

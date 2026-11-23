@@ -1,3 +1,4 @@
+use super::Unavailable;
 use crate::reservation_schema::{
     valid_port, AvdIdentity, Record, State, CONSOLE_PORT_COUNT, FIRST_CONSOLE_PORT,
     LAST_CONSOLE_PORT,
@@ -370,10 +371,7 @@ impl Namespace {
             return Err(invalid("registered lock inode changed"));
         }
         file.try_lock().map_err(|e| match e {
-            TryLockError::WouldBlock => io::Error::new(
-                io::ErrorKind::WouldBlock,
-                "port pair reserved by cooperating process",
-            ),
+            TryLockError::WouldBlock => Unavailable::LockHeld.error(),
             TryLockError::Error(error) => error,
         })?;
         let previous = Record::parse(&bounded_read(&mut file, 16 * 1024)?, port)?;
@@ -388,10 +386,7 @@ impl Namespace {
             State::SafeAbort | State::Reserved | State::SocketsConfirmed => {}
             _ => {
                 reservation.persist(State::Quarantined)?;
-                return Err(io::Error::new(
-                    io::ErrorKind::WouldBlock,
-                    "outstanding launch intent quarantines port pair",
-                ));
+                return Err(Unavailable::Quarantined.error());
             }
         }
         reservation.record.avd = Some(avd);
