@@ -9,7 +9,8 @@
 
 - Use CodeGraph first for navigation; refresh its index when stale and verify findings in source.
 - Inspect callers and nearby tests before editing. Make the smallest coherent safe patch; preserve current architecture unless evidence requires change.
-- Use RTK-backed commands when the active Windows RTK skill requires them. Keep terminal output terse.
+- Use RTK-condensed output where the global integration provides it; re-run raw whenever exit codes, warnings, or failures need full fidelity. Keep agent prose terse (Caveman) and changes minimal (Ponytail), but never drop failures, test counts, SHAs, blockers, tests, or ownership checks.
+- Local development: run cargo through `scripts/dev-env.sh` so generated files stay in the ignored `.emutrim-dev/` (`docs/DEVELOPMENT.md`). Architecture: `docs/ARCHITECTURE.md`; test layers and qualification levels: `docs/TESTING.md`.
 - Run targeted checks while iterating. For meaningful code changes, run applicable full checks before closeout: `cargo fmt --check`, `cargo test`, `cargo clippy --all-targets --all-features -- -D warnings`, `cargo build --release`.
 - Do not add dependencies, async runtimes, or frameworks without demonstrated need.
 
@@ -34,8 +35,12 @@ Safety order: physical target refusal; resolved emulator identity; boot complete
 
 ## Repo skills
 
-- `emutrim-core`: general architecture and engineering workflow.
+- `emutrim-core`: architecture, CodeGraph navigation, and build/test workflow.
 - `emutrim-adb`: ADB protocol, tracking, transport, and shell execution changes.
 - `emutrim-safety`: guest mutation, profiles, state, and restore changes.
 - `emutrim-windows-avd`: Windows SDK/AVD discovery, config, launch, and 16 KB behavior.
 - `emutrim-macos-avd`: Apple Silicon SDK/AVD paths and fail-closed emulator launch identity.
+- `emutrim-lifecycle-safety`: start/stop/reset/clear, reservations, Job/process ownership, and runtime actions in agent sessions.
+- `emutrim-release-qualification`: qualification levels, Windows acceptance, and release gates.
+
+Skills live in `.agents/skills/<name>/SKILL.md`; read the matching file before working in its area.
