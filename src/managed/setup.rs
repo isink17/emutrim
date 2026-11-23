@@ -944,6 +944,7 @@ fn install_hint(tool: &AndroidSdkTool, layout: &Layout, packages: &[String]) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::temp_root;
 
     const CATALOG: &str = "\
 system-images/android-36/google_apis/x86_64 5.0.0 description\n\
@@ -1143,83 +1144,6 @@ system-images/android-37.1/google_apis_ps16k/arm64-v8a 1.0.0 description\n";
 
         assert!(repair_managed_avd_ram(&layout, "EmuTrim_Managed", &image).is_err());
         assert_eq!(fs::read_to_string(config).unwrap(), original);
-    }
-
-    struct TempRoot(PathBuf);
-
-    impl TempRoot {
-        /// `create_dir` fails on an existing path, so a pre-existing directory is never claimed.
-        fn claim(path: PathBuf) -> Self {
-            fs::create_dir(&path).unwrap();
-            Self(path)
-        }
-    }
-
-    impl std::ops::Deref for TempRoot {
-        type Target = Path;
-        fn deref(&self) -> &Path {
-            &self.0
-        }
-    }
-
-    impl Drop for TempRoot {
-        fn drop(&mut self) {
-            if let Err(error) = fs::remove_dir_all(&self.0) {
-                if !std::thread::panicking() {
-                    panic!("removing test root {}: {error}", self.0.display());
-                }
-            }
-        }
-    }
-
-    fn temp_base() -> PathBuf {
-        let base = env::temp_dir();
-        // macOS temp sits under the /var symlink, which managed path checks reject.
-        #[cfg(not(windows))]
-        let base = base.canonicalize().unwrap();
-        base
-    }
-
-    fn temp_root(label: &str) -> TempRoot {
-        static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-        TempRoot::claim(temp_base().join(format!(
-            "emutrim-setup-{label}-{}-{}",
-            std::process::id(),
-            NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-        )))
-    }
-
-    #[test]
-    fn temp_roots_are_unique_owned_and_removed_after_normal_exit_and_panic() {
-        let base = temp_base();
-        let (first, second) = (temp_root("isolation"), temp_root("isolation"));
-        assert_ne!(first.0, second.0);
-        assert_eq!(first.parent(), Some(base.as_path()));
-        let paths = [first.0.clone(), second.0.clone()];
-        fs::write(first.join("owned"), "x").unwrap();
-        drop((first, second));
-        assert!(paths.iter().all(|path| !path.exists()));
-
-        let mut unwound = None;
-        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let root = temp_root("panic");
-            fs::create_dir_all(root.join("managed/avd")).unwrap();
-            unwound = Some(root.0.clone());
-            panic!("expected test panic");
-        }));
-        assert!(result.is_err());
-        assert!(!unwound.unwrap().exists());
-    }
-
-    #[test]
-    fn temp_root_never_claims_or_removes_a_pre_existing_directory() {
-        let outer = temp_root("pre-existing");
-        let unrelated = outer.join("unrelated");
-        fs::create_dir(&unrelated).unwrap();
-        fs::write(unrelated.join("keep"), "keep").unwrap();
-        let claimed = std::panic::catch_unwind(|| TempRoot::claim(unrelated.clone()));
-        assert!(claimed.is_err());
-        assert_eq!(fs::read_to_string(unrelated.join("keep")).unwrap(), "keep");
     }
 
     fn fixture_layout(root: PathBuf) -> Layout {
