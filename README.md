@@ -187,7 +187,7 @@ Measured Windows idle results did **not** show RAM savings. They showed a modest
 
 EmuTrim skills use the open [Agent Skills format](https://agentskills.io/specification). Current clients with documented support include Codex, Cursor, Kimi Code, and GitHub Copilot. Claude Code supports Agent Skills too, but uses `.claude/skills/` for project skills.
 
-When working on EmuTrim, the repository's `.agents/skills/` directory contains five development skills for contributors. Codex, Cursor, Kimi Code, and GitHub Copilot discover them directly after cloning. For Claude Code, use the compatible installer to target its directory:
+When working on EmuTrim, the repository's `.agents/skills/` directory contains seven development skills for contributors. Codex, Cursor, Kimi Code, and GitHub Copilot discover them directly after cloning. For Claude Code, use the compatible installer to target its directory:
 
 ```sh
 npm exec --yes --package=skills@1.7.0 -- skills add isink17/emutrim --skill emutrim-core --agent claude-code
