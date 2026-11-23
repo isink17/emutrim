@@ -541,27 +541,20 @@ fn safe_avd_name(name: &str) -> bool {
         && name
             .bytes()
             .all(|c| c.is_ascii_alphanumeric() || b"._-".contains(&c));
-    if !valid {
-        return false;
-    }
-    #[cfg(windows)]
-    {
-        let stem = name
-            .split('.')
-            .next()
-            .unwrap_or_default()
-            .to_ascii_uppercase();
-        if matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL")
-            || ["COM", "LPT"].iter().any(|prefix| {
-                stem.strip_prefix(prefix).is_some_and(|digit| {
-                    digit.len() == 1 && matches!(digit.as_bytes()[0], b'1'..=b'9')
-                })
-            })
-        {
-            return false;
-        }
-    }
-    true
+    valid && !(cfg!(windows) && is_windows_reserved_device_name(name))
+}
+
+fn is_windows_reserved_device_name(name: &str) -> bool {
+    let stem = name
+        .split('.')
+        .next()
+        .unwrap_or_default()
+        .to_ascii_uppercase();
+    matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL")
+        || ["COM", "LPT"].iter().any(|prefix| {
+            stem.strip_prefix(prefix)
+                .is_some_and(|digit| digit.len() == 1 && matches!(digit.as_bytes()[0], b'1'..=b'9'))
+        })
 }
 
 fn canonical_avd_root(layout: &Layout) -> io::Result<PathBuf> {
@@ -1428,6 +1421,28 @@ mod tests {
             io::ErrorKind::NotFound
         );
         fs::remove_dir_all(layout.root).unwrap();
+    }
+
+    #[test]
+    fn windows_reserved_device_names_are_refused_only_on_windows() {
+        for reserved in [
+            "CON", "prn", "Aux.avd", "nul", "COM1", "com9.x", "LPT1", "lpt9",
+        ] {
+            assert!(is_windows_reserved_device_name(reserved), "{reserved}");
+            assert_eq!(safe_avd_name(reserved), !cfg!(windows), "{reserved}");
+        }
+        for allowed in [
+            "CONSOLE",
+            "COM",
+            "COM0",
+            "COM10",
+            "LPT0",
+            "Pixel_CON",
+            "AUXX",
+        ] {
+            assert!(!is_windows_reserved_device_name(allowed), "{allowed}");
+            assert!(safe_avd_name(allowed), "{allowed}");
+        }
     }
 
     #[test]
