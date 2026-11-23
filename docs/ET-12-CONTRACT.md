@@ -71,7 +71,10 @@ and will be quarantined rather than reused on later acquisition.
 The supported pool has 65 pairs. Held or post-intent pairs are skipped;
 socket-occupied pairs can return to pre-intent `SAFE_ABORT` and be skipped.
 Malformed or unsafe namespace state stops launch. Exhaustion returns an
-explicit fail-closed error. Windows remains on its existing allocation path;
+explicit fail-closed error that counts the skipped pairs by proven reason
+(quarantined, locked by another reservation holder, socket-occupied, and on
+Windows post-intent) and states that quarantined reservations were not
+reclaimed automatically. Windows remains on its existing allocation path;
 ET-22 still owns Windows qualification.
 
 Implementation status: integration is implemented and lifecycle/acquisition
