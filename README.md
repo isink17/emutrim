@@ -183,7 +183,7 @@ Running AVDs and uncertain console authentication are refused for `clear`; stop 
 
 ## Validation and benchmarks
 
-CI runs formatting, tests, Clippy, and release builds on Windows, macOS, and Linux. That establishes build/core coverage, not runtime support on every platform. Windows and Apple Silicon macOS runtime support is qualified only on documented disposable images; see [Test Lab](docs/TEST-LAB.md) for test-asset isolation and [ET-12 contract](docs/ET-12-CONTRACT.md) for reservation acceptance status. Live image checks are specific configurations, not broad Android-version qualification.
+The development CI workflow is currently disabled; while it is off, the local gate (`cargo fmt --check`, `cargo test`, Clippy with `-D warnings` including the Windows cross-target, and `cargo build --release`) is the check of record. When enabled, it runs on Linux only. Release builds run on Windows, macOS, and Linux from version tags. Build coverage is not runtime support on every platform. Windows and Apple Silicon macOS runtime support is qualified only on documented disposable images; see [Test Lab](docs/TEST-LAB.md) for test-asset isolation and [ET-12 contract](docs/ET-12-CONTRACT.md) for reservation acceptance status. Live image checks are specific configurations, not broad Android-version qualification.
 
 Measured Windows idle results did **not** show RAM savings. They showed a modest lower idle CPU signal in the tested setup. A small single-host startup comparison does not establish a general version advantage. These measurements make no general performance claim, and no macOS benchmark is claimed. See [benchmark methodology and results](docs/BENCHMARKS.md).
 
