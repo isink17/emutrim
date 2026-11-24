@@ -5,6 +5,8 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 const STOP_TIMEOUT: Duration = Duration::from_secs(30);
+// Each poll runs lsof, which scans every process; 100 ms polling cost ~27% CPU during stop.
+const SHUTDOWN_POLL: Duration = Duration::from_millis(250);
 
 trait ProcessLiveness {
     fn is_alive(&mut self) -> io::Result<bool>;
@@ -448,9 +450,7 @@ fn wait_until_stopped<'a>(
                 ),
             ));
         }
-        thread::sleep(
-            Duration::from_millis(100).min(deadline.saturating_duration_since(Instant::now())),
-        );
+        thread::sleep(SHUTDOWN_POLL.min(deadline.saturating_duration_since(Instant::now())));
     }
 }
 
@@ -1110,6 +1110,24 @@ mod tests {
         assert!(start.elapsed() < Duration::from_millis(200));
         assert_eq!(&*ops.events.borrow(), &["helper"]);
         assert!(ops.watched_pids.borrow().is_empty());
+    }
+
+    #[test]
+    fn clean_shutdown_settles_with_few_console_probes() {
+        let ops = FakeOps::default();
+        ops.kills.borrow_mut().push(5554);
+        let mut processes = process_watches(&ops, 42);
+        ops.process_states.borrow_mut().push_back(false);
+        wait_until_stopped(
+            5554,
+            "emulator-5554",
+            42,
+            Instant::now() + Duration::from_secs(5),
+            &ops,
+            &mut processes,
+        )
+        .unwrap();
+        assert!(ops.owner_events.borrow().len() <= 6);
     }
 
     #[test]
