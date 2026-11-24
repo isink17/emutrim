@@ -56,7 +56,7 @@ pub(crate) fn inventory_items(records: Vec<ReservationInfo>) -> Vec<InventoryIte
             let (state, schema_version, avd_name, avd_path, quarantined) = match item.record {
                 Some(record) => (
                     match (record.state, record.avd.is_none()) {
-                        (State::SafeAbort, true) => "unknown",
+                        (State::SafeAbort, true) => "unused",
                         (State::Reserved, _) => "reserved",
                         (State::SocketsConfirmed, _) => "sockets-confirmed",
                         (State::LaunchIntent, _) => "launch-intent",
