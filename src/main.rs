@@ -300,15 +300,36 @@ fn tune(args: Vec<String>) -> io::Result<()> {
     println!("tuned {name}; backup config.ini.emutrim.bak preserved");
     Ok(())
 }
+fn sdk_adb(sdk: &std::path::Path) -> std::path::PathBuf {
+    sdk.join("platform-tools")
+        .join(if cfg!(windows) { "adb.exe" } else { "adb" })
+}
+
+fn same_adb(listener: &std::path::Path, expected: &std::path::Path) -> bool {
+    if cfg!(windows) {
+        listener
+            .to_string_lossy()
+            .eq_ignore_ascii_case(&expected.to_string_lossy())
+    } else {
+        listener == expected
+            || matches!(
+                (listener.canonicalize(), expected.canonicalize()),
+                (Ok(a), Ok(b)) if a == b
+            )
+    }
+}
+
 fn adb_start_hint(sdk: Option<&std::path::Path>) -> String {
-    let adb = if cfg!(windows) { "adb.exe" } else { "adb" };
     match sdk {
         Some(sdk) => format!(
             "start the ADB server with: \"{}\" start-server",
-            sdk.join("platform-tools").join(adb).display()
+            sdk_adb(sdk).display()
         ),
         None => {
-            format!("start the ADB server with: <ANDROID_SDK>/platform-tools/{adb} start-server")
+            format!(
+                "start the ADB server with: {} start-server",
+                sdk_adb(std::path::Path::new("<ANDROID_SDK>")).display()
+            )
         }
     }
 }
@@ -651,11 +672,8 @@ fn doctor(args: Vec<String>) -> io::Result<()> {
             if let Some(sdk) = &sdk {
                 match platform::tcp_listener_image(5037) {
                     Ok(Some((pid, path))) => {
-                        let expected = sdk.join("platform-tools").join("adb.exe");
-                        if path
-                            .to_string_lossy()
-                            .eq_ignore_ascii_case(&expected.to_string_lossy())
-                        {
+                        let expected = sdk_adb(sdk);
+                        if same_adb(&path, &expected) {
                             report_check(
                                 "PASS",
                                 &format!("ADB server listener: PID {pid}; {}", path.display()),
@@ -1434,6 +1452,23 @@ mod target_tests {
             )
         );
         assert!(adb_start_hint(None).contains("<ANDROID_SDK>"));
+    }
+
+    #[test]
+    fn doctor_listener_matches_the_platform_sdk_adb() {
+        let sdk = std::path::Path::new("/sdk");
+        let expected = sdk_adb(sdk);
+        assert!(same_adb(&expected, &expected));
+        assert!(!same_adb(std::path::Path::new("/other/adb"), &expected));
+        if cfg!(windows) {
+            assert!(expected.ends_with("platform-tools/adb.exe"));
+            assert!(same_adb(
+                std::path::Path::new(&expected.to_string_lossy().to_uppercase()),
+                &expected
+            ));
+        } else {
+            assert!(expected.ends_with("platform-tools/adb"));
+        }
     }
 
     #[test]
