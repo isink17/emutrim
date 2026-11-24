@@ -980,7 +980,7 @@ fn other_process_or_launch_identity_gets_no_retirement_authority() {
 
     // Same PID, different start time: a reused PID never proves the recorded launch.
     let mut stale = fixture.read(TEST_PORT);
-    stale.macos_process.as_mut().unwrap().start_time = "Thu Jan  1 00:00:00 1970".into();
+    stale.macos_process.as_mut().unwrap().start_time = "native-v1:1.000001".into();
     fs::write(
         fixture.root.join(format!("{TEST_PORT}.lock")),
         serde_json::to_vec(&stale).unwrap(),
@@ -1207,6 +1207,29 @@ fn malformed_native_identity_never_grants_retirement() {
     rewrite_owner_start(&fixture, "native-v1:12x.000001");
     let before = lock_bytes(&fixture, TEST_PORT);
     owner.exit();
+    assert!(Namespace::open(&fixture.root)
+        .unwrap()
+        .open_for_retirement(
+            TEST_PORT,
+            &format!("emulator-{TEST_PORT}"),
+            "Alpha",
+            owner.0.id()
+        )
+        .is_err());
+    assert_eq!(lock_bytes(&fixture, TEST_PORT), before);
+}
+
+#[test]
+fn legacy_identity_mismatch_on_live_pid_never_grants_retirement() {
+    let _sockets = SOCKETS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let fixture = Fixture::new();
+    let namespace = fixture.open_test_pair();
+    let owner = Owner::start();
+    verified_active(&namespace, &fixture, TEST_PORT, &owner);
+    rewrite_owner_start(&fixture, "Thu Jan  1 00:00:00 1970");
+    let before = lock_bytes(&fixture, TEST_PORT);
     assert!(Namespace::open(&fixture.root)
         .unwrap()
         .open_for_retirement(

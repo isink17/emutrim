@@ -94,11 +94,19 @@ impl ProcessWatch {
                 NativeStatus::Absent => false,
             });
         }
-        // Legacy identities are compared in their original ps representation.
+        // Legacy lstart text depends on TZ and locale, so a mismatch on a live PID may still
+        // be the recorded process: unknown, never exited.
         match process_status(self.pid) {
-            Ok((start_time, zombie)) => {
-                Ok(start_time == self.start_time && (zombie_counts || !zombie))
+            Ok((start_time, zombie)) if start_time == self.start_time => {
+                Ok(zombie_counts || !zombie)
             }
+            Ok(_) => Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "process {} status unknown: legacy start time differs from ps",
+                    self.pid
+                ),
+            )),
             Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
             Err(error) => Err(error),
         }
@@ -612,14 +620,15 @@ mod tests {
         let legacy = ProcessWatch::recorded(child.id(), &lstart);
         assert!(legacy.is_alive().unwrap());
         assert!(legacy.same_process().unwrap());
-        assert!(
-            !ProcessWatch::recorded(child.id(), "Thu Jan  1 00:00:00 1970")
-                .is_alive()
-                .unwrap()
+        let mismatch = ProcessWatch::recorded(child.id(), "Thu Jan  1 00:00:00 1970");
+        assert_eq!(
+            mismatch.same_process().unwrap_err().kind(),
+            io::ErrorKind::InvalidData
         );
         child.kill().unwrap();
         child.wait().unwrap();
         assert!(!legacy.is_alive().unwrap());
+        assert!(!mismatch.same_process().unwrap());
     }
 
     #[test]
