@@ -13,6 +13,8 @@ mod macos;
 
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 pub(crate) use macos::inspect;
+#[cfg(all(test, target_os = "macos", target_arch = "aarch64"))]
+pub(crate) use macos::inspect_at;
 
 #[cfg(windows)]
 pub(crate) use crate::reservation_acquisition::inspect_windows as inspect;

@@ -1308,6 +1308,7 @@ impl Namespace {
                     avd: None,
                     state: State::SafeAbort,
                     windows_job: None,
+                    macos_process: None,
                 };
                 let bytes = serde_json::to_vec(&record)?;
                 Record::parse(&bytes, port)?;

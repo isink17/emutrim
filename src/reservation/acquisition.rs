@@ -2,7 +2,9 @@
 #[path = "acquisition_macos.rs"]
 mod macos;
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-pub(crate) use macos::{native_namespace_path, Namespace, Reservation};
+pub(crate) use macos::{
+    native_namespace_path, open_retirement_authority, Namespace, Reservation, Retirement,
+};
 #[cfg(windows)]
 #[path = "acquisition_windows.rs"]
 mod windows;
@@ -27,8 +29,6 @@ pub(crate) fn native_namespace_path() -> std::io::Result<std::path::PathBuf> {
 pub(crate) enum Unavailable {
     LockHeld,
     Quarantined,
-    /// Windows only: macOS quarantines post-intent records instead of skipping them.
-    #[cfg(windows)]
     PostIntent,
 }
 
@@ -49,7 +49,6 @@ impl std::fmt::Display for Unavailable {
         f.write_str(match self {
             Self::LockHeld => "port pair reserved by cooperating process",
             Self::Quarantined => "outstanding launch intent quarantines port pair",
-            #[cfg(windows)]
             Self::PostIntent => "post-intent port pair remains unavailable",
         })
     }

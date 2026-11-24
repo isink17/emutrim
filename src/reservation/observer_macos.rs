@@ -206,6 +206,14 @@ fn identity(metadata: &Metadata) -> Inode {
     }
 }
 
+// Darwin assigns st_dev at mount time, so a persisted device number goes stale across reboots.
+fn registered(persisted: Inode, device: u64) -> Inode {
+    Inode {
+        device,
+        inode: persisted.inode,
+    }
+}
+
 fn private_file(path: &Path) -> io::Result<File> {
     let before = fs::symlink_metadata(path)?;
     if !before.is_file()
@@ -244,7 +252,10 @@ struct Manifest {
 }
 
 pub(crate) fn inspect() -> io::Result<Vec<ReservationInfo>> {
-    let root = native_namespace_path()?;
+    inspect_at(&native_namespace_path()?)
+}
+
+pub(crate) fn inspect_at(root: &Path) -> io::Result<Vec<ReservationInfo>> {
     if !root.is_absolute()
         || root
             .components()
@@ -256,7 +267,7 @@ pub(crate) fn inspect() -> io::Result<Vec<ReservationInfo>> {
         root.parent()
             .ok_or_else(|| invalid("namespace has no parent"))?,
     )?;
-    let metadata = match fs::symlink_metadata(&root) {
+    let metadata = match fs::symlink_metadata(root) {
         Ok(metadata) => metadata,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
         Err(error) => return Err(error),
@@ -264,7 +275,7 @@ pub(crate) fn inspect() -> io::Result<Vec<ReservationInfo>> {
     if !metadata.is_dir() || metadata.uid() != uid()? || metadata.mode() & 0o7777 != 0o700 {
         return Err(invalid("unsafe reservation namespace"));
     }
-    no_acl(&open_no_follow(&root)?)?;
+    no_acl(&open_no_follow(root)?)?;
     let mut manifest_file = private_file(&root.join("manifest.json")).map_err(|error| {
         if error.kind() == io::ErrorKind::NotFound {
             invalid("incomplete or malformed namespace manifest")
@@ -274,8 +285,13 @@ pub(crate) fn inspect() -> io::Result<Vec<ReservationInfo>> {
     })?;
     let manifest: Manifest = serde_json::from_slice(&bounded_read(&mut manifest_file, 16 * 1024)?)
         .map_err(|_| invalid("incomplete or malformed namespace manifest"))?;
+    let parent = fs::symlink_metadata(root.parent().unwrap())?;
+    if parent.dev() != metadata.dev() {
+        return Err(invalid("reservation namespace is on a different volume"));
+    }
+    let device = metadata.dev();
     if manifest.schema_version != 1
-        || manifest.root != identity(&metadata)
+        || registered(manifest.root, device) != identity(&metadata)
         || manifest.pairs.len() != CONSOLE_PORT_COUNT
     {
         return Err(invalid("namespace manifest identity mismatch"));
@@ -286,7 +302,10 @@ pub(crate) fn inspect() -> io::Result<Vec<ReservationInfo>> {
         let path = root.join(format!("{port}.lock"));
         let result = (|| {
             let mut file = private_file(&path)?;
-            let expected = manifest.pairs[usize::from((port - FIRST_CONSOLE_PORT) / 2)];
+            let expected = registered(
+                manifest.pairs[usize::from((port - FIRST_CONSOLE_PORT) / 2)],
+                device,
+            );
             if identity(&file.metadata()?) != expected {
                 return Err(io::Error::new(
                     io::ErrorKind::PermissionDenied,
@@ -319,8 +338,8 @@ pub(crate) fn inspect() -> io::Result<Vec<ReservationInfo>> {
         });
     }
     validate_ancestors(root.parent().unwrap())?;
-    let final_root = fs::symlink_metadata(&root)?;
-    if identity(&final_root) != manifest.root || !final_root.is_dir() {
+    let final_root = fs::symlink_metadata(root)?;
+    if identity(&final_root) != registered(manifest.root, device) || !final_root.is_dir() {
         return Err(invalid("reservation namespace changed"));
     }
     let mut final_manifest = private_file(&root.join("manifest.json"))?;

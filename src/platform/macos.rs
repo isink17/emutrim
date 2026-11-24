@@ -44,20 +44,58 @@ impl ProcessWatch {
     pub fn open(pid: u32) -> io::Result<Self> {
         Ok(Self {
             pid,
-            start_time: process_start_time(pid)?,
+            start_time: process_status(pid)?.0,
         })
     }
 
+    /// A watch on an identity recorded earlier; a different start time means PID reuse.
+    pub fn recorded(pid: u32, start_time: &str) -> Self {
+        Self {
+            pid,
+            start_time: start_time.to_owned(),
+        }
+    }
+
+    pub fn pid(&self) -> u32 {
+        self.pid
+    }
+
+    pub fn start_time(&self) -> &str {
+        &self.start_time
+    }
+
     pub fn is_alive(&self) -> io::Result<bool> {
-        match process_start_time(self.pid) {
-            Ok(start_time) => Ok(start_time == self.start_time),
+        match process_status(self.pid) {
+            // A zombie has exited. Integrated reset stops the emulator it spawned
+            // itself, so its unreaped child stays a zombie until EmuTrim exits.
+            Ok((start_time, zombie)) => Ok(start_time == self.start_time && !zombie),
             Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
             Err(error) => Err(error),
         }
     }
 }
 
-fn process_start_time(pid: u32) -> io::Result<String> {
+/// The live console owner of `port`, proven to descend from `launch_pid`.
+pub fn launch_console_owner(port: u16, launch_pid: u32) -> io::Result<ProcessWatch> {
+    let changed = || {
+        io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "console owner is not the verified launch",
+        )
+    };
+    let owner = console_owner_pid(port)?.ok_or_else(changed)?;
+    if !belongs_to_launch(owner, launch_pid)? {
+        return Err(changed());
+    }
+    let watch = ProcessWatch::open(owner)?;
+    if console_owner_pid(port)? != Some(owner) || !watch.is_alive()? {
+        return Err(changed());
+    }
+    Ok(watch)
+}
+
+/// Start time and whether the process is a zombie.
+fn process_status(pid: u32) -> io::Result<(String, bool)> {
     if pid == 0 || pid > i32::MAX as u32 {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -66,25 +104,39 @@ fn process_start_time(pid: u32) -> io::Result<String> {
     }
     let pid_arg = pid.to_string();
     let output = Command::new(PS)
-        .args(["-o", "lstart=", "-p", &pid_arg])
-        .output()?;
-    if !output.status.success() {
-        return Err(io::Error::new(
-            io::ErrorKind::NotFound,
-            format!("process {pid} unavailable"),
-        ));
-    }
-    parse_process_start_time(&output.stdout, pid)
+        .args(["-o", "lstart=,stat=", "-p", &pid_arg])
+        .output()
+        .map_err(|error| io::Error::other(format!("cannot inspect process {pid}: {error}")))?;
+    classify_process_status(output.status.code(), &output.stdout, &output.stderr, pid)
 }
 
-fn parse_process_start_time(output: &[u8], pid: u32) -> io::Result<String> {
+/// NotFound only for ps's silent exit 1 with no rows; every other failure is unknown status.
+fn classify_process_status(
+    code: Option<i32>,
+    stdout: &[u8],
+    stderr: &[u8],
+    pid: u32,
+) -> io::Result<(String, bool)> {
+    match code {
+        Some(0) => parse_process_status(stdout, pid),
+        Some(1) if stdout.is_empty() && stderr.is_empty() => Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            format!("process {pid} absent"),
+        )),
+        _ => Err(io::Error::other(format!(
+            "process {pid} status unknown: ps exit {code:?}"
+        ))),
+    }
+}
+
+fn parse_process_status(output: &[u8], pid: u32) -> io::Result<(String, bool)> {
     let text = std::str::from_utf8(output)
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "ps start time is not UTF-8"))?;
     let mut lines = text.lines().map(str::trim).filter(|line| !line.is_empty());
     let start_time = lines.next().ok_or_else(|| {
         io::Error::new(
-            io::ErrorKind::NotFound,
-            format!("process {pid} unavailable"),
+            io::ErrorKind::InvalidData,
+            format!("ps reported success without a row for process {pid}"),
         )
     })?;
     if lines.next().is_some() {
@@ -93,7 +145,15 @@ fn parse_process_start_time(output: &[u8], pid: u32) -> io::Result<String> {
             "malformed ps start time output",
         ));
     }
-    Ok(start_time.to_owned())
+    match start_time.rsplit_once(char::is_whitespace) {
+        Some((start_time, stat)) if !stat.is_empty() && !start_time.trim().is_empty() => {
+            Ok((start_time.trim().to_owned(), stat.starts_with('Z')))
+        }
+        _ => Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "malformed ps process status output",
+        )),
+    }
 }
 
 fn parse_lsof_pids(output: &[u8]) -> io::Result<Option<u32>> {
@@ -300,14 +360,62 @@ mod tests {
     }
 
     #[test]
-    fn process_start_time_parser_requires_one_nonempty_row() {
+    fn process_status_parser_requires_one_row_with_start_time_and_state() {
         assert_eq!(
-            parse_process_start_time(b"Mon Sep 29 18:20:49 2026\n", 99).unwrap(),
-            "Mon Sep 29 18:20:49 2026"
+            parse_process_status(b"Mon Sep 29 18:20:49 2026     Ss\n", 99).unwrap(),
+            ("Mon Sep 29 18:20:49 2026".to_owned(), false)
         );
-        assert!(parse_process_start_time(b"", 99).is_err());
-        assert!(parse_process_start_time(b"first\nsecond\n", 99).is_err());
-        assert!(parse_process_start_time(b"\xff", 99).is_err());
+        assert_eq!(
+            parse_process_status(b"Mon Sep 29 18:20:49 2026     Z\n", 99).unwrap(),
+            ("Mon Sep 29 18:20:49 2026".to_owned(), true)
+        );
+        assert!(parse_process_status(b"", 99).is_err());
+        assert!(parse_process_status(b"Ss\n", 99).is_err());
+        assert!(parse_process_status(b"first\nsecond\n", 99).is_err());
+        assert!(parse_process_status(b"\xff", 99).is_err());
+    }
+
+    #[test]
+    fn only_silent_ps_exit_one_proves_process_absent() {
+        let kind = |code, out: &[u8], err: &[u8]| {
+            classify_process_status(code, out, err, 99)
+                .unwrap_err()
+                .kind()
+        };
+        assert_eq!(kind(Some(1), b"", b""), io::ErrorKind::NotFound);
+        for (code, out, err) in [
+            (
+                Some(1),
+                b"".as_slice(),
+                b"ps: process id too large\n".as_slice(),
+            ),
+            (Some(1), b"partial", b""),
+            (Some(2), b"", b""),
+            (None, b"", b""),
+            (Some(0), b"", b""),
+        ] {
+            assert_ne!(kind(code, out, err), io::ErrorKind::NotFound);
+        }
+        assert!(
+            classify_process_status(Some(0), b"Mon Sep 29 18:20:49 2026 Z\n", b"", 99)
+                .unwrap()
+                .1
+        );
+    }
+
+    #[test]
+    fn unreaped_exited_child_is_not_alive() {
+        let mut child = Command::new("/usr/bin/true").spawn().unwrap();
+        let watch = ProcessWatch::open(child.id()).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while watch.is_alive().unwrap() {
+            assert!(
+                Instant::now() < deadline,
+                "exited child still reported alive"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        child.wait().unwrap();
     }
 
     #[test]

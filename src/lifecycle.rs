@@ -224,7 +224,7 @@ fn run_reserved_launch(
             &mut reservation,
             || command.spawn(),
             |child| {
-                wait_for_launch(
+                let verified = wait_for_launch(
                     child,
                     name,
                     serial,
@@ -232,7 +232,13 @@ fn run_reserved_launch(
                     true,
                     platform::belongs_to_launch,
                     timings,
-                )
+                )?;
+                let owner = platform::launch_console_owner(port, verified.launch_pid)?;
+                let owner = crate::reservation_schema::MacosProcessIdentity {
+                    pid: owner.pid(),
+                    start_time: owner.start_time().into(),
+                };
+                Ok((verified, owner))
             },
         );
     }
@@ -257,7 +263,6 @@ impl SkippedPairs {
         *match Unavailable::of(error) {
             Some(Unavailable::Quarantined) => &mut self.quarantined,
             Some(Unavailable::LockHeld) => &mut self.lock_held,
-            #[cfg(windows)]
             Some(Unavailable::PostIntent) => &mut self.post_intent,
             None => &mut self.unclassified,
         } += 1;
@@ -407,7 +412,7 @@ fn persist_intent_then_spawn_with_hook<T>(
 pub(crate) fn run_reserved_transaction<L: OwnedLaunch, T>(
     reservation: &mut crate::reservation_acquisition::Reservation<'_>,
     spawn: impl FnOnce() -> io::Result<L>,
-    verify: impl FnOnce(&mut L) -> io::Result<T>,
+    verify: impl FnOnce(&mut L) -> io::Result<(T, crate::reservation_schema::MacosProcessIdentity)>,
 ) -> io::Result<T> {
     run_reserved_transaction_with_hook(reservation, spawn, verify, || {})
 }
@@ -416,7 +421,7 @@ pub(crate) fn run_reserved_transaction<L: OwnedLaunch, T>(
 pub(crate) fn run_reserved_transaction_with_hook<L: OwnedLaunch, T>(
     reservation: &mut crate::reservation_acquisition::Reservation<'_>,
     spawn: impl FnOnce() -> io::Result<L>,
-    verify: impl FnOnce(&mut L) -> io::Result<T>,
+    verify: impl FnOnce(&mut L) -> io::Result<(T, crate::reservation_schema::MacosProcessIdentity)>,
     before_spawn: impl FnOnce(),
 ) -> io::Result<T> {
     let mut launch = match persist_intent_then_spawn_with_hook(
@@ -446,7 +451,7 @@ pub(crate) fn run_reserved_transaction_with_hook<L: OwnedLaunch, T>(
         ));
     }
     match verify(&mut launch) {
-        Ok(verified) => match reservation.verified_active() {
+        Ok((verified, owner)) => match reservation.verified_active(owner) {
             Ok(()) => Ok(verified),
             Err(primary) => {
                 let cleanup = cleanup_owned_launch(&mut launch);
@@ -1554,6 +1559,7 @@ mod tests {
                 avd: Some(avd.clone()),
                 state,
                 windows_job: None,
+                macos_process: None,
             };
             std::fs::write(
                 path.join(format!("{port}.lock")),
