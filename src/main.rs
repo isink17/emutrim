@@ -1189,9 +1189,11 @@ fn watch(config: Config) -> io::Result<()> {
         }
     );
     let mut state = WatchState::default();
+    let mut last_connect_error = None;
     loop {
         match Tracker::connect(addr) {
             Ok(mut tracker) => {
+                last_connect_error = None;
                 println!("  connected; blocked on ADB device events...");
                 loop {
                     let snapshot = match tracker.next_snapshot() {
@@ -1223,7 +1225,9 @@ fn watch(config: Config) -> io::Result<()> {
                 }
             }
             Err(err) => {
-                eprintln!("cannot connect to ADB server at {addr}: {err}; retrying in 2s");
+                if first_report(&mut last_connect_error, err.to_string()) {
+                    eprintln!("cannot connect to ADB server at {addr}: {err}; retrying every 2s");
+                }
                 thread::sleep(Duration::from_secs(2));
             }
         }
@@ -1389,12 +1393,30 @@ fn wait_for_boot_until(
     }
     Ok(BootWait::TimedOut)
 }
+/// True when `message` differs from the last reported one, so repeated retries print once.
+fn first_report(last: &mut Option<String>, message: String) -> bool {
+    if last.as_ref() == Some(&message) {
+        return false;
+    }
+    *last = Some(message);
+    true
+}
 fn watch_target_matches(target: Option<&str>, serial: &str) -> bool {
     target.is_none_or(|target| target == serial)
 }
 #[cfg(test)]
 mod target_tests {
     use super::*;
+
+    #[test]
+    fn repeated_connect_errors_are_reported_once_until_they_change() {
+        let mut last = None;
+        assert!(first_report(&mut last, "refused".into()));
+        assert!(!first_report(&mut last, "refused".into()));
+        assert!(first_report(&mut last, "timed out".into()));
+        last = None;
+        assert!(first_report(&mut last, "refused".into()));
+    }
     use crate::adb::test_support::{frame, FakeAdb};
     use crate::adb::track::parse_snapshot;
     use std::collections::VecDeque;
