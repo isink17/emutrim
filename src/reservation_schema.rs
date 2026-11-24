@@ -42,7 +42,8 @@ pub(crate) struct Record {
     pub macos_process: Option<MacosProcessIdentity>,
 }
 
-/// The verified console owner of a macOS launch; `start_time` is `ps -o lstart=`.
+/// The verified console owner of a macOS launch; `start_time` is `native-v1:<sec>.<usec>`
+/// or, in records written before it, a legacy `ps -o lstart=` string.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct MacosProcessIdentity {

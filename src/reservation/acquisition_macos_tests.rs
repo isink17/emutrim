@@ -1095,15 +1095,15 @@ fn failed_or_abandoned_retirement_leaves_pair_unavailable() {
     owner.exit();
     assert_eq!(lock_bytes(&fixture, TEST_PORT), recorded);
     // Without a stop that observed the exit, the dead owner proves nothing.
-    assert!(Namespace::open(&fixture.root)
-        .unwrap()
-        .open_for_retirement(
+    assert!(!matches!(
+        Namespace::open(&fixture.root).unwrap().open_for_retirement(
             TEST_PORT,
             &format!("emulator-{TEST_PORT}"),
             "Alpha",
             owner.0.id()
-        )
-        .is_err());
+        ),
+        Ok(Some(_))
+    ));
     let error = namespace.acquire(TEST_PORT, fixture.avd()).err().unwrap();
     assert_eq!(
         crate::reservation_acquisition::Unavailable::of(&error),
@@ -1156,4 +1156,65 @@ fn repeated_start_stop_cycles_reuse_one_pair_beyond_pool_size() {
         retirement.retire().unwrap();
     }
     assert_eq!(fixture.read(TEST_PORT).state, State::Retired);
+}
+
+fn rewrite_owner_start(fixture: &Fixture, start_time: &str) {
+    let mut record = fixture.read(TEST_PORT);
+    record.macos_process.as_mut().unwrap().start_time = start_time.into();
+    fs::write(
+        fixture.root.join(format!("{TEST_PORT}.lock")),
+        serde_json::to_vec(&record).unwrap(),
+    )
+    .unwrap();
+}
+
+#[test]
+fn legacy_lstart_record_still_retires_after_exit() {
+    let _sockets = SOCKETS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let fixture = Fixture::new();
+    let namespace = fixture.open_test_pair();
+    let mut owner = Owner::start();
+    verified_active(&namespace, &fixture, TEST_PORT, &owner);
+    let output = Command::new("/bin/ps")
+        .args(["-o", "lstart=", "-p", &owner.0.id().to_string()])
+        .output()
+        .unwrap();
+    let lstart = String::from_utf8(output.stdout).unwrap().trim().to_owned();
+    rewrite_owner_start(&fixture, &lstart);
+    let mut retirement = authority(&fixture, TEST_PORT, &owner).unwrap();
+    assert_eq!(
+        retirement.retire().unwrap_err().kind(),
+        io::ErrorKind::WouldBlock
+    );
+    owner.exit();
+    retirement.retire().unwrap();
+    let retired = fixture.read(TEST_PORT);
+    assert_eq!(retired.state, State::Retired);
+    assert_eq!(retired.macos_process.unwrap().start_time, lstart);
+}
+
+#[test]
+fn malformed_native_identity_never_grants_retirement() {
+    let _sockets = SOCKETS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let fixture = Fixture::new();
+    let namespace = fixture.open_test_pair();
+    let mut owner = Owner::start();
+    verified_active(&namespace, &fixture, TEST_PORT, &owner);
+    rewrite_owner_start(&fixture, "native-v1:12x.000001");
+    let before = lock_bytes(&fixture, TEST_PORT);
+    owner.exit();
+    assert!(Namespace::open(&fixture.root)
+        .unwrap()
+        .open_for_retirement(
+            TEST_PORT,
+            &format!("emulator-{TEST_PORT}"),
+            "Alpha",
+            owner.0.id()
+        )
+        .is_err());
+    assert_eq!(lock_bytes(&fixture, TEST_PORT), before);
 }
