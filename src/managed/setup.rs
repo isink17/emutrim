@@ -494,6 +494,10 @@ pub(super) fn run(layout: &Layout) -> io::Result<()> {
             Some(tool) => tool,
             None => discover_tool(layout)?.0,
         };
+        println!(
+            "{}",
+            install_notice(&missing, &install_hint(&tool, layout, &missing))
+        );
         if !tool.install(layout, &missing)? {
             return Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
@@ -569,7 +573,22 @@ pub(super) fn run(layout: &Layout) -> io::Result<()> {
     if fresh {
         println!("managed system image: {package}");
     }
+    println!("{}", ready_message(&name));
     Ok(())
+}
+
+fn install_notice(missing: &[String], license_hint: &str) -> String {
+    format!(
+        "installing SDK packages: {}\n\
+         estimate for a full first-time setup: about 7 GB disk for SDK packages plus up to 6 GB for the AVD once used \
+         (measured on Apple Silicon with API 37; download size is smaller and varies)\n\
+         licenses are never accepted automatically; to review and accept them first, run: {license_hint}",
+        missing.join(", ")
+    )
+}
+
+fn ready_message(name: &str) -> String {
+    format!("managed AVD name: {name}\nstart it with: emutrim start {name} --managed --headless")
 }
 
 fn repair_managed_avd_ram(layout: &Layout, name: &str, image: &SystemImage) -> io::Result<bool> {
@@ -948,6 +967,19 @@ fn install_hint(tool: &AndroidSdkTool, layout: &Layout, packages: &[String]) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn setup_messages_label_estimates_and_name_the_real_avd() {
+        let notice = install_notice(&["emulator".into()], "sdkmanager --licenses");
+        assert!(notice.contains("installing SDK packages: emulator"));
+        assert!(notice.contains("estimate for a full first-time setup:"));
+        assert!(notice.contains("never accepted automatically"));
+        assert!(notice.ends_with("sdkmanager --licenses"));
+        assert_eq!(
+            ready_message("EmuTrim_X"),
+            "managed AVD name: EmuTrim_X\nstart it with: emutrim start EmuTrim_X --managed --headless"
+        );
+    }
     use crate::test_support::temp_root;
 
     const CATALOG: &str = "\

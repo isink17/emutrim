@@ -300,6 +300,19 @@ fn tune(args: Vec<String>) -> io::Result<()> {
     println!("tuned {name}; backup config.ini.emutrim.bak preserved");
     Ok(())
 }
+fn adb_start_hint(sdk: Option<&std::path::Path>) -> String {
+    let adb = if cfg!(windows) { "adb.exe" } else { "adb" };
+    match sdk {
+        Some(sdk) => format!(
+            "start the ADB server with: \"{}\" start-server",
+            sdk.join("platform-tools").join(adb).display()
+        ),
+        None => {
+            format!("start the ADB server with: <ANDROID_SDK>/platform-tools/{adb} start-server")
+        }
+    }
+}
+
 fn start(args: Vec<String>) -> io::Result<()> {
     let managed = args.iter().any(|arg| arg == "--managed");
     let args: Vec<String> = args.into_iter().filter(|arg| arg != "--managed").collect();
@@ -666,6 +679,7 @@ fn doctor(args: Vec<String>) -> io::Result<()> {
         }
         Err(error) => {
             report_check("FAIL", &format!("ADB smart socket: {error}"));
+            report_check("INFO", &adb_start_hint(sdk.as_deref()));
             failures += 1;
             None
         }
@@ -1407,6 +1421,20 @@ fn watch_target_matches(target: Option<&str>, serial: &str) -> bool {
 #[cfg(test)]
 mod target_tests {
     use super::*;
+
+    #[test]
+    fn adb_hint_names_the_selected_sdk_adb() {
+        let adb = if cfg!(windows) { "adb.exe" } else { "adb" };
+        let sdk = std::path::Path::new("/sdk");
+        assert_eq!(
+            adb_start_hint(Some(sdk)),
+            format!(
+                "start the ADB server with: \"{}\" start-server",
+                sdk.join("platform-tools").join(adb).display()
+            )
+        );
+        assert!(adb_start_hint(None).contains("<ANDROID_SDK>"));
+    }
 
     #[test]
     fn repeated_connect_errors_are_reported_once_until_they_change() {
