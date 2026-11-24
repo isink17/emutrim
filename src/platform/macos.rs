@@ -105,14 +105,28 @@ fn process_status(pid: u32) -> io::Result<(String, bool)> {
     let pid_arg = pid.to_string();
     let output = Command::new(PS)
         .args(["-o", "lstart=,stat=", "-p", &pid_arg])
-        .output()?;
-    if !output.status.success() {
-        return Err(io::Error::new(
+        .output()
+        .map_err(|error| io::Error::other(format!("cannot inspect process {pid}: {error}")))?;
+    classify_process_status(output.status.code(), &output.stdout, &output.stderr, pid)
+}
+
+/// NotFound only for ps's silent exit 1 with no rows; every other failure is unknown status.
+fn classify_process_status(
+    code: Option<i32>,
+    stdout: &[u8],
+    stderr: &[u8],
+    pid: u32,
+) -> io::Result<(String, bool)> {
+    match code {
+        Some(0) => parse_process_status(stdout, pid),
+        Some(1) if stdout.is_empty() && stderr.is_empty() => Err(io::Error::new(
             io::ErrorKind::NotFound,
-            format!("process {pid} unavailable"),
-        ));
+            format!("process {pid} absent"),
+        )),
+        _ => Err(io::Error::other(format!(
+            "process {pid} status unknown: ps exit {code:?}"
+        ))),
     }
-    parse_process_status(&output.stdout, pid)
 }
 
 fn parse_process_status(output: &[u8], pid: u32) -> io::Result<(String, bool)> {
@@ -121,8 +135,8 @@ fn parse_process_status(output: &[u8], pid: u32) -> io::Result<(String, bool)> {
     let mut lines = text.lines().map(str::trim).filter(|line| !line.is_empty());
     let start_time = lines.next().ok_or_else(|| {
         io::Error::new(
-            io::ErrorKind::NotFound,
-            format!("process {pid} unavailable"),
+            io::ErrorKind::InvalidData,
+            format!("ps reported success without a row for process {pid}"),
         )
     })?;
     if lines.next().is_some() {
@@ -359,6 +373,34 @@ mod tests {
         assert!(parse_process_status(b"Ss\n", 99).is_err());
         assert!(parse_process_status(b"first\nsecond\n", 99).is_err());
         assert!(parse_process_status(b"\xff", 99).is_err());
+    }
+
+    #[test]
+    fn only_silent_ps_exit_one_proves_process_absent() {
+        let kind = |code, out: &[u8], err: &[u8]| {
+            classify_process_status(code, out, err, 99)
+                .unwrap_err()
+                .kind()
+        };
+        assert_eq!(kind(Some(1), b"", b""), io::ErrorKind::NotFound);
+        for (code, out, err) in [
+            (
+                Some(1),
+                b"".as_slice(),
+                b"ps: process id too large\n".as_slice(),
+            ),
+            (Some(1), b"partial", b""),
+            (Some(2), b"", b""),
+            (None, b"", b""),
+            (Some(0), b"", b""),
+        ] {
+            assert_ne!(kind(code, out, err), io::ErrorKind::NotFound);
+        }
+        assert!(
+            classify_process_status(Some(0), b"Mon Sep 29 18:20:49 2026 Z\n", b"", 99)
+                .unwrap()
+                .1
+        );
     }
 
     #[test]
