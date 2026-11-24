@@ -165,10 +165,12 @@ fn macos_process_identity_is_only_valid_after_verification() {
         let mut valid = record(state);
         valid.windows_job = None;
         valid.macos_process = Some(owner.clone());
-        assert_eq!(
-            Record::parse(&serde_json::to_vec(&valid).unwrap(), 5554).unwrap(),
-            valid
-        );
+        let parsed = Record::parse(&serde_json::to_vec(&valid).unwrap(), 5554);
+        if cfg!(windows) {
+            assert!(parsed.is_err());
+        } else {
+            assert_eq!(parsed.unwrap(), valid);
+        }
     }
     for state in [
         State::Reserved,
@@ -194,4 +196,17 @@ fn macos_process_identity_is_only_valid_after_verification() {
         });
         assert!(Record::parse(&serde_json::to_vec(&invalid).unwrap(), 5554).is_err());
     }
+}
+
+#[test]
+fn windows_never_accepts_macos_process_identity() {
+    let mut retired = record(State::Retired);
+    assert!(!retired.has_foreign_identity(true));
+    retired.windows_job = None;
+    retired.macos_process = Some(super::MacosProcessIdentity {
+        pid: 42,
+        start_time: "Mon Nov 23 21:04:24 2026".into(),
+    });
+    assert!(retired.has_foreign_identity(true));
+    assert!(!retired.has_foreign_identity(false));
 }

@@ -69,6 +69,11 @@ pub(crate) fn valid_port(port: u16) -> bool {
 
 #[cfg(any(test, windows, all(target_os = "macos", target_arch = "aarch64")))]
 impl Record {
+    /// Windows reuses RETIRED only on Job identity, so it never accepts a macOS process.
+    fn has_foreign_identity(&self, windows: bool) -> bool {
+        windows && self.macos_process.is_some()
+    }
+
     pub(crate) fn parse(bytes: &[u8], port: u16) -> io::Result<Self> {
         if bytes.len() > 16 * 1024 {
             return Err(invalid("reservation record exceeds size limit"));
@@ -141,6 +146,9 @@ impl Record {
             {
                 return Err(invalid("invalid macOS process ownership metadata"));
             }
+        }
+        if record.has_foreign_identity(cfg!(windows)) {
+            return Err(invalid("launch identity is not native to this platform"));
         }
         if record.state == State::Retired
             && record.windows_job.is_none()
