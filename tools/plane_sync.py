@@ -20,7 +20,8 @@ ISSUE_URL = "https://github.com/isink17/emutrim/issues/{}"
 GITHUB_API_URL = "https://api.github.com/repos/isink17/emutrim/issues/{}"
 EXTERNAL_SOURCE = "github"
 WORKSPACE = "ivan-dev"
-PROJECT_ID = "01c38088-657a-4efa-af0f-fb95e635b6c4"
+PROJECT_ID = "fbf8e551-219a-4af8-bfc3-9534ccdbe8f5"
+DEFAULT_BASE_URL = "https://api.plane.so"
 OWNERSHIP_MARKER = "<!-- emutrim-plane-sync:v1 -->"
 
 
@@ -30,6 +31,10 @@ class Ticket:
     title: str
     summary: str
     risk: str
+    # Verified Plane Cloud work item (identifier ET-<plane_sequence>) migrated from the
+    # self-hosted project on 2026-10-25. Migrated items keep their migration external identity.
+    plane_sequence: int
+    plane_id: str
 
     @property
     def external_id(self) -> str:
@@ -51,12 +56,12 @@ class Ticket:
 
 
 TICKETS = (
-    Ticket(20, "ET-22 cleanup failure regression tests", "Focused Windows tests and isolated full Rust suite passed.", "Kernel cleanup failure is represented by deterministic injection."),
-    Ticket(21, "ET-22 production Unicode environment and argument integration test", "Production spawn_in_job test verified Unicode environment, quoted argument, Job membership, completion, and zero active processes.", "Windows CI remains the final hosted validation."),
-    Ticket(22, "ET-22 repeated synthetic launches and handle accounting", "Eight sequential production launches completed with zero active Job processes and bounded handle accounting.", "Handle-count tolerance accounts for Windows runtime variability."),
-    Ticket(23, "ET-22 negative CreateProcess launch test", "Invalid executable returned CreateProcessW failure with zero active Job processes and no fallback launch.", "Kernel-level Job assignment failure is covered by existing production guards."),
-    Ticket(24, "ET-22 read-only PR and CI review", "Reviewed exact-head PR and CI carrier; Windows, Linux, and macOS remote checks passed.", "Uncommitted local changes are not covered by remote CI."),
-    Ticket(25, "ET-21 read-only acceptance inventory", "Reviewed packaged validation, preflight, and synthetic evidence without enabling runtime acceptance.", "Approved v1.0 baseline and runtime authorization remain outstanding."),
+    Ticket(20, "ET-22 cleanup failure regression tests", "Focused Windows tests and isolated full Rust suite passed.", "Kernel cleanup failure is represented by deterministic injection.", 27, "0d53c587-b4c5-4038-83de-14b42b92e99b"),
+    Ticket(21, "ET-22 production Unicode environment and argument integration test", "Production spawn_in_job test verified Unicode environment, quoted argument, Job membership, completion, and zero active processes.", "Windows CI remains the final hosted validation.", 28, "da02c098-35a1-428d-b949-1144468424e4"),
+    Ticket(22, "ET-22 repeated synthetic launches and handle accounting", "Eight sequential production launches completed with zero active Job processes and bounded handle accounting.", "Handle-count tolerance accounts for Windows runtime variability.", 29, "de2639e4-8d12-4823-a2c1-771ceb8a5858"),
+    Ticket(23, "ET-22 negative CreateProcess launch test", "Invalid executable returned CreateProcessW failure with zero active Job processes and no fallback launch.", "Kernel-level Job assignment failure is covered by existing production guards.", 30, "4e68873c-6951-46ee-8801-d83ea06d2a1b"),
+    Ticket(24, "ET-22 read-only PR and CI review", "Reviewed exact-head PR and CI carrier; Windows, Linux, and macOS remote checks passed.", "Uncommitted local changes are not covered by remote CI.", 31, "ce86f16d-c3a7-4da0-9cec-bcef7c176bb9"),
+    Ticket(25, "ET-21 read-only acceptance inventory", "Reviewed packaged validation, preflight, and synthetic evidence without enabling runtime acceptance.", "Approved v1.0 baseline and runtime authorization remain outstanding.", 32, "df2caa31-4e19-473b-a304-7c4667b203bb"),
 )
 
 
@@ -171,34 +176,43 @@ def build_plan(plane: Plane) -> list[dict]:
     if collisions:
         detail = "; ".join(f"{key[0]}:{key[1]} ids={[item.get('id') for item in values]}" for key, values in collisions.items())
         raise PlaneError(f"duplicate Plane external identities: {detail}")
-    existing = {key: values[0] for key, values in identities.items()}
+    by_id = {item.get("id"): item for item in items}
     plan = []
     for ticket in TICKETS:
-        item = existing.get((EXTERNAL_SOURCE, ticket.external_id))
+        item = by_id.get(ticket.plane_id)
+        if item is None or item.get("sequence_id") != ticket.plane_sequence:
+            raise PlaneError(f"GitHub issue #{ticket.number}: mapped work item ET-{ticket.plane_sequence} ({ticket.plane_id}) is missing or renumbered")
+        other = [i.get("id") for i in identities.get((EXTERNAL_SOURCE, ticket.external_id), []) if i.get("id") != ticket.plane_id]
+        if other:
+            raise PlaneError(f"GitHub issue #{ticket.number}: ambiguous mapping, also claimed by {other}")
         issue = github_issue(ticket.number)
         if not isinstance(issue, dict) or issue.get("state") not in {"open", "closed"}:
             raise PlaneError(f"GitHub issue #{ticket.number}: invalid state")
-        fields = {
-            "name": issue.get("title") or ticket.title,
-            "description_html": ticket.description(issue),
-            "state": state_ids[github_status(issue)],
-        }
-        if item and not str(item.get("description_html") or "").startswith(OWNERSHIP_MARKER):
-            fields.pop("description_html")
-        owned_fields = {"name": fields["name"], "state": fields["state"]}
-        if "description_html" in fields:
-            owned_fields["description_html"] = fields["description_html"]
-        if item is None:
-            action = "create"
-        elif all((plane_state_value(item.get(key)) if key == "state" else item.get(key)) == value for key, value in owned_fields.items()):
-            action = "noop"
+        names = {ticket.title.casefold(), str(issue.get("title") or "").casefold()}
+        duplicates = [i.get("id") for i in items if i.get("id") != ticket.plane_id and str(i.get("name") or "").casefold() in names]
+        if duplicates:
+            raise PlaneError(f"GitHub issue #{ticket.number}: duplicate work items {duplicates} share its title")
+        desired_state = state_ids[github_status(issue)]
+        current_state = plane_state_value(item.get("state"))
+        if str(item.get("description_html") or "").startswith(OWNERSHIP_MARKER):
+            fields = {
+                "name": issue.get("title") or ticket.title,
+                "description_html": ticket.description(issue),
+                "state": desired_state,
+            }
+            current = {"name": item.get("name"), "description_html": item.get("description_html"), "state": current_state}
+            action = "noop" if current == fields else "update"
         else:
-            action = "update"
+            # Migrated or manually maintained item: only report state drift, never rewrite it.
+            fields = {"state": desired_state}
+            action = "noop" if current_state == desired_state else "conflict"
         plan.append(
             {
                 "ticket": ticket.number,
+                "plane": f"ET-{ticket.plane_sequence}",
                 "action": action,
-                "work_item_id": item.get("id") if item else None,
+                "work_item_id": ticket.plane_id,
+                "current_state": current_state,
                 "fields": fields,
                 "url": ticket.url,
             }
@@ -207,36 +221,29 @@ def build_plan(plane: Plane) -> list[dict]:
 
 
 def apply_plan(plane: Plane, plan: list[dict]) -> list[dict]:
+    unknown = [entry["action"] for entry in plan if entry["action"] not in {"noop", "update", "conflict"}]
+    if unknown:
+        raise PlaneError(f"unknown synchronization action: {unknown[0]}")
+    conflicts = [entry["plane"] for entry in plan if entry["action"] == "conflict"]
+    if conflicts:
+        raise PlaneError(f"state conflicts need owner review; nothing applied: {', '.join(conflicts)}")
     applied = []
     for entry in plan:
         if entry["action"] == "noop":
             applied.append({"ticket": entry["ticket"], "action": "noop", "id": entry["work_item_id"]})
             continue
-        if entry["action"] not in {"create", "update"}:
-            raise PlaneError(f"unknown synchronization action: {entry['action']}")
-        ticket = next(ticket for ticket in TICKETS if ticket.number == entry["ticket"])
-        fields = dict(entry["fields"])
-        fields.update({"external_source": EXTERNAL_SOURCE, "external_id": ticket.external_id})
-        if entry["action"] == "create":
-            fields["project"] = PROJECT_ID
-            result = plane.request(
-                "POST",
-                f"/api/v1/workspaces/{WORKSPACE}/projects/{PROJECT_ID}/work-items/",
-                fields,
-            )
-        else:
-            result = plane.request(
-                "PATCH",
-                f"/api/v1/workspaces/{WORKSPACE}/projects/{PROJECT_ID}/work-items/{entry['work_item_id']}/",
-                fields,
-            )
-        applied.append({"ticket": ticket.number, "action": entry["action"], "id": result.get("id")})
+        result = plane.request(
+            "PATCH",
+            f"/api/v1/workspaces/{WORKSPACE}/projects/{PROJECT_ID}/work-items/{entry['work_item_id']}/",
+            dict(entry["fields"]),
+        )
+        applied.append({"ticket": entry["ticket"], "action": "update", "id": result.get("id")})
     return applied
 
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--base-url", default=os.environ.get("PLANE_BASE_URL", "http://192.168.1.219"))
+    parser.add_argument("--base-url", default=os.environ.get("PLANE_BASE_URL", DEFAULT_BASE_URL))
     parser.add_argument("--apply", action="store_true", help="write mapped fields; omit for dry-run")
     args = parser.parse_args()
     api_key = os.environ.get("PLANE_API_KEY")
