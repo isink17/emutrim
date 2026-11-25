@@ -1,4 +1,4 @@
-use crate::{adb, avd, platform};
+use crate::{adb, avd, managed, platform};
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::thread;
@@ -159,11 +159,37 @@ pub fn run(args: Vec<String>) -> io::Result<()> {
             "usage: stop <SERIAL|AVD>",
         ));
     }
-    match stop_target(&args[0], &SystemStopOps, STOP_TIMEOUT)? {
+    let (expected, _lock) = managed_avd_lock(&args[0])?;
+    match stop_target(&args[0], expected.as_deref(), &SystemStopOps, STOP_TIMEOUT)? {
         StopOutcome::Stopped { port, name } => println!("Stopped emulator-{port} ({name})."),
         StopOutcome::AlreadyStopped { name } => println!("{name} is already stopped."),
     }
     Ok(())
+}
+
+/// Takes the per-AVD lock of a managed target so an external stop cannot race start, reset or
+/// clear of that AVD. For a serial it returns the AVD name the lock was chosen for.
+fn managed_avd_lock(target: &str) -> io::Result<(Option<String>, Option<std::fs::File>)> {
+    let (name, expected) = match avd::console_port(target) {
+        Some(port) => {
+            if SystemStopOps.console_owner_pid(port)?.is_none() {
+                return Err(io::Error::new(
+                    io::ErrorKind::NotFound,
+                    format!("no emulator console owns {target}"),
+                ));
+            }
+            let name = SystemStopOps.avd_name(port)?;
+            (name.clone(), Some(name))
+        }
+        None => (target.to_owned(), None),
+    };
+    let Ok(layout) = managed::Layout::resolve() else {
+        return Ok((expected, None));
+    };
+    if managed::resolve_managed_avd(&layout, &name).is_err() {
+        return Ok((expected, None));
+    }
+    Ok((expected, Some(managed::lock_avd(&layout, &name)?)))
 }
 
 pub(crate) fn stop_launched(serial: &str, expected_name: &str, launch_pid: u32) -> io::Result<()> {
@@ -190,7 +216,13 @@ pub(crate) fn stop_launched(serial: &str, expected_name: &str, launch_pid: u32) 
     stop_authenticated(port, serial, owner, expected_name, &ops, STOP_TIMEOUT)
 }
 
-fn stop_target(target: &str, ops: &impl StopOps, timeout: Duration) -> io::Result<StopOutcome> {
+/// `expected` pins a serial target to the AVD name its per-AVD lock was taken for.
+fn stop_target(
+    target: &str,
+    expected: Option<&str>,
+    ops: &impl StopOps,
+    timeout: Duration,
+) -> io::Result<StopOutcome> {
     let by_serial = avd::console_port(target).is_some();
     let devices = ops.devices()?;
     if known_physical_serial(target, by_serial, &devices) {
@@ -210,6 +242,12 @@ fn stop_target(target: &str, ops: &impl StopOps, timeout: Duration) -> io::Resul
             )
         })?;
         let name = ops.avd_name(port)?;
+        if expected.is_some_and(|expected| !same_avd_name(&name, expected)) {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!("{target} now runs AVD {name:?}, not the AVD selected for locking; refusing stop"),
+            ));
+        }
         verify_identity(port, target, ops)?;
         vec![(port, owner, name)]
     } else {
@@ -1036,10 +1074,20 @@ mod tests {
     }
 
     #[test]
+    fn serial_stop_refuses_console_that_changed_avd_after_locking() {
+        let ops = serial_fake("Pixel", "device");
+        owners(&ops, 5554, [Some(42)]);
+        let error = stop_target("emulator-5554", Some("Locked"), &ops, Duration::ZERO).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+        assert!(error.to_string().contains("\"Pixel\""), "{error}");
+        assert!(ops.kills.borrow().is_empty());
+    }
+
+    #[test]
     fn different_listener_after_shutdown_is_never_adopted() {
         let ops = serial_fake("Pixel", "offline");
         owners(&ops, 5554, [Some(42), Some(42), Some(99)]);
-        let error = stop_target("emulator-5554", &ops, Duration::from_secs(1)).unwrap_err();
+        let error = stop_target("emulator-5554", None, &ops, Duration::from_secs(1)).unwrap_err();
         assert!(error.to_string().contains("reused by PID 99"));
         assert_eq!(&*ops.kills.borrow(), &[5554]);
     }
@@ -1055,7 +1103,7 @@ mod tests {
             ..Default::default()
         };
         owners(&ops, 5554, [Some(42), Some(42), None, None]);
-        let result = stop_target("emulator-5554", &ops, Duration::from_secs(3));
+        let result = stop_target("emulator-5554", None, &ops, Duration::from_secs(3));
         assert!(result.is_ok(), "{result:?}");
         assert_eq!(&*ops.watched_pids.borrow(), &[42, 84]);
     }
@@ -1158,7 +1206,7 @@ mod tests {
             ..Default::default()
         };
         owners(&ops, 5554, [Some(1)]);
-        let error = stop_target("emulator-5554", &ops, Duration::ZERO).unwrap_err();
+        let error = stop_target("emulator-5554", None, &ops, Duration::ZERO).unwrap_err();
         assert!(error
             .to_string()
             .contains("fake console authentication failed"));
@@ -1171,7 +1219,7 @@ mod tests {
         let ops = serial_fake("Pixel", "offline");
         ops.process_states.borrow_mut().push_back(false);
         assert_eq!(
-            stop_target("emulator-5554", &ops, Duration::ZERO)
+            stop_target("emulator-5554", None, &ops, Duration::ZERO)
                 .unwrap_err()
                 .kind(),
             io::ErrorKind::NotFound
@@ -1185,7 +1233,7 @@ mod tests {
             devices: vec![device("emulator-5554", "offline")],
             ..Default::default()
         };
-        let error = stop_target("emulator-5554", &ops, Duration::ZERO).unwrap_err();
+        let error = stop_target("emulator-5554", None, &ops, Duration::ZERO).unwrap_err();
         assert!(error
             .to_string()
             .contains("no emulator console owns emulator-5554"));
@@ -1198,7 +1246,7 @@ mod tests {
         for evidence in [fake_shell("0\n", 0), fake_shell("1\n", 1)] {
             let mut ops = serial_fake("Pixel", "device");
             ops.qemu.insert("emulator-5554".into(), evidence);
-            let error = stop_target("emulator-5554", &ops, Duration::ZERO).unwrap_err();
+            let error = stop_target("emulator-5554", None, &ops, Duration::ZERO).unwrap_err();
             assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
             assert_eq!(
                 &*ops.shells.borrow(),
@@ -1211,7 +1259,7 @@ mod tests {
     #[test]
     fn offline_exact_transport_skips_qemu_then_kills_and_waits_for_disappearance() {
         let ops = serial_fake("Pixel", "offline");
-        let outcome = stop_target("emulator-5554", &ops, Duration::from_secs(3)).unwrap();
+        let outcome = stop_target("emulator-5554", None, &ops, Duration::from_secs(3)).unwrap();
         assert_eq!(
             outcome,
             StopOutcome::Stopped {
@@ -1236,7 +1284,7 @@ mod tests {
             ..Default::default()
         };
         owners(&ops, 5554, [Some(1)]);
-        let error = stop_target("emulator-5554", &ops, Duration::ZERO).unwrap_err();
+        let error = stop_target("emulator-5554", None, &ops, Duration::ZERO).unwrap_err();
         assert!(error
             .to_string()
             .contains("exact ADB transport emulator-5554 not found"));
@@ -1252,7 +1300,7 @@ mod tests {
     fn unauthorized_transport_refuses_without_qemu_or_kill() {
         let ops = serial_fake("Pixel", "unauthorized");
         assert_eq!(
-            stop_target("emulator-5554", &ops, Duration::ZERO)
+            stop_target("emulator-5554", None, &ops, Duration::ZERO)
                 .unwrap_err()
                 .kind(),
             io::ErrorKind::PermissionDenied
@@ -1268,7 +1316,7 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(
-            stop_target("R58M123456A", &ops, Duration::ZERO)
+            stop_target("R58M123456A", None, &ops, Duration::ZERO)
                 .unwrap_err()
                 .kind(),
             io::ErrorKind::PermissionDenied
@@ -1292,7 +1340,7 @@ mod tests {
         owners(&ops, 5554, [Some(10)]);
         owners(&ops, 5556, [Some(11), Some(11), None]);
         assert_eq!(
-            stop_target("Pixel_9_API_36", &ops, Duration::from_secs(3)).unwrap(),
+            stop_target("Pixel_9_API_36", None, &ops, Duration::from_secs(3)).unwrap(),
             StopOutcome::Stopped {
                 port: 5556,
                 name: "Pixel_9_API_36".into()
@@ -1310,7 +1358,7 @@ mod tests {
         let mut ops = FakeOps::default();
         ops.auth_fail.insert(5554);
         owners(&ops, 5554, [Some(10)]);
-        let error = stop_target("Pixel", &ops, Duration::ZERO).unwrap_err();
+        let error = stop_target("Pixel", None, &ops, Duration::ZERO).unwrap_err();
         assert!(error
             .to_string()
             .contains("cannot authenticate console on 5554"));
@@ -1322,7 +1370,7 @@ mod tests {
         let mut ops = serial_fake("Pixel_9_API_36", "device");
         ops.qemu.insert("emulator-5554".into(), fake_shell("0", 0));
         assert_eq!(
-            stop_target("Pixel_9_API_36", &ops, Duration::ZERO)
+            stop_target("Pixel_9_API_36", None, &ops, Duration::ZERO)
                 .unwrap_err()
                 .kind(),
             io::ErrorKind::PermissionDenied
@@ -1334,7 +1382,7 @@ mod tests {
     fn shutdown_error_and_timeout_never_report_success() {
         let mut failed = serial_fake("Pixel", "offline");
         failed.kill_fails = true;
-        assert!(stop_target("emulator-5554", &failed, Duration::ZERO).is_err());
+        assert!(stop_target("emulator-5554", None, &failed, Duration::ZERO).is_err());
         assert_eq!(&*failed.kills.borrow(), &[5554]);
         assert_eq!(
             failed.owner_events.borrow().len(),
@@ -1350,7 +1398,7 @@ mod tests {
         };
         owners(&timeout, 5554, [Some(42), Some(42)]);
         assert_eq!(
-            stop_target("emulator-5554", &timeout, Duration::ZERO)
+            stop_target("emulator-5554", None, &timeout, Duration::ZERO)
                 .unwrap_err()
                 .kind(),
             io::ErrorKind::TimedOut
@@ -1367,7 +1415,7 @@ mod tests {
         };
         owners(&ops, 5554, [Some(10)]);
         assert_eq!(
-            stop_target("Pixel", &ops, Duration::ZERO).unwrap(),
+            stop_target("Pixel", None, &ops, Duration::ZERO).unwrap(),
             StopOutcome::AlreadyStopped {
                 name: "Pixel".into()
             }
@@ -1387,7 +1435,7 @@ mod tests {
         };
         owners(&ops, 5554, [Some(10)]);
         owners(&ops, 5556, [Some(11)]);
-        let error = stop_target("Pixel", &ops, Duration::ZERO).unwrap_err();
+        let error = stop_target("Pixel", None, &ops, Duration::ZERO).unwrap_err();
         assert!(error.to_string().contains("multiple running emulators"));
         no_kill(&ops);
     }

@@ -339,6 +339,10 @@ fn start(args: Vec<String>) -> io::Result<()> {
     let args: Vec<String> = args.into_iter().filter(|arg| arg != "--managed").collect();
     let options = start_args(args)?;
     let layout = managed::Layout::resolve()?;
+    // Held until the launch is verified; afterwards the running process blocks reset and clear.
+    let avd_lock = managed
+        .then(|| managed::lock_avd(&layout, &options.name))
+        .transpose()?;
     managed::reset::refuse_named(&layout, &options.name)?;
     if managed {
         managed::resolve_managed_avd(&layout, &options.name)?;
@@ -360,6 +364,7 @@ fn start(args: Vec<String>) -> io::Result<()> {
             reservation_sha256: options.reservation_sha256,
         },
     )?;
+    drop(avd_lock);
     let serial = launch.serial;
     let result = if options.no_slim {
         Ok(())
