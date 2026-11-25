@@ -1344,24 +1344,12 @@ mod tests {
         assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
         assert!(layout.avd.join("Alpha.avd/userdata.img").exists());
         drop(held);
-        drop(relock(&layout));
         plan.execute_with(&NoConsoles).unwrap();
         let manifest: serde_json::Value =
             serde_json::from_slice(&fs::read(&layout.manifest).unwrap()).unwrap();
         assert_eq!(manifest["avds"], serde_json::json!(["Beta", "Gamma"]));
         assert!(layout.avd.join("Beta.avd/userdata.img").exists());
         fs::remove_dir_all(layout.root).unwrap();
-    }
-
-    /// Another test's child may briefly share a lock descriptor between fork and exec.
-    fn relock(layout: &Layout) -> fs::File {
-        for _ in 0..100 {
-            if let Ok(lock) = lock_manifest(layout) {
-                return lock;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(20));
-        }
-        lock_manifest(layout).unwrap()
     }
 
     #[test]
@@ -1377,7 +1365,6 @@ mod tests {
         assert!(error.to_string().contains("busy"), "{error}");
         assert!(layout.avd.join("Alpha.avd/userdata.img").exists());
         drop(held);
-        drop(relock(&layout));
 
         // A setup or clear starting while clean runs sees the lock, before and after deletion.
         clean_with(&layout, true, |layout| {
@@ -1389,7 +1376,7 @@ mod tests {
         })
         .unwrap();
         assert!(!layout.managed.exists());
-        relock(&layout);
+        lock_manifest(&layout).unwrap();
         fs::remove_dir_all(layout.root).unwrap();
     }
 

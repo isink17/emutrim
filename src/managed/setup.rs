@@ -1526,13 +1526,6 @@ printf 'path=%s\n' "$path" > "$(dirname "$path")/$name.ini"
         assert_eq!(fs::read(&layout.manifest).unwrap(), before);
         assert!(!layout.avd.join("Second.avd").exists());
         drop(held);
-        // Another test's child may briefly share the lock descriptor between fork and exec.
-        for _ in 0..100 {
-            if crate::managed::lock_manifest(&layout).is_ok() {
-                break;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(20));
-        }
         run(&layout, &named("Second", None)).unwrap();
     }
 
