@@ -173,17 +173,19 @@ fn lock_file(path: &Path, busy: &str) -> io::Result<fs::File> {
         Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
         _ => {}
     }
-    let file = OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .write(true)
-        .open(path)?;
+    let file = open_lock_no_follow(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(invalid_manifest("lock is not a regular file"));
+    }
     // A child spawned by any thread briefly shares this descriptor before exec, delaying
     // release by a few milliseconds; only a lock still held after the grace period is busy.
     let deadline = std::time::Instant::now() + std::time::Duration::from_millis(250);
     loop {
         match file.try_lock() {
-            Ok(()) => return Ok(file),
+            Ok(()) => {
+                verify_lock_identity(path, &file)?;
+                return Ok(file);
+            }
             Err(fs::TryLockError::WouldBlock) if std::time::Instant::now() < deadline => {
                 std::thread::sleep(std::time::Duration::from_millis(5));
             }
@@ -193,6 +195,66 @@ fn lock_file(path: &Path, busy: &str) -> io::Result<fs::File> {
             Err(fs::TryLockError::Error(error)) => return Err(error),
         }
     }
+}
+
+#[cfg(unix)]
+fn open_lock_no_follow(path: &Path) -> io::Result<fs::File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    const O_NOFOLLOW: i32 = 0x100;
+    #[cfg(all(target_os = "linux", any(target_arch = "aarch64", target_arch = "arm")))]
+    const O_NOFOLLOW: i32 = 0o100000;
+    #[cfg(all(
+        target_os = "linux",
+        not(any(target_arch = "aarch64", target_arch = "arm"))
+    ))]
+    const O_NOFOLLOW: i32 = 0o400000;
+    OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .custom_flags(O_NOFOLLOW)
+        .mode(0o600)
+        .open(path)
+}
+
+#[cfg(windows)]
+fn open_lock_no_follow(path: &Path) -> io::Result<fs::File> {
+    use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+    const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+    // No FILE_SHARE_DELETE: the lock file cannot be renamed or replaced while held.
+    let file = OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .share_mode(0x1 | 0x2)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)?;
+    if has_reparse_attribute(file.metadata()?.file_attributes()) {
+        return Err(invalid_manifest("lock is a reparse point"));
+    }
+    Ok(file)
+}
+
+/// The locked handle must still be the file at `path`; a rename or swap after open would
+/// leave this process locking an inode other EmuTrim commands no longer reach.
+#[cfg(unix)]
+fn verify_lock_identity(path: &Path, file: &fs::File) -> io::Result<()> {
+    use std::os::unix::fs::MetadataExt;
+    let opened = file.metadata()?;
+    let current = fs::symlink_metadata(path)?;
+    if current.file_type().is_symlink()
+        || !current.is_file()
+        || (current.dev(), current.ino()) != (opened.dev(), opened.ino())
+    {
+        return Err(invalid_manifest("lock file changed while it was opened"));
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn verify_lock_identity(_: &Path, _: &fs::File) -> io::Result<()> {
+    Ok(())
 }
 
 fn status(layout: &Layout) -> io::Result<()> {
@@ -1318,6 +1380,33 @@ mod tests {
                 .unwrap(),
             "10 C:\\sdk\\emulator\\emulator.exe @Beta\n"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn lock_open_never_follows_symlinks_and_detects_swapped_lock_files() {
+        let layout = clear_fixture(&["Alpha"]);
+        fs::create_dir_all(&layout.root).unwrap();
+        let outside = layout.root.join("outside");
+        let link = layout.root.join("link.lock");
+        std::os::unix::fs::symlink(&outside, &link).unwrap();
+        assert!(open_lock_no_follow(&link).is_err());
+        assert!(!outside.exists());
+        assert!(lock_file(&link, "busy").is_err());
+
+        let path = layout.root.join("swap.lock");
+        let file = open_lock_no_follow(&path).unwrap();
+        verify_lock_identity(&path, &file).unwrap();
+        fs::rename(&path, layout.root.join("moved.lock")).unwrap();
+        fs::write(&path, b"").unwrap();
+        assert_eq!(
+            verify_lock_identity(&path, &file).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+        fs::remove_file(&path).unwrap();
+        std::os::unix::fs::symlink(layout.root.join("moved.lock"), &path).unwrap();
+        assert!(verify_lock_identity(&path, &file).is_err());
+        fs::remove_dir_all(layout.root).unwrap();
     }
 
     #[test]
