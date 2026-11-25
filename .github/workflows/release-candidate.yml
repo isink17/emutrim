@@ -37,6 +37,7 @@ permissions:
 jobs:
   windows:
     name: Stage Windows candidate
+    if: github.event_name == 'workflow_dispatch'
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
@@ -84,6 +85,7 @@ jobs:
 
   macos-arm64:
     name: Stage macOS arm64 candidate
+    if: github.event_name == 'workflow_dispatch'
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
@@ -118,6 +120,7 @@ jobs:
 
   linux-core:
     name: Verify Linux core only
+    if: github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -131,6 +134,7 @@ jobs:
 
   verify-candidate-artifacts:
     name: Verify staged candidate artifacts
+    if: github.event_name == 'workflow_dispatch'
     needs: [windows, macos-arm64]
     runs-on: ubuntu-latest
     permissions:

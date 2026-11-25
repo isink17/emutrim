@@ -16,6 +16,7 @@ pub(super) fn record(state: State) -> Record {
         }),
         state,
         windows_job,
+        macos_process: None,
     }
 }
 
@@ -152,4 +153,60 @@ fn supported_port_range_has_exact_even_console_boundaries() {
     assert!(valid_port(5682));
     assert!(!valid_port(5555));
     assert!(!valid_port(5684));
+}
+
+#[test]
+fn macos_process_identity_is_only_valid_after_verification() {
+    let owner = super::MacosProcessIdentity {
+        pid: 42,
+        start_time: "Mon Nov 23 21:04:24 2026".into(),
+    };
+    for state in [State::VerifiedActive, State::Retired, State::Quarantined] {
+        let mut valid = record(state);
+        valid.windows_job = None;
+        valid.macos_process = Some(owner.clone());
+        let parsed = Record::parse(&serde_json::to_vec(&valid).unwrap(), 5554);
+        if cfg!(windows) {
+            assert!(parsed.is_err());
+        } else {
+            assert_eq!(parsed.unwrap(), valid);
+        }
+    }
+    for state in [
+        State::Reserved,
+        State::SocketsConfirmed,
+        State::LaunchIntent,
+        State::SpawnedUnverified,
+    ] {
+        let mut invalid = record(state);
+        invalid.macos_process = Some(owner.clone());
+        assert!(Record::parse(&serde_json::to_vec(&invalid).unwrap(), 5554).is_err());
+    }
+    let mut both = record(State::Retired);
+    both.macos_process = Some(owner.clone());
+    assert!(Record::parse(&serde_json::to_vec(&both).unwrap(), 5554).is_err());
+    let mut anonymous = record(State::Retired);
+    anonymous.windows_job = None;
+    assert!(Record::parse(&serde_json::to_vec(&anonymous).unwrap(), 5554).is_err());
+    for (pid, start_time) in [(0, "Mon"), (42, ""), (42, "bad\ntime")] {
+        let mut invalid = record(State::VerifiedActive);
+        invalid.macos_process = Some(super::MacosProcessIdentity {
+            pid,
+            start_time: start_time.into(),
+        });
+        assert!(Record::parse(&serde_json::to_vec(&invalid).unwrap(), 5554).is_err());
+    }
+}
+
+#[test]
+fn windows_never_accepts_macos_process_identity() {
+    let mut retired = record(State::Retired);
+    assert!(!retired.has_foreign_identity(true));
+    retired.windows_job = None;
+    retired.macos_process = Some(super::MacosProcessIdentity {
+        pid: 42,
+        start_time: "Mon Nov 23 21:04:24 2026".into(),
+    });
+    assert!(retired.has_foreign_identity(true));
+    assert!(!retired.has_foreign_identity(false));
 }

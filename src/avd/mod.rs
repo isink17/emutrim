@@ -676,7 +676,7 @@ fn launch_args(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::{SystemTime, UNIX_EPOCH};
+    use crate::test_support::{temp_root, TempRoot};
 
     #[test]
     fn sdk_discovery_prefers_android_home_then_sdk_root() {
@@ -1001,18 +1001,9 @@ mod tests {
     }
     #[test]
     fn tune_preserves_unrelated_config_and_backup() {
-        let path = env::temp_dir().join(format!(
-            "emutrim-{}-config.ini",
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        fs::write(
-            &path,
+        let (_root, path) = temp_config(
             "hw.ramSize=2048\ntarget=android-31\ncustom.key=keep\nhw.gpu.mode=auto\nhw.audioInput=no\nhw.camera.back=none\nimage.sysdir.1=system-images;android-31;google_apis;x86_64\n",
-        )
-        .unwrap();
+        );
         tune_file(&path, Some(1536)).unwrap();
         let edited = fs::read_to_string(&path).unwrap();
         assert!(edited.contains("hw.ramSize=1536\n"));
@@ -1024,20 +1015,14 @@ mod tests {
             fs::read_to_string(path.with_extension("ini.emutrim.bak")).unwrap(),
             "hw.ramSize=2048\ntarget=android-31\ncustom.key=keep\nhw.gpu.mode=auto\nhw.audioInput=no\nhw.camera.back=none\nimage.sysdir.1=system-images;android-31;google_apis;x86_64\n"
         );
-        let _ = fs::remove_file(path.with_extension("ini.emutrim.bak"));
-        let _ = fs::remove_file(path);
     }
 
-    fn temp_config(text: &str) -> PathBuf {
-        let path = env::temp_dir().join(format!(
-            "emutrim-{}-config.ini",
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
+    // Bind the root to a named variable: dropping it removes the config and its backup.
+    fn temp_config(text: &str) -> (TempRoot, PathBuf) {
+        let root = temp_root("avd-config");
+        let path = root.join("config.ini");
         fs::write(&path, text).unwrap();
-        path
+        (root, path)
     }
 
     #[test]
@@ -1059,19 +1044,17 @@ mod tests {
                 "4096",
             ),
         ] {
-            let path = temp_config(&format!("target={target}\nimage.sysdir.1={image}\n"));
+            let (_root, path) = temp_config(&format!("target={target}\nimage.sysdir.1={image}\n"));
             tune_file(&path, None).unwrap();
             assert!(fs::read_to_string(&path)
                 .unwrap()
                 .contains(&format!("hw.ramSize={expected}\n")));
-            let _ = fs::remove_file(path.with_extension("ini.emutrim.bak"));
-            let _ = fs::remove_file(path);
         }
     }
 
     #[test]
     fn tune_accepts_explicit_ram_and_rejects_invalid_16k_values_before_backup() {
-        let path = temp_config(
+        let (_root, path) = temp_config(
             "target=android-37.0\nimage.sysdir.1=system-images;android-37.0;google_apis_ps16k;x86_64\n",
         );
         let original = fs::read_to_string(&path).unwrap();
@@ -1082,13 +1065,11 @@ mod tests {
         assert!(fs::read_to_string(&path)
             .unwrap()
             .contains("hw.ramSize=5120\n"));
-        let _ = fs::remove_file(path.with_extension("ini.emutrim.bak"));
-        let _ = fs::remove_file(path);
     }
 
     #[test]
     fn tune_api37_rejects_explicit_low_ram_without_backup() {
-        let path = temp_config(
+        let (_root, path) = temp_config(
             "target=android-37.0\nimage.sysdir.1=system-images;android-37.0;google_apis;x86_64\n",
         );
         let original = fs::read_to_string(&path).unwrap();
@@ -1096,22 +1077,20 @@ mod tests {
         assert!(error.to_string().contains("API 37+ phone AVD"));
         assert_eq!(fs::read_to_string(&path).unwrap(), original);
         assert!(!path.with_extension("ini.emutrim.bak").exists());
-        let _ = fs::remove_file(path);
     }
 
     #[test]
     fn tune_rejects_unresolved_image_before_mutation() {
-        let path = temp_config("hw.ramSize=4096\ncustom.key=keep\n");
+        let (_root, path) = temp_config("hw.ramSize=4096\ncustom.key=keep\n");
         let original = fs::read_to_string(&path).unwrap();
         assert!(tune_file(&path, None).is_err());
         assert_eq!(fs::read_to_string(&path).unwrap(), original);
         assert!(!path.with_extension("ini.emutrim.bak").exists());
-        let _ = fs::remove_file(path);
     }
 
     #[test]
     fn managed_ram_repair_changes_only_ram_once_and_preserves_line_endings() {
-        let path = temp_config(
+        let (_root, path) = temp_config(
             "target=android-37.0\r\nhw.ramSize=2048\r\ncustom.key=keep\r\nimage.sysdir.1=system-images;android-37.0;google_apis;x86_64\r\n",
         );
         assert!(repair_managed_ram_config(&path).unwrap());
@@ -1119,6 +1098,5 @@ mod tests {
         assert_eq!(fs::read_to_string(&path).unwrap(), expected);
         assert!(!repair_managed_ram_config(&path).unwrap());
         assert_eq!(fs::read_to_string(&path).unwrap(), expected);
-        let _ = fs::remove_file(path);
     }
 }

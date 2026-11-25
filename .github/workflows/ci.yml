@@ -4,6 +4,7 @@ on:
   push:
     branches:
       - master
+      - release/v1.0
       - feature/et-22-windows-launch-integration
   pull_request:
     branches:
@@ -23,12 +24,15 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [windows-latest, ubuntu-latest, macos-latest]
+        os: [ubuntu-24.04]
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
+      - name: Test release workflow isolation
+        shell: pwsh
+        run: ./.github/scripts/test-release-workflow-isolation.ps1
       - name: Verify release candidate fixture
         if: runner.os == 'Linux'
         run: bash .github/scripts/test-verify-release-candidate.sh

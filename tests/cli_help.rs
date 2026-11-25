@@ -26,7 +26,10 @@ fn command_help_succeeds_and_describes_supported_syntax() {
             "4096 MB for API 37+ or detected 16 KB images",
         ),
         (&["list-avds", "--help"], "Usage: emutrim list-avds"),
-        (&["managed", "--help"], "root|status|setup|clean"),
+        (
+            &["managed", "--help"],
+            "root|status|setup [AVD] [--image=PACKAGE]|clean",
+        ),
         (&["managed", "root", "--help"], "managed root"),
         (&["managed", "status", "--help"], "managed status"),
         (&["managed", "setup", "--help"], "Apple Silicon macOS"),

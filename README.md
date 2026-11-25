@@ -19,6 +19,8 @@ Managed setup is supported on Windows x86_64 and Apple Silicon macOS arm64. Plat
 
 ## Install
 
+The latest published release is **v0.7.0**. This README describes the upcoming v1.0 on the `release/v1.0` branch (crate version 1.0.0, not yet released); commands such as `devices`, `dashboard` and reservation-port selection are not in v0.7.0.
+
 ### Release binaries (recommended)
 
 Download Windows x86_64 or Apple Silicon macOS arm64 from [GitHub Releases](https://github.com/isink17/emutrim/releases). Extract the archive and run `emutrim.exe` on Windows or `./emutrim` on macOS.
@@ -33,7 +35,7 @@ Install the latest source:
 cargo install --git https://github.com/isink17/emutrim emutrim
 ```
 
-For a reproducible install, use the current release tag:
+For a reproducible install, use the latest published release tag:
 
 ```sh
 cargo install --git https://github.com/isink17/emutrim --tag v0.7.0 emutrim
@@ -43,7 +45,7 @@ EmuTrim is not published on crates.io.
 
 ## Quick start
 
-An ADB server must already be running at `127.0.0.1:5037`. Android Studio often starts it automatically; otherwise run `<ANDROID_SDK>/platform-tools/adb start-server`.
+An ADB server must already be running at `127.0.0.1:5037`; EmuTrim never starts one. Android Studio often starts it automatically; otherwise run `<ANDROID_SDK>/platform-tools/adb start-server`. When the server is unreachable, `emutrim doctor` prints the exact command for the selected SDK.
 
 ```sh
 emutrim doctor
@@ -68,15 +70,30 @@ Use the serial printed by `start` with `status`; `emulator-5554` is an example. 
 
 Managed setup creates an isolated SDK and AVD environment under `~/.emutrim/managed` (or the root selected by `EMUTRIM_HOME`). It does not alter Android Studio's SDK or AVD definitions. Licenses are never auto-accepted. Setup is supported on Windows x86_64 and Apple Silicon macOS arm64.
 
+Licenses are never accepted automatically. Before installing packages, `managed setup` prints an estimated disk requirement (about 7 GB for SDK packages plus up to 6 GB for the AVD once used, measured on Apple Silicon with API 37) and the command to review and accept licenses. When it finishes, it prints the generated AVD name and a ready-to-copy start command:
+
 ```sh
 emutrim managed setup
 emutrim list-avds --managed
-emutrim start My_AVD --managed --headless
+emutrim start <AVD printed by setup> --managed --headless
 emutrim status emulator-5554
-emutrim stop My_AVD
+emutrim stop <AVD printed by setup>
 ```
 
-Use the serial printed by `start`. Managed setup selects a stable Google APIs image available for the host architecture; API levels may differ between hosts. For reset and cleanup behavior, see [Reset and cleanup](#reset-and-cleanup).
+Use the serial printed by `start`.
+
+Additional managed AVDs share the same SDK and installed system images:
+
+```sh
+emutrim managed setup Second_AVD
+emutrim managed setup Api36_AVD --image="system-images;android-36;google_apis;arm64-v8a"
+emutrim list-avds --managed
+emutrim clear Second_AVD --yes
+```
+
+Without `--image`, a new AVD uses the environment's default image; only packages that are not installed yet are downloaded. Existing names (case-insensitive on Windows and macOS) and unowned AVD directories are refused. A failed creation removes only the new AVD's files and leaves the manifest unchanged. `start`, `stop`, `slim`, `restore`, `reset` and `clear` act on one named AVD; `managed clean` removes the whole environment. Setup and clear refuse to run while another EmuTrim command is updating the manifest.
+
+Managed setup selects a stable Google APIs image available for the host architecture; API levels may differ between hosts. For reset and cleanup behavior, see [Reset and cleanup](#reset-and-cleanup).
 
 ## Device inventory and dashboard
 
@@ -121,11 +138,11 @@ Use `slim` options to tailor the profile: repeat `--keep=PACKAGE` to preserve pa
 
 | Command | Behavior |
 | --- | --- |
-| `start <AVD> [--managed] [--ram=N] [--no-slim] [--timings] [--cold-boot] [--headless]` | Launch, verify the exact emulator transport and completed boot, then apply the profile unless `--no-slim` is set. `--ram` is MB; without it, use configured AVD RAM. `--cold-boot` bypasses Quick Boot for this launch; `--headless` adds `-no-window`. |
+| `start <AVD> [--managed] [--ram=N] [--reservation-port=N] [--reservation-sha256=HEX] [--no-slim] [--timings] [--cold-boot] [--headless]` | Launch, verify the exact emulator transport and completed boot, then apply the profile unless `--no-slim` is set. `--ram` is MB; without it, use configured AVD RAM. `--reservation-port` selects one exact console/ADB pair and fails closed when it is unavailable; `--reservation-sha256` (Windows) additionally pins the exact retired record. `--cold-boot` bypasses Quick Boot for this launch; `--headless` adds `-no-window`. |
 | `stop <SERIAL\|AVD>` | Stop one authenticated emulator; physical devices and ambiguous AVD names are refused. Shutdown does not require boot completion. |
 | `slim [SERIAL] [--dry-run] [--keep=PACKAGE] [--skip=GROUP]` | Apply the reversible profile; without a serial, requires exactly one running emulator. |
 | `restore [SERIAL]` / `off [SERIAL]` | Restore recorded original state; `off` is an alias. Without a serial, requires exactly one running emulator. |
-| `watch [--serial=SERIAL] [--dry-run] [--keep=PACKAGE] [--skip=GROUP]` | Watch ADB device events and handle eligible emulator connections; dry-run reports without mutation. |
+| `watch [SERIAL \| --serial=SERIAL] [--adb-port=N] [--dry-run] [--keep=PACKAGE] [--skip=GROUP]` | Watch ADB device events and handle eligible emulator connections; a serial restricts it to that one emulator. Dry-run reports without mutation. |
 
 Supported profile groups are `animations`, `bglimit`, `sync`, `location`, `setup`, and `bluetooth`. `start --timings` reports startup phases when requested.
 
@@ -135,9 +152,9 @@ Supported profile groups are `animations`, `bglimit`, `sync`, `location`, `setup
 | --- | --- |
 | `managed root` | Print the EmuTrim data root. `EMUTRIM_HOME` overrides the default. |
 | `managed status` | Report isolated managed SDK/AVD setup. |
-| `managed setup` | Set up managed Android assets on Windows x86_64 or Apple Silicon macOS arm64. |
+| `managed setup [AVD] [--image=PACKAGE]` | Set up managed Android assets on Windows x86_64 or Apple Silicon macOS arm64; with AVD, add another managed AVD sharing the SDK. |
 | `managed clean [--yes]` | Preview cleanup; `--yes` removes managed payloads after safety checks. |
-| `reset <AVD_NAME> [--yes]` | Dry-run by default; with `--yes`, reset guest userdata of a verified managed AVD. |
+| `reset <AVD_NAME> [--yes] [--reservation-port=N]` | Dry-run by default; with `--yes`, reset guest userdata of a verified managed AVD. `--reservation-port` selects one exact console/ADB pair, as for `start`. |
 | `clear [AVD_NAME\|all] [--yes]` | Preview or remove positively identified managed AVD definitions and mutable files. Bare `clear` uses an interactive selector. |
 | `tune-avd [AVD] [--managed] [--ram=N]` | Back up `config.ini`, then update AVD RAM/GPU settings. Without `--ram`, choose 4096 MB for API 37+ or detected 16 KB images and 1536 MB otherwise. Missing image paths fail safely. |
 
@@ -175,11 +192,11 @@ These operations have different scopes:
 
 `reset` is managed-only and previews by default. It uses Emulator `-wipe-data -no-snapshot-load`, waits for verified boot, verifies EmuTrim guest state is absent, then stops the exact emulator. Android Emulator documents that `-wipe-data` does not affect `sdcard.img`. Quick Boot caveat: `-no-snapshot-load` prevents loading a snapshot for the reset launch but does not prevent saving Quick Boot state during shutdown; reset does not guarantee that every snapshot is deleted or that a later start cannot restore Quick Boot state. See the [Android Emulator command-line documentation](https://developer.android.com/studio/run/emulator-commandline).
 
-Running AVDs and uncertain console authentication are refused for `clear`; stop explicitly first. Named and `all` clears validate and print a dry-run plan; add `--yes` to delete. Bare `clear` requires interactive stdin and stdout and confirms the selected target. `clear all --yes` preflights all targets before deleting any. External AVDs are unsupported and left untouched. An incomplete reset blocks `start`, `slim`, `restore`/`off`, `watch`, and `clear` for that AVD until reset is retried with `--yes`.
+Running AVDs and uncertain console authentication are refused for `clear`; stop explicitly first. A named `reset` or `clear` may run while other managed AVDs keep running; `clear all` and `managed clean` refuse while any managed AVD runs. Named and `all` clears validate and print a dry-run plan; add `--yes` to delete. Bare `clear` requires interactive stdin and stdout and confirms the selected target. `clear all --yes` preflights all targets before deleting any. External AVDs are unsupported and left untouched. An incomplete reset blocks `start`, `slim`, `restore`/`off`, `watch`, and `clear` for that AVD until reset is retried with `--yes`.
 
 ## Validation and benchmarks
 
-CI runs formatting, tests, Clippy, and release builds on Windows, macOS, and Linux. That establishes build/core coverage, not runtime support on every platform. Windows and Apple Silicon macOS runtime support is qualified only on documented disposable images; see [Test Lab](docs/TEST-LAB.md) for test-asset isolation and [ET-12 contract](docs/ET-12-CONTRACT.md) for reservation acceptance status. Live image checks are specific configurations, not broad Android-version qualification.
+The development CI workflow is currently disabled; while it is off, the local gate (`cargo fmt --check`, `cargo test`, Clippy with `-D warnings` including the Windows cross-target, and `cargo build --release`) is the check of record. When enabled, it runs on Linux only. Release builds run on Windows, macOS, and Linux from version tags. Build coverage is not runtime support on every platform. Windows and Apple Silicon macOS runtime support is qualified only on documented disposable images; see [Test Lab](docs/TEST-LAB.md) for test-asset isolation and [ET-12 contract](docs/ET-12-CONTRACT.md) for reservation acceptance status. Live image checks are specific configurations, not broad Android-version qualification.
 
 Measured Windows idle results did **not** show RAM savings. They showed a modest lower idle CPU signal in the tested setup. A small single-host startup comparison does not establish a general version advantage. These measurements make no general performance claim, and no macOS benchmark is claimed. See [benchmark methodology and results](docs/BENCHMARKS.md).
 
@@ -187,7 +204,7 @@ Measured Windows idle results did **not** show RAM savings. They showed a modest
 
 EmuTrim skills use the open [Agent Skills format](https://agentskills.io/specification). Current clients with documented support include Codex, Cursor, Kimi Code, and GitHub Copilot. Claude Code supports Agent Skills too, but uses `.claude/skills/` for project skills.
 
-When working on EmuTrim, the repository's `.agents/skills/` directory contains five development skills for contributors. Codex, Cursor, Kimi Code, and GitHub Copilot discover them directly after cloning. For Claude Code, use the compatible installer to target its directory:
+When working on EmuTrim, the repository's `.agents/skills/` directory contains seven development skills for contributors. Codex, Cursor, Kimi Code, and GitHub Copilot discover them directly after cloning. For Claude Code, use the compatible installer to target its directory:
 
 ```sh
 npm exec --yes --package=skills@1.7.0 -- skills add isink17/emutrim --skill emutrim-core --agent claude-code

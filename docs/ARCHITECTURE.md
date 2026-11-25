@@ -1,0 +1,116 @@
+# EmuTrim architecture
+
+This describes the code on `release/v1.0` as of 2026-11-23. Paths are under `src/`. Behaviour and safety rules for users are in [README](../README.md); contracts are in `ET-12-CONTRACT.md`, `ET-13-CONCURRENCY-CONTRACT.md` and the ET-21/ET-22 harness docs.
+
+## Shape
+
+One binary crate with blocking, event-driven I/O. The only dependencies are `serde` and `serde_json`. No async runtime. Platform code is chosen at compile time with `cfg`.
+
+```mermaid
+flowchart LR
+  main[main.rs: CLI dispatch] --> cmds[commands/: devices, status, stop, reset, clear]
+  main --> life[lifecycle.rs: launch transaction]
+  main --> slim[slim/: profile, reversible state]
+  main --> managed[managed.rs + managed/: managed SDK/AVD, setup, reset marker]
+  life --> avd[avd/: SDK/AVD discovery, config, launch, console]
+  life --> res[reservation/ + reservation_schema.rs]
+  life --> plat[platform/: windows.rs, macos.rs, unsupported.rs]
+  cmds --> adb[adb/: smart socket, track, shell-v2]
+  slim --> adb
+  life --> adb
+```
+
+| Area | Files | Role |
+| --- | --- | --- |
+| CLI | `main.rs`, `cli.rs`, `output.rs` | Hand-written argument parsing and dispatch (`main.rs` command match), help text, output formatting. |
+| ADB | `adb/protocol.rs`, `track.rs`, `shell.rs` | Direct TCP to `127.0.0.1:5037`; `host:track-devices`; `host:transport:<serial>` then `shell,v2,raw:` with exit status. No `adb` subprocess at runtime. |
+| AVD | `avd/mod.rs`, `avd/console.rs` | SDK and AVD discovery, `config.ini` tuning with `config.ini.emutrim.bak`, emulator launch, authenticated console (`avd name`, `kill`). |
+| Launch | `lifecycle.rs` | Reservation state machine around spawn, identity and boot waits, cleanup of owned launches, quarantine on failure. Used by `start` and `reset`. |
+| Reservations | `reservation_schema.rs`, `reservation/acquisition*.rs`, `reservation/mod.rs`, `observer_macos.rs` | Per-port records and locks; a read-only observer for `devices` and `dashboard`. |
+| Platform | `platform/windows.rs`, `macos.rs`, `unsupported.rs` | Process ownership, listener owner, stats. Windows uses named Job objects; macOS uses `/usr/sbin/lsof` and `/bin/ps`. |
+| Slim | `slim/mod.rs`, `profile.rs`, `state.rs` | Guest profile plan, apply, restore, state codec. |
+| Managed | `managed.rs`, `managed/setup.rs`, `managed/reset.rs` | Isolated SDK/AVD under `EMUTRIM_HOME`, setup, `clear`, `clean`, reset-pending markers. |
+| Inventory | `commands/devices.rs`, `commands/status.rs` | Read-only device, AVD, reservation and evidence inventory; `dashboard` serves it on `127.0.0.1:8765`. |
+
+## Filesystem locations
+
+| Data | Location | Override |
+| --- | --- | --- |
+| Managed root | `EMUTRIM_HOME`, else `~/.emutrim` (`%USERPROFILE%\.emutrim`) | `EMUTRIM_HOME` |
+| Managed payload | `<root>/managed/{sdk,avd,tmp,manifest.json}`, `managed/reset-pending/` | via root |
+| Test-lab evidence | `<root>/evidence/` (inventoried by `devices`, never cleanup-eligible) | via root |
+| External SDK | `ANDROID_HOME`, `ANDROID_SDK_ROOT`, else `~/Library/Android/sdk` / `%LOCALAPPDATA%\Android\Sdk` | env |
+| External AVDs | `ANDROID_AVD_HOME`, `ANDROID_USER_HOME/avd`, else `~/.android/avd` | env |
+| Reservations, macOS | `<getpwuid home>/.emutrim-reservations-v1/` | none, on purpose |
+| Reservations, Windows | `%LOCALAPPDATA%\EmuTrim\reservations-v1` via Known Folder | none, on purpose |
+| Guest state | `/data/local/tmp/emutrim_state.v1` on the emulator | none |
+
+Managed setup and managed launches pass `ANDROID_HOME`, `ANDROID_SDK_ROOT`, `ANDROID_AVD_HOME`, `ANDROID_USER_HOME` (`managed/tmp/android-user`), `ANDROID_EMULATOR_HOME` (`managed/tmp/emulator-home`) and `TMPDIR` to the child process only. Unmanaged launches set no overrides. Reservation roots are trust anchors and must not follow environment variables.
+
+## Start
+
+```mermaid
+sequenceDiagram
+  participant CLI as start
+  participant R as reservation
+  participant P as platform
+  participant E as emulator
+  CLI->>CLI: refuse pending reset, resolve AVD, prepare launch
+  loop console ports 5554..5682 (even)
+    CLI->>R: acquire (RESERVED), bind both sockets (SOCKETS_CONFIRMED)
+  end
+  CLI->>R: LAUNCH_INTENT (Windows: with Job generation)
+  CLI->>P: spawn (Windows: inside new named Job)
+  P->>E: process
+  CLI->>R: SPAWNED_UNVERIFIED
+  CLI->>E: ADB transport "device", console avd name, listener owner, ro.kernel.qemu=1
+  CLI->>R: VERIFIED_ACTIVE
+  CLI->>E: wait sys.boot_completed (120 s), then slim unless --no-slim
+```
+
+- Any failure after `LAUNCH_INTENT` cleans up the owned launch and writes `QUARANTINED`. A socket already in use before intent writes `SAFE_ABORT` and tries the next pair.
+- Listener ownership: on Windows the console owner must be in this launch's Job; on macOS it must descend from the launched PID (bounded `ps` walk, `lstart` against PID reuse).
+- Hosts other than Windows and Apple Silicon macOS refuse launches that need verification.
+
+## Reservations
+
+States (`reservation_schema.rs`): `RESERVED`, `SOCKETS_CONFIRMED`, `LAUNCH_INTENT`, `SPAWNED_UNVERIFIED`, `VERIFIED_ACTIVE`, `SAFE_ABORT`, `RETIRED`, `QUARANTINED`. Every write truncates, writes, fsyncs, reads back, and re-checks the file identity.
+
+| | macOS (Apple Silicon) | Windows |
+| --- | --- | --- |
+| Lock | `File::try_lock` on `<port>.lock` | `LockFileEx`, offset 16384, length 1 |
+| After a successful stop | `stop` retires to `RETIRED` when the recorded console owner (PID and `lstart`) has exited, neither port has a listener, and both ports bind | `stop` retires to `RETIRED` when the Job is empty and both ports bind |
+| Reusable states | `SAFE_ABORT`, `RESERVED`, `SOCKETS_CONFIRMED`, and `RETIRED` with a recorded macOS owner. `VERIFIED_ACTIVE` with a recorded owner is skipped untouched; other post-intent records become `QUARANTINED` | The same, plus `RETIRED`. Other post-intent records stay unavailable. `--reservation-sha256` pins an exact record |
+
+On macOS, `VERIFIED_ACTIVE` stores the verified console owner's PID and start time (`macos_process`). `stop` locks the pair before shutdown and holds the lock until `RETIRED` is durable. A crash, failed stop, or record without a recorded owner leaves the pair unavailable. Exhausting the pool is a fail-closed availability error.
+
+## Windows process ownership
+
+`PersistentJob` (`platform/windows.rs`) creates `Local\EmuTrim-v1-<hex>` with current-user access. The emulator starts suspended with `PROC_THREAD_ATTRIBUTE_JOB_LIST`, so it is in the Job from creation. The Job has no kill-on-close and outlives EmuTrim. `stop` opens a retirement authority: `VERIFIED_ACTIVE` record, matching serial and AVD path, live Job, console owner in the Job with the same PID and creation time. It retires only after the Job is empty.
+
+## Stop, reset, clear
+
+- `stop` refuses physical devices. It needs the console owner and `avd name`, verifies the ADB identity, sends console `kill`, then waits for owner, console, transport and helpers to disappear. It refuses if the port changes owner. It writes nothing except the Windows retirement.
+- `reset` is for managed AVDs only and previews without `--yes`. It writes a `reset-pending` marker, launches with `-wipe-data -no-snapshot-load`, checks that guest state is absent, stops, and removes the marker. A pending marker blocks `start`, `slim`, `restore`, `watch` and `clear`.
+- `clear --yes` removes `<name>.avd` and `<name>.ini` of managed AVDs that are not running and rewrites the manifest atomically. `managed clean --yes` removes `managed/` after re-planning.
+- Named `reset` and `clear` refuse only processes under the managed `emulator/` directory that name the target with `-avd`/`@`, or that name no AVD; the shared helpers `netsimd` and `crashpad_handler` are ignored. `clear all` and `managed clean` still refuse any managed Emulator process. A per-AVD lock in `<root>/avd-locks/` serializes managed `start` (until boot is verified), `reset`, `clear` and `stop` of the same AVD; `managed clean` holds every manifest AVD's lock. All locks are try-locks with a short bounded retry, so lock-order inversions fail with `WouldBlock` instead of deadlocking.
+
+## Slim and restore
+
+Order: reset guard, `ro.kernel.qemu=1`, `sys.boot_completed=1`, package plan, refusal for packages already disabled outside EmuTrim, original settings recorded, state persisted and read back, then `pm disable-user`, `settings put`, Bluetooth off, `am kill-all`. Restore reverts recorded items one at a time and checkpoints after each. Missing state is a no-op. `watch` blocks on `host:track-devices` and applies the same path to eligible emulators.
+
+## Status
+
+Implemented and covered by unit tests on both platforms: CLI, ADB framing, slim/restore state, managed layout, reservation schema, macOS acquisition and observer, Windows acquisition and Job code (Windows-only tests).
+
+Open or unqualified:
+
+- Windows runtime qualification: ET-21/ET-22 live preflight and acceptance, and ET-4 Phase A, RESET and post-RESET physical acceptance have not passed.
+- WHPX partition initialization failed with `hr=80070005` on the Windows host. The cause is unknown.
+- Historical PID 24912 / Win32 error 5 is unexplained.
+- macOS runtime acceptance for quarantine-only launch is pending (ET-12).
+- ET-21 5576 orphan recovery exists as a design only (`ET21-5576-ORPHAN-RECOVERY-DESIGN.md`).
+- macOS retirement proves the exact console owner exited and both ports are free; it does not prove every emulator descendant exited (see ET-12).
+- `stats` is Windows-only. macOS `terminate_launch_descendants` and `tcp_listener_image` return unsupported.
+
+macOS tests do not validate Windows-only runtime behaviour. See [TESTING.md](TESTING.md).

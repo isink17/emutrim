@@ -1,3 +1,4 @@
+use super::Unavailable;
 use crate::reservation_schema::{
     valid_port, AvdIdentity, Record, State, WindowsJobIdentity, CONSOLE_PORT_COUNT,
     FIRST_CONSOLE_PORT, LAST_CONSOLE_PORT,
@@ -1307,6 +1308,7 @@ impl Namespace {
                     avd: None,
                     state: State::SafeAbort,
                     windows_job: None,
+                    macos_process: None,
                 };
                 let bytes = serde_json::to_vec(&record)?;
                 Record::parse(&bytes, port)?;
@@ -1446,10 +1448,7 @@ impl Namespace {
         {
             let error = io::Error::last_os_error();
             return if error.raw_os_error() == Some(33) {
-                Err(io::Error::new(
-                    io::ErrorKind::WouldBlock,
-                    "port pair reserved by cooperating process",
-                ))
+                Err(Unavailable::LockHeld.error())
             } else {
                 Err(context(error, "LockFileEx pair lock"))
             };
@@ -1534,12 +1533,8 @@ impl Namespace {
         };
         match reservation.record.state {
             State::SafeAbort | State::Reserved | State::SocketsConfirmed | State::Retired => {}
-            _ => {
-                return Err(io::Error::new(
-                    io::ErrorKind::WouldBlock,
-                    "post-intent port pair remains unavailable",
-                ))
-            }
+            State::Quarantined => return Err(Unavailable::Quarantined.error()),
+            _ => return Err(Unavailable::PostIntent.error()),
         }
         reservation.record.avd = Some(avd);
         reservation.record.windows_job = None;

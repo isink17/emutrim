@@ -4,11 +4,12 @@ use crate::managed::{self, ClearTarget, Layout};
 use crate::{platform, slim};
 use std::io;
 
-const USAGE: &str = "usage: emutrim reset <AVD_NAME> [--yes]";
+const USAGE: &str = "usage: emutrim reset <AVD_NAME> [--yes] [--reservation-port=N]";
 
 pub fn run(args: Vec<String>) -> io::Result<()> {
-    let (name, yes) = parse_args(&args)?;
+    let (name, yes, reservation_port) = parse_args(&args)?;
     let layout = Layout::resolve()?;
+    let _lock = managed::lock_avd(&layout, name)?;
     let pending = managed::reset::validate_named(&layout, name)?;
     let target = managed::resolve_managed_avd(&layout, name).map_err(|error| {
         if pending {
@@ -58,16 +59,30 @@ pub fn run(args: Vec<String>) -> io::Result<()> {
         &SystemResetOps {
             layout: &layout,
             target: &target,
+            reservation_port,
         },
     )
 }
 
-fn parse_args(args: &[String]) -> io::Result<(&str, bool)> {
-    match args {
-        [name] if safe_cli_name(name) => Ok((name, false)),
-        [name, yes] if safe_cli_name(name) && yes == "--yes" => Ok((name, true)),
-        _ => Err(io::Error::new(io::ErrorKind::InvalidInput, USAGE)),
+fn parse_args(args: &[String]) -> io::Result<(&str, bool, Option<u16>)> {
+    let usage = || io::Error::new(io::ErrorKind::InvalidInput, USAGE);
+    let (mut name, mut yes, mut port) = (None, false, None);
+    for arg in args {
+        if arg == "--yes" && !yes {
+            yes = true;
+        } else if let Some(value) = arg.strip_prefix("--reservation-port=") {
+            let value: u16 = value.parse().map_err(|_| usage())?;
+            if port.is_some() || !crate::reservation_schema::valid_port(value) {
+                return Err(usage());
+            }
+            port = Some(value);
+        } else if name.is_none() && safe_cli_name(arg) {
+            name = Some(arg.as_str());
+        } else {
+            return Err(usage());
+        }
     }
+    Ok((name.ok_or_else(usage)?, yes, port))
 }
 
 fn safe_cli_name(name: &str) -> bool {
@@ -121,6 +136,7 @@ fn execute_reset(target: &ClearTarget, ops: &impl ResetOps) -> io::Result<()> {
 struct SystemResetOps<'a> {
     layout: &'a Layout,
     target: &'a ClearTarget,
+    reservation_port: Option<u16>,
 }
 
 impl ResetOps for SystemResetOps<'_> {
@@ -137,7 +153,7 @@ impl ResetOps for SystemResetOps<'_> {
                 managed: true,
                 verify_process: true,
                 timings: false,
-                reservation_port: None,
+                reservation_port: self.reservation_port,
                 reservation_sha256: None,
             },
         )
@@ -281,13 +297,34 @@ mod tests {
 
     #[test]
     fn reset_arguments_require_one_safe_name_and_optional_yes() {
-        assert_eq!(parse_args(&["Pixel_9".into()]).unwrap(), ("Pixel_9", false));
+        assert_eq!(
+            parse_args(&["Pixel_9".into()]).unwrap(),
+            ("Pixel_9", false, None)
+        );
         assert_eq!(
             parse_args(&["Pixel_9".into(), "--yes".into()]).unwrap(),
-            ("Pixel_9", true)
+            ("Pixel_9", true, None)
+        );
+        assert_eq!(
+            parse_args(&[
+                "Pixel_9".into(),
+                "--reservation-port=5574".into(),
+                "--yes".into()
+            ])
+            .unwrap(),
+            ("Pixel_9", true, Some(5574))
         );
         for args in [
             vec![],
+            vec!["Pixel_9".into(), "--yes".into(), "--yes".into()],
+            vec!["Pixel_9".into(), "--reservation-port=5575".into()],
+            vec!["Pixel_9".into(), "--reservation-port=1".into()],
+            vec!["Pixel_9".into(), "--reservation-port=x".into()],
+            vec![
+                "Pixel_9".into(),
+                "--reservation-port=5574".into(),
+                "--reservation-port=5576".into(),
+            ],
             vec!["../external".into(), "--yes".into()],
             vec!["Pixel_9".into(), "--force".into()],
             vec!["A".into(), "B".into()],
