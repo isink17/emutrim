@@ -80,7 +80,20 @@ emutrim status emulator-5554
 emutrim stop <AVD printed by setup>
 ```
 
-Use the serial printed by `start`. Managed setup selects a stable Google APIs image available for the host architecture; API levels may differ between hosts. For reset and cleanup behavior, see [Reset and cleanup](#reset-and-cleanup).
+Use the serial printed by `start`.
+
+Additional managed AVDs share the same SDK and installed system images:
+
+```sh
+emutrim managed setup Second_AVD
+emutrim managed setup Api36_AVD --image="system-images;android-36;google_apis;arm64-v8a"
+emutrim list-avds --managed
+emutrim clear Second_AVD --yes
+```
+
+Without `--image`, a new AVD uses the environment's default image; only packages that are not installed yet are downloaded. Existing names (case-insensitive on Windows and macOS) and unowned AVD directories are refused. A failed creation removes only the new AVD's files and leaves the manifest unchanged. `start`, `stop`, `slim`, `restore`, `reset` and `clear` act on one named AVD; `managed clean` removes the whole environment. Setup and clear refuse to run while another EmuTrim command is updating the manifest.
+
+Managed setup selects a stable Google APIs image available for the host architecture; API levels may differ between hosts. For reset and cleanup behavior, see [Reset and cleanup](#reset-and-cleanup).
 
 ## Device inventory and dashboard
 
@@ -139,7 +152,7 @@ Supported profile groups are `animations`, `bglimit`, `sync`, `location`, `setup
 | --- | --- |
 | `managed root` | Print the EmuTrim data root. `EMUTRIM_HOME` overrides the default. |
 | `managed status` | Report isolated managed SDK/AVD setup. |
-| `managed setup` | Set up managed Android assets on Windows x86_64 or Apple Silicon macOS arm64. |
+| `managed setup [AVD] [--image=PACKAGE]` | Set up managed Android assets on Windows x86_64 or Apple Silicon macOS arm64; with AVD, add another managed AVD sharing the SDK. |
 | `managed clean [--yes]` | Preview cleanup; `--yes` removes managed payloads after safety checks. |
 | `reset <AVD_NAME> [--yes] [--reservation-port=N]` | Dry-run by default; with `--yes`, reset guest userdata of a verified managed AVD. `--reservation-port` selects one exact console/ADB pair, as for `start`. |
 | `clear [AVD_NAME\|all] [--yes]` | Preview or remove positively identified managed AVD definitions and mutable files. Bare `clear` uses an interactive selector. |
