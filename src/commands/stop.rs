@@ -1,4 +1,4 @@
-use crate::{adb, avd, platform};
+use crate::{adb, avd, managed, platform};
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::thread;
@@ -159,11 +159,30 @@ pub fn run(args: Vec<String>) -> io::Result<()> {
             "usage: stop <SERIAL|AVD>",
         ));
     }
+    let _lock = managed_avd_lock(&args[0])?;
     match stop_target(&args[0], &SystemStopOps, STOP_TIMEOUT)? {
         StopOutcome::Stopped { port, name } => println!("Stopped emulator-{port} ({name})."),
         StopOutcome::AlreadyStopped { name } => println!("{name} is already stopped."),
     }
     Ok(())
+}
+
+/// Refuses an external stop while start, reset or clear of the same managed AVD holds its lock.
+fn managed_avd_lock(target: &str) -> io::Result<Option<std::fs::File>> {
+    let name = match avd::console_port(target) {
+        Some(port) => match SystemStopOps.avd_name(port) {
+            Ok(name) => name,
+            Err(_) => return Ok(None),
+        },
+        None => target.to_owned(),
+    };
+    let Ok(layout) = managed::Layout::resolve() else {
+        return Ok(None);
+    };
+    if managed::resolve_managed_avd(&layout, &name).is_err() {
+        return Ok(None);
+    }
+    managed::lock_avd(&layout, &name).map(Some)
 }
 
 pub(crate) fn stop_launched(serial: &str, expected_name: &str, launch_pid: u32) -> io::Result<()> {

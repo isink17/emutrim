@@ -127,6 +127,21 @@ pub(crate) fn lock_manifest(layout: &Layout) -> io::Result<fs::File> {
     )
 }
 
+/// Locks every AVD the manifest lists. An unreadable manifest locks nothing: managed start
+/// cannot resolve its target then either.
+fn lock_manifest_avds(layout: &Layout) -> io::Result<Vec<fs::File>> {
+    let Ok(manifest) = read_manifest(layout) else {
+        return Ok(Vec::new());
+    };
+    manifest["avds"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(serde_json::Value::as_str)
+        .map(|name| lock_avd(layout, name))
+        .collect()
+}
+
 /// Exclusive per-AVD lock serializing start, reset and clear of one managed AVD.
 pub(crate) fn lock_avd(layout: &Layout, name: &str) -> io::Result<fs::File> {
     let dir = layout.root.join("avd-locks");
@@ -262,8 +277,15 @@ fn clean_with(
         Err(error) if error.kind() == io::ErrorKind::NotFound => None,
         Err(error) => return Err(error),
     };
-    let busy = match &lock {
-        Some(Err(error)) => Some(format!("managed manifest busy: {error}")),
+    // Managed start holds only its AVD lock; holding every AVD lock keeps a launch from
+    // starting between the final process check and deletion.
+    let avd_locks = match &lock {
+        Some(Ok(_)) => Some(lock_manifest_avds(layout)),
+        _ => None,
+    };
+    let busy = match (&lock, &avd_locks) {
+        (Some(Err(error)), _) => Some(format!("managed manifest busy: {error}")),
+        (_, Some(Err(error))) => Some(format!("managed AVD busy: {error}")),
         _ => None,
     };
     let mut plan = plan_managed_clean_with(layout, &running);
@@ -1066,7 +1088,7 @@ fn blocking_pids(processes: &[(String, String)], targets: &[ClearTarget]) -> Vec
                     if *arg == "-avd" {
                         Some(args.get(index + 1).copied().unwrap_or_default())
                     } else {
-                        arg.strip_prefix('@')
+                        arg.strip_prefix('@').map(|avd| avd.trim_matches('"'))
                     }
                 })
                 .collect();
@@ -1115,7 +1137,12 @@ fn process_table(emulator_dir: &Path) -> io::Result<String> {
 fn windows_process_line(line: &str, emulator_dir: &Path) -> Option<String> {
     let (pid, rest) = line.split_once('|')?;
     let (path, command) = rest.split_once('|').unwrap_or((rest, ""));
-    if !Path::new(path).starts_with(emulator_dir) {
+    // Windows paths compare case-insensitively; WMI casing may differ from the layout's.
+    let root = emulator_dir.to_string_lossy();
+    let relative = path.get(root.len()..)?;
+    if !path[..root.len()].eq_ignore_ascii_case(&root)
+        || !(relative.is_empty() || relative.starts_with(['\\', '/']))
+    {
         return None;
     }
     let command = command.trim_start();
@@ -1125,7 +1152,7 @@ fn windows_process_line(line: &str, emulator_dir: &Path) -> Option<String> {
             .split_once(char::is_whitespace)
             .map_or("", |(_, rest)| rest),
     };
-    Some(format!("{pid} {path} {}\n", arguments.trim()))
+    Some(format!("{pid} {root}{relative} {}\n", arguments.trim()))
 }
 
 #[cfg(unix)]
@@ -1251,6 +1278,8 @@ mod tests {
         for (command, pid) in [
             ("/qemu/darwin-aarch64/qemu-system-aarch64 -avd alpha", "20"),
             ("/emulator @Alpha", "20"),
+            ("\\emulator.exe @\"Alpha\"", "20"),
+            ("\\emulator.exe -avd \"ALPHA\"", "20"),
             ("/qemu-img convert x y", "20"),
             ("/emulator -avd", "20"),
         ] {
@@ -1283,6 +1312,12 @@ mod tests {
             "8 C:\\sdk\\emulator\\emulator.exe \n"
         );
         assert!(windows_process_line(r"9|C:\other\emulator.exe|x -avd Beta", dir).is_none());
+        assert!(windows_process_line(r"9|C:\sdk\emulator2\x.exe|x -avd Beta", dir).is_none());
+        assert_eq!(
+            windows_process_line(r"10|c:\SDK\Emulator\emulator.exe|emulator.exe @Beta", dir)
+                .unwrap(),
+            "10 C:\\sdk\\emulator\\emulator.exe @Beta\n"
+        );
     }
 
     #[test]
@@ -1565,10 +1600,21 @@ mod tests {
         assert!(layout.avd.join("Alpha.avd/userdata.img").exists());
         drop(held);
 
-        // A setup or clear starting while clean runs sees the lock, before and after deletion.
+        // A managed start holding its AVD lock blocks clean.
+        let starting = lock_avd(&layout, "alpha").unwrap();
+        let error = clean_with(&layout, true, |_| Ok(Vec::new())).unwrap_err();
+        assert!(error.to_string().contains("managed AVD busy"), "{error}");
+        assert!(layout.avd.join("Alpha.avd/userdata.img").exists());
+        drop(starting);
+
+        // Setup, clear or a managed start beginning while clean runs sees the locks.
         clean_with(&layout, true, |layout| {
             assert_eq!(
                 lock_manifest(layout).unwrap_err().kind(),
+                io::ErrorKind::WouldBlock
+            );
+            assert_eq!(
+                lock_avd(layout, "Alpha").unwrap_err().kind(),
                 io::ErrorKind::WouldBlock
             );
             Ok(Vec::new())
