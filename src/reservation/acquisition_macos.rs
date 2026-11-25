@@ -455,7 +455,8 @@ impl Namespace {
             || record.serial != serial
             || avd.name != avd_name
             || owner.pid != owner_pid
-            || crate::platform::ProcessWatch::open(owner_pid)?.start_time() != owner.start_time
+            || !crate::platform::ProcessWatch::recorded(owner_pid, &owner.start_time)
+                .same_process()?
         {
             return Ok(None);
         }

@@ -300,6 +300,40 @@ fn tune(args: Vec<String>) -> io::Result<()> {
     println!("tuned {name}; backup config.ini.emutrim.bak preserved");
     Ok(())
 }
+fn sdk_adb(sdk: &std::path::Path) -> std::path::PathBuf {
+    sdk.join("platform-tools")
+        .join(if cfg!(windows) { "adb.exe" } else { "adb" })
+}
+
+fn same_adb(listener: &std::path::Path, expected: &std::path::Path) -> bool {
+    if cfg!(windows) {
+        listener
+            .to_string_lossy()
+            .eq_ignore_ascii_case(&expected.to_string_lossy())
+    } else {
+        listener == expected
+            || matches!(
+                (listener.canonicalize(), expected.canonicalize()),
+                (Ok(a), Ok(b)) if a == b
+            )
+    }
+}
+
+fn adb_start_hint(sdk: Option<&std::path::Path>) -> String {
+    match sdk {
+        Some(sdk) => format!(
+            "start the ADB server with: \"{}\" start-server",
+            sdk_adb(sdk).display()
+        ),
+        None => {
+            format!(
+                "start the ADB server with: {} start-server",
+                sdk_adb(std::path::Path::new("<ANDROID_SDK>")).display()
+            )
+        }
+    }
+}
+
 fn start(args: Vec<String>) -> io::Result<()> {
     let managed = args.iter().any(|arg| arg == "--managed");
     let args: Vec<String> = args.into_iter().filter(|arg| arg != "--managed").collect();
@@ -638,11 +672,8 @@ fn doctor(args: Vec<String>) -> io::Result<()> {
             if let Some(sdk) = &sdk {
                 match platform::tcp_listener_image(5037) {
                     Ok(Some((pid, path))) => {
-                        let expected = sdk.join("platform-tools").join("adb.exe");
-                        if path
-                            .to_string_lossy()
-                            .eq_ignore_ascii_case(&expected.to_string_lossy())
-                        {
+                        let expected = sdk_adb(sdk);
+                        if same_adb(&path, &expected) {
                             report_check(
                                 "PASS",
                                 &format!("ADB server listener: PID {pid}; {}", path.display()),
@@ -666,6 +697,7 @@ fn doctor(args: Vec<String>) -> io::Result<()> {
         }
         Err(error) => {
             report_check("FAIL", &format!("ADB smart socket: {error}"));
+            report_check("INFO", &adb_start_hint(sdk.as_deref()));
             failures += 1;
             None
         }
@@ -1189,9 +1221,11 @@ fn watch(config: Config) -> io::Result<()> {
         }
     );
     let mut state = WatchState::default();
+    let mut last_connect_error = None;
     loop {
         match Tracker::connect(addr) {
             Ok(mut tracker) => {
+                last_connect_error = None;
                 println!("  connected; blocked on ADB device events...");
                 loop {
                     let snapshot = match tracker.next_snapshot() {
@@ -1223,7 +1257,9 @@ fn watch(config: Config) -> io::Result<()> {
                 }
             }
             Err(err) => {
-                eprintln!("cannot connect to ADB server at {addr}: {err}; retrying in 2s");
+                if first_report(&mut last_connect_error, err.to_string()) {
+                    eprintln!("cannot connect to ADB server at {addr}: {err}; retrying every 2s");
+                }
                 thread::sleep(Duration::from_secs(2));
             }
         }
@@ -1389,12 +1425,61 @@ fn wait_for_boot_until(
     }
     Ok(BootWait::TimedOut)
 }
+/// True when `message` differs from the last reported one, so repeated retries print once.
+fn first_report(last: &mut Option<String>, message: String) -> bool {
+    if last.as_ref() == Some(&message) {
+        return false;
+    }
+    *last = Some(message);
+    true
+}
 fn watch_target_matches(target: Option<&str>, serial: &str) -> bool {
     target.is_none_or(|target| target == serial)
 }
 #[cfg(test)]
 mod target_tests {
     use super::*;
+
+    #[test]
+    fn adb_hint_names_the_selected_sdk_adb() {
+        let adb = if cfg!(windows) { "adb.exe" } else { "adb" };
+        let sdk = std::path::Path::new("/sdk");
+        assert_eq!(
+            adb_start_hint(Some(sdk)),
+            format!(
+                "start the ADB server with: \"{}\" start-server",
+                sdk.join("platform-tools").join(adb).display()
+            )
+        );
+        assert!(adb_start_hint(None).contains("<ANDROID_SDK>"));
+    }
+
+    #[test]
+    fn doctor_listener_matches_the_platform_sdk_adb() {
+        let sdk = std::path::Path::new("/sdk");
+        let expected = sdk_adb(sdk);
+        assert!(same_adb(&expected, &expected));
+        assert!(!same_adb(std::path::Path::new("/other/adb"), &expected));
+        if cfg!(windows) {
+            assert!(expected.ends_with("platform-tools/adb.exe"));
+            assert!(same_adb(
+                std::path::Path::new(&expected.to_string_lossy().to_uppercase()),
+                &expected
+            ));
+        } else {
+            assert!(expected.ends_with("platform-tools/adb"));
+        }
+    }
+
+    #[test]
+    fn repeated_connect_errors_are_reported_once_until_they_change() {
+        let mut last = None;
+        assert!(first_report(&mut last, "refused".into()));
+        assert!(!first_report(&mut last, "refused".into()));
+        assert!(first_report(&mut last, "timed out".into()));
+        last = None;
+        assert!(first_report(&mut last, "refused".into()));
+    }
     use crate::adb::test_support::{frame, FakeAdb};
     use crate::adb::track::parse_snapshot;
     use std::collections::VecDeque;

@@ -168,12 +168,10 @@ fn disk_usage(path: &Path) -> io::Result<u64> {
 
 fn clean(layout: &Layout, yes: bool) -> io::Result<()> {
     let plan = plan_managed_clean(layout);
-    println!(
-        "would remove {} ({})",
-        plan.path.display(),
-        plan.size
-            .map_or_else(|| "size unknown".into(), |size| format!("{size} bytes"))
-    );
+    println!("{}", clean_summary(&plan));
+    if !plan.exists && plan.blocker.is_none() {
+        return Ok(());
+    }
     if let Some(reason) = &plan.blocker {
         println!("cleanup blocked: {reason}");
     } else {
@@ -195,6 +193,21 @@ fn clean(layout: &Layout, yes: bool) -> io::Result<()> {
     }
     println!("managed payloads removed");
     Ok(())
+}
+
+fn clean_summary(plan: &ManagedCleanPlan) -> String {
+    if !plan.exists && plan.blocker.is_none() {
+        return format!(
+            "managed environment already absent: {}",
+            plan.path.display()
+        );
+    }
+    format!(
+        "would remove {} ({})",
+        plan.path.display(),
+        plan.size
+            .map_or_else(|| "size unknown".into(), |size| format!("{size} bytes"))
+    )
 }
 
 #[derive(Clone, Debug)]
@@ -1087,6 +1100,22 @@ mod tests {
             PathBuf::from("/Users/test/.emutrim")
         );
         assert!(Layout::resolve_from(|_| None, PathBuf::from("/cwd"), false).is_err());
+    }
+
+    #[test]
+    fn clean_reports_absent_environment_instead_of_removal() {
+        let plan = |exists, blocker: Option<&str>| ManagedCleanPlan {
+            path: PathBuf::from("/x/managed"),
+            exists,
+            size: Some(0),
+            blocker: blocker.map(Into::into),
+        };
+        assert_eq!(
+            clean_summary(&plan(false, None)),
+            "managed environment already absent: /x/managed"
+        );
+        assert!(clean_summary(&plan(true, None)).starts_with("would remove"));
+        assert!(clean_summary(&plan(false, Some("inaccessible"))).starts_with("would remove"));
     }
 
     #[test]
