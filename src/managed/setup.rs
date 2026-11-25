@@ -472,6 +472,8 @@ pub(super) fn run(layout: &Layout, request: &Request) -> io::Result<()> {
     let host = Host::current()?;
     prepare_managed_dirs(layout)?;
     let _lock = super::lock_manifest(layout)?;
+    // A clean that held the lock may have removed the tree after the first preparation.
+    prepare_managed_dirs(layout)?;
     let plan = load_or_plan(layout, host, request)?;
     let mut manifest = plan.manifest;
     let mut required: Vec<String> = BASE_PACKAGES.iter().map(|p| (*p).to_owned()).collect();
@@ -1524,6 +1526,13 @@ printf 'path=%s\n' "$path" > "$(dirname "$path")/$name.ini"
         assert_eq!(fs::read(&layout.manifest).unwrap(), before);
         assert!(!layout.avd.join("Second.avd").exists());
         drop(held);
+        // Another test's child may briefly share the lock descriptor between fork and exec.
+        for _ in 0..100 {
+            if crate::managed::lock_manifest(&layout).is_ok() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
         run(&layout, &named("Second", None)).unwrap();
     }
 
