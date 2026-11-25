@@ -462,27 +462,42 @@ fn compare_versions(left: &[u32], right: &[u32]) -> Ordering {
     left.iter().cmp(right.iter())
 }
 
-pub(super) fn run(layout: &Layout) -> io::Result<()> {
+#[derive(Debug, Default)]
+pub(super) struct Request {
+    pub(super) name: Option<String>,
+    pub(super) image: Option<String>,
+}
+
+pub(super) fn run(layout: &Layout, request: &Request) -> io::Result<()> {
     let host = Host::current()?;
     prepare_managed_dirs(layout)?;
-    let (mut manifest, image, name, fresh, mut selected_tool) = load_or_plan(layout, host)?;
-    let package = image.manifest_package();
-    let required: Vec<String> = BASE_PACKAGES
-        .iter()
-        .map(|package| (*package).to_owned())
-        .chain(std::iter::once(package.clone()))
-        .collect();
+    let _lock = super::lock_manifest(layout)?;
+    let plan = load_or_plan(layout, host, request)?;
+    let mut manifest = plan.manifest;
+    let mut required: Vec<String> = BASE_PACKAGES.iter().map(|p| (*p).to_owned()).collect();
+    for image in std::iter::once(&plan.default_image).chain(plan.targets.iter().map(|t| &t.1)) {
+        let package = image.manifest_package();
+        if !required.contains(&package) {
+            required.push(package);
+        }
+    }
     let original_manifest = manifest.clone();
     let manifest_exists = path_present(&layout.manifest)?;
-    manifest["system_image"] = package.clone().into();
-    manifest["sdk_packages"] = serde_json::json!(required);
+    let mut packages = string_array(&manifest["sdk_packages"]).unwrap_or_default();
+    for package in &required {
+        if !packages.contains(package) {
+            packages.push(package.clone());
+        }
+    }
+    manifest["system_image"] = plan.default_image.manifest_package().into();
+    manifest["sdk_packages"] = serde_json::json!(packages);
     manifest["arch"] = host.abi().into();
     manifest["host"] = host.manifest_name().into();
-    manifest["avds"] = serde_json::json!([name]);
     if manifest_needs_write(manifest_exists, &original_manifest, &manifest) {
         write_manifest(layout, &manifest)?;
     }
 
+    let mut selected_tool = plan.tool;
     let mut missing = Vec::new();
     for package in &required {
         if !package_installed(layout, package)? {
@@ -523,58 +538,93 @@ pub(super) fn run(layout: &Layout) -> io::Result<()> {
         }
     }
 
+    for (name, image) in &plan.targets {
+        let avd_path = layout.avd.join(format!("{name}.avd"));
+        if plan.new_name.as_deref() == Some(name.as_str()) {
+            // The new AVD's paths were absent under the manifest lock, so a failure removes only them.
+            let created = create_avd(layout, name, image).and_then(|()| {
+                register_avd(layout, &mut manifest, name, image, &plan.default_image)
+            });
+            if let Err(error) = created {
+                let _ =
+                    clear_partial_avd(layout, &avd_path, &layout.avd.join(format!("{name}.ini")));
+                return Err(error);
+            }
+            println!("managed system image: {}", image.manifest_package());
+        } else if validate_avd(layout, name, image)?.is_none() {
+            create_avd(layout, name, image)?;
+        }
+        if repair_managed_avd_ram(layout, name, image)? {
+            println!("managed AVD RAM compatibility setting repaired");
+        }
+        println!("managed AVD ready: {}", avd_path.display());
+        println!("{}", ready_message(name));
+    }
+    Ok(())
+}
+
+fn register_avd(
+    layout: &Layout,
+    manifest: &mut serde_json::Value,
+    name: &str,
+    image: &SystemImage,
+    default_image: &SystemImage,
+) -> io::Result<()> {
+    manifest["avds"]
+        .as_array_mut()
+        .ok_or_else(|| super::invalid_manifest("manifest avds must be an array"))?
+        .push(name.into());
+    if image != default_image {
+        if !manifest["avd_images"].is_object() {
+            manifest["avd_images"] = serde_json::json!({});
+        }
+        manifest["avd_images"][name] = image.manifest_package().into();
+    }
+    write_manifest(layout, manifest)
+}
+
+fn create_avd(layout: &Layout, name: &str, image: &SystemImage) -> io::Result<()> {
     let avd_path = layout.avd.join(format!("{name}.avd"));
     let avd_ini = layout.avd.join(format!("{name}.ini"));
-    if validate_avd(layout, &name, &image)?.is_none() {
-        let manager = avdmanager_path(&layout.sdk);
-        if !manager.is_file() {
-            return Err(io::Error::new(
-                io::ErrorKind::NotFound,
-                format!("avdmanager missing: {}", manager.display()),
-            ));
-        }
-        clear_partial_avd(layout, &avd_path, &avd_ini)?;
-        let args = vec![
-            "create".to_owned(),
-            "avd".to_owned(),
-            "--name".to_owned(),
-            name.clone(),
-            "--package".to_owned(),
-            image.manifest_package(),
-            "--path".to_owned(),
-            avd_path.to_string_lossy().into_owned(),
-            "--device".to_owned(),
-            "pixel_2".to_owned(),
-        ];
-        let output = if cfg!(windows) {
-            run_batch(&manager, &args, layout, false)?
-        } else {
-            let mut command = Command::new(manager);
-            command.args(&args);
-            with_managed_environment(&mut command, layout).output()?
-        };
-        if !output.status.success() {
-            return Err(io::Error::other(format!(
-                "avdmanager failed: {}",
-                String::from_utf8_lossy(&output.stderr).trim()
-            )));
-        }
-        validate_avd(layout, &name, &image)?.ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::InvalidData,
-                "AVD creation did not produce a valid managed config.ini and .ini",
-            )
-        })?;
+    let manager = avdmanager_path(&layout.sdk);
+    if !manager.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            format!("avdmanager missing: {}", manager.display()),
+        ));
     }
-    if repair_managed_avd_ram(layout, &name, &image)? {
-        println!("managed AVD RAM compatibility setting repaired");
+    clear_partial_avd(layout, &avd_path, &avd_ini)?;
+    let args = vec![
+        "create".to_owned(),
+        "avd".to_owned(),
+        "--name".to_owned(),
+        name.to_owned(),
+        "--package".to_owned(),
+        image.manifest_package(),
+        "--path".to_owned(),
+        avd_path.to_string_lossy().into_owned(),
+        "--device".to_owned(),
+        "pixel_2".to_owned(),
+    ];
+    let output = if cfg!(windows) {
+        run_batch(&manager, &args, layout, false)?
+    } else {
+        let mut command = Command::new(manager);
+        command.args(&args);
+        with_managed_environment(&mut command, layout).output()?
+    };
+    if !output.status.success() {
+        return Err(io::Error::other(format!(
+            "avdmanager failed: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        )));
     }
-    println!("managed AVD ready: {}", avd_path.display());
-    if fresh {
-        println!("managed system image: {package}");
-    }
-    println!("{}", ready_message(&name));
-    Ok(())
+    validate_avd(layout, name, image)?.ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            "AVD creation did not produce a valid managed config.ini and .ini",
+        )
+    })
 }
 
 fn install_notice(missing: &[String], license_hint: &str) -> String {
@@ -609,106 +659,207 @@ fn repair_managed_avd_ram(layout: &Layout, name: &str, image: &SystemImage) -> i
     crate::avd::repair_managed_ram_config(&avd.join("config.ini"))
 }
 
-fn load_or_plan(
-    layout: &Layout,
-    host: Host,
-) -> io::Result<(
-    serde_json::Value,
-    SystemImage,
-    String,
-    bool,
-    Option<AndroidSdkTool>,
-)> {
-    if path_present(&layout.manifest)? {
-        let manifest = super::read_manifest(layout)?;
-        if manifest["host"].as_str() != Some(host.manifest_name())
-            || manifest["arch"].as_str() != Some(host.abi())
-        {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "managed manifest belongs to a different host or architecture",
-            ));
-        }
-        let package = manifest["system_image"]
-            .as_str()
-            .ok_or_else(|| super::invalid_manifest("managed system_image is missing"))?;
-        let image = parse_images(package)
-            .into_iter()
-            .find(|image| image.manifest_package() == package)
-            .filter(|image| image.abi == host.abi())
-            .ok_or_else(|| {
-                super::invalid_manifest("managed system_image is not an eligible host image")
-            })?;
-        let packages = manifest["sdk_packages"]
-            .as_array()
-            .and_then(|packages| {
-                packages
-                    .iter()
-                    .map(serde_json::Value::as_str)
-                    .collect::<Option<Vec<_>>>()
-            })
-            .ok_or_else(|| super::invalid_manifest("managed sdk_packages is malformed"))?;
-        let mut expected: Vec<String> = BASE_PACKAGES
-            .iter()
-            .map(|package| (*package).to_owned())
-            .collect();
-        expected.push(image.manifest_package());
-        if packages.len() != expected.len()
-            || packages
-                .iter()
-                .any(|package| !expected.iter().any(|expected| expected == package))
-        {
-            return Err(super::invalid_manifest(
-                "managed sdk_packages are unknown or incomplete",
-            ));
-        }
-        let names = manifest["avds"]
-            .as_array()
-            .ok_or_else(|| super::invalid_manifest("manifest avds must be an array"))?;
-        if names.len() > 1 {
-            return Err(super::invalid_manifest(
-                "managed setup expects at most one owned AVD",
-            ));
-        }
-        let name = names
-            .first()
-            .and_then(serde_json::Value::as_str)
-            .unwrap_or(host.fresh_avd())
-            .to_owned();
-        if !super::safe_avd_name(&name) {
-            return Err(super::invalid_manifest("managed AVD identity is invalid"));
-        }
-        Ok((manifest, image, name, false, None))
+#[derive(Debug)]
+struct Plan {
+    manifest: serde_json::Value,
+    default_image: SystemImage,
+    targets: Vec<(String, SystemImage)>,
+    new_name: Option<String>,
+    tool: Option<AndroidSdkTool>,
+}
+
+fn host_image(package: &str, host: Host) -> Option<SystemImage> {
+    parse_images(package)
+        .into_iter()
+        .find(|image| image.manifest_package() == package || image.cli_package() == package)
+        .filter(|image| image.abi == host.abi())
+}
+
+fn string_array(value: &serde_json::Value) -> Option<Vec<String>> {
+    value
+        .as_array()?
+        .iter()
+        .map(|item| item.as_str().map(str::to_owned))
+        .collect()
+}
+
+fn same_avd_name(left: &str, right: &str) -> bool {
+    if cfg!(any(windows, target_os = "macos")) {
+        left.eq_ignore_ascii_case(right)
     } else {
-        let (tool, listing) = discover_tool(layout)?;
-        let image = select_image(&listing, host)?;
-        let name = host.fresh_avd().to_owned();
-        let paths = [
-            layout.avd.join(format!("{name}.avd")),
-            layout.avd.join(format!("{name}.ini")),
-        ];
-        for path in &paths {
-            if path_present(path)? {
-                return Err(io::Error::new(
-                    io::ErrorKind::AlreadyExists,
-                    format!(
-                        "managed AVD {name} exists without ownership metadata; refusing overwrite"
-                    ),
-                ));
-            }
+        left == right
+    }
+}
+
+fn refuse_unowned_paths(layout: &Layout, name: &str) -> io::Result<()> {
+    for path in [
+        layout.avd.join(format!("{name}.avd")),
+        layout.avd.join(format!("{name}.ini")),
+    ] {
+        if path_present(&path)? {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                format!("managed AVD {name} exists without ownership metadata; refusing overwrite"),
+            ));
         }
-        let mut packages: Vec<String> = BASE_PACKAGES.iter().map(|p| (*p).to_owned()).collect();
-        packages.push(image.manifest_package());
+    }
+    Ok(())
+}
+
+fn load_or_plan(layout: &Layout, host: Host, request: &Request) -> io::Result<Plan> {
+    if let Some(name) = &request.name {
+        if !super::safe_avd_name(name) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("invalid AVD name {name:?}; use letters, digits, '.', '_' or '-'"),
+            ));
+        }
+    }
+    let requested_image = match &request.image {
+        Some(package) => Some(host_image(package, host).ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "unsupported system image {package:?}; expected system-images;android-<API>;google_apis;{}",
+                    host.abi()
+                ),
+            )
+        })?),
+        None => None,
+    };
+    if !path_present(&layout.manifest)? {
+        let (tool, image) = match requested_image {
+            Some(image) => (None, image),
+            None => {
+                let (tool, listing) = discover_tool(layout)?;
+                (Some(tool), select_image(&listing, host)?)
+            }
+        };
+        let name = request
+            .name
+            .clone()
+            .unwrap_or_else(|| host.fresh_avd().to_owned());
+        refuse_unowned_paths(layout, &name)?;
         let manifest = serde_json::json!({
             "schema": 1,
-            "sdk_packages": packages,
+            "sdk_packages": [],
             "system_image": image.manifest_package(),
             "arch": host.abi(),
             "host": host.manifest_name(),
-            "avds": [name],
+            "avds": [],
         });
-        Ok((manifest, image, name, true, Some(tool)))
+        return Ok(Plan {
+            manifest,
+            default_image: image.clone(),
+            targets: vec![(name.clone(), image)],
+            new_name: Some(name),
+            tool,
+        });
     }
+    let manifest = super::read_manifest(layout)?;
+    if manifest["host"].as_str() != Some(host.manifest_name())
+        || manifest["arch"].as_str() != Some(host.abi())
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "managed manifest belongs to a different host or architecture",
+        ));
+    }
+    let default_image = manifest["system_image"]
+        .as_str()
+        .ok_or_else(|| super::invalid_manifest("managed system_image is missing"))?;
+    let default_image = host_image(default_image, host)
+        .filter(|image| image.manifest_package() == default_image)
+        .ok_or_else(|| {
+            super::invalid_manifest("managed system_image is not an eligible host image")
+        })?;
+    let names = string_array(&manifest["avds"])
+        .filter(|names| names.iter().all(|name| super::safe_avd_name(name)))
+        .ok_or_else(|| super::invalid_manifest("managed AVD identity is invalid"))?;
+    let mut targets = Vec::with_capacity(names.len() + 1);
+    for name in &names {
+        let image = match manifest.get("avd_images") {
+            None => None,
+            Some(images) => {
+                let images = images
+                    .as_object()
+                    .ok_or_else(|| super::invalid_manifest("managed avd_images is malformed"))?;
+                if images.keys().any(|key| !names.contains(key)) {
+                    return Err(super::invalid_manifest(
+                        "managed avd_images names an unknown AVD",
+                    ));
+                }
+                match images.get(name) {
+                    None => None,
+                    Some(package) => Some(
+                        package
+                            .as_str()
+                            .and_then(|package| {
+                                host_image(package, host)
+                                    .filter(|image| image.manifest_package() == package)
+                            })
+                            .ok_or_else(|| {
+                                super::invalid_manifest(
+                                    "managed AVD image is not an eligible host image",
+                                )
+                            })?,
+                    ),
+                }
+            }
+        };
+        targets.push((name.clone(), image.unwrap_or_else(|| default_image.clone())));
+    }
+    let packages = string_array(&manifest["sdk_packages"])
+        .ok_or_else(|| super::invalid_manifest("managed sdk_packages is malformed"))?;
+    let known = |package: &String| {
+        BASE_PACKAGES.contains(&package.as_str())
+            || host_image(package, host).is_some_and(|image| &image.manifest_package() == package)
+    };
+    let unique: std::collections::HashSet<_> = packages.iter().collect();
+    let used = BASE_PACKAGES
+        .iter()
+        .map(|package| (*package).to_owned())
+        .chain(std::iter::once(default_image.manifest_package()))
+        .chain(targets.iter().map(|target| target.1.manifest_package()));
+    if unique.len() != packages.len()
+        || !packages.iter().all(known)
+        || used.into_iter().any(|package| !packages.contains(&package))
+    {
+        return Err(super::invalid_manifest(
+            "managed sdk_packages are unknown or incomplete",
+        ));
+    }
+    let mut new_name = None;
+    if request.name.is_some() || names.is_empty() {
+        let name = request
+            .name
+            .clone()
+            .unwrap_or_else(|| host.fresh_avd().to_owned());
+        if names.iter().any(|existing| same_avd_name(existing, &name)) {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                format!("managed AVD {name} already exists; choose another name"),
+            ));
+        }
+        refuse_unowned_paths(layout, &name)?;
+        targets = vec![(
+            name.clone(),
+            requested_image.unwrap_or_else(|| default_image.clone()),
+        )];
+        new_name = Some(name);
+    } else if requested_image.is_some() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "--image requires a new AVD name",
+        ));
+    }
+    Ok(Plan {
+        manifest,
+        default_image,
+        targets,
+        new_name,
+        tool: None,
+    })
 }
 
 fn prepare_managed_dirs(layout: &Layout) -> io::Result<()> {
@@ -1086,15 +1237,294 @@ system-images/android-37.1/google_apis_ps16k/arm64-v8a 1.0.0 description\n";
             "avds": ["ExistingManaged"],
         });
         fs::write(&layout.manifest, serde_json::to_vec(&manifest).unwrap()).unwrap();
-        let (manifest, image, name, fresh, tool) = load_or_plan(&layout, Host::WindowsX64).unwrap();
-        assert_eq!(manifest["avds"], serde_json::json!(["ExistingManaged"]));
+        let plan = load_or_plan(&layout, Host::WindowsX64, &Request::default()).unwrap();
         assert_eq!(
-            image.manifest_package(),
+            plan.manifest["avds"],
+            serde_json::json!(["ExistingManaged"])
+        );
+        assert_eq!(
+            plan.default_image.manifest_package(),
             "system-images;android-36.1;google_apis;x86_64"
         );
-        assert_eq!(name, "ExistingManaged");
-        assert!(!fresh);
-        assert!(tool.is_none());
+        assert_eq!(plan.targets.len(), 1);
+        assert_eq!(plan.targets[0].0, "ExistingManaged");
+        assert_eq!(plan.targets[0].1, plan.default_image);
+        assert!(plan.new_name.is_none());
+        assert!(plan.tool.is_none());
+    }
+
+    const X86_DEFAULT: &str = "system-images;android-36.1;google_apis;x86_64";
+    const X86_OTHER: &str = "system-images;android-37.0;google_apis;x86_64";
+
+    fn multi_fixture(
+        label: &str,
+        extra: serde_json::Value,
+    ) -> (crate::test_support::TempRoot, Layout) {
+        let root = temp_root(label);
+        let layout = fixture_layout(root.to_path_buf());
+        fs::create_dir_all(&layout.avd).unwrap();
+        let mut manifest = serde_json::json!({
+            "schema": 1,
+            "sdk_packages": ["cmdline-tools;latest", "platform-tools", "emulator", X86_DEFAULT],
+            "system_image": X86_DEFAULT,
+            "arch": "x86_64",
+            "host": "windows-x86_64",
+            "avds": ["ExistingManaged"],
+        });
+        for (key, value) in extra.as_object().unwrap() {
+            manifest[key] = value.clone();
+        }
+        fs::write(&layout.manifest, serde_json::to_vec(&manifest).unwrap()).unwrap();
+        (root, layout)
+    }
+
+    fn named(name: &str, image: Option<&str>) -> Request {
+        Request {
+            name: Some(name.into()),
+            image: image.map(Into::into),
+        }
+    }
+
+    #[test]
+    fn second_avd_reuses_shared_sdk_and_default_image_without_catalog() {
+        let (_root, layout) = multi_fixture("second avd", serde_json::json!({}));
+        let plan = load_or_plan(&layout, Host::WindowsX64, &named("Second", None)).unwrap();
+        assert_eq!(plan.new_name.as_deref(), Some("Second"));
+        assert_eq!(
+            plan.targets,
+            vec![("Second".to_owned(), plan.default_image.clone())]
+        );
+        assert!(
+            plan.tool.is_none(),
+            "an existing environment needs no SDK catalog"
+        );
+
+        let plan =
+            load_or_plan(&layout, Host::WindowsX64, &named("Third", Some(X86_OTHER))).unwrap();
+        assert_eq!(plan.targets[0].1.manifest_package(), X86_OTHER);
+        let cli_form = "system-images/android-37.0/google_apis/x86_64";
+        let plan =
+            load_or_plan(&layout, Host::WindowsX64, &named("Fourth", Some(cli_form))).unwrap();
+        assert_eq!(plan.targets[0].1.manifest_package(), X86_OTHER);
+    }
+
+    #[test]
+    fn duplicate_unowned_and_invalid_requests_are_refused() {
+        let (_root, layout) = multi_fixture("duplicate avd", serde_json::json!({}));
+        let kind = |request: Request| {
+            load_or_plan(&layout, Host::WindowsX64, &request)
+                .err()
+                .map(|error| error.kind())
+        };
+        assert_eq!(
+            kind(named("ExistingManaged", None)),
+            Some(io::ErrorKind::AlreadyExists)
+        );
+        if cfg!(any(windows, target_os = "macos")) {
+            assert_eq!(
+                kind(named("existingmanaged", None)),
+                Some(io::ErrorKind::AlreadyExists)
+            );
+        }
+        fs::create_dir(layout.avd.join("Stray.avd")).unwrap();
+        assert_eq!(
+            kind(named("Stray", None)),
+            Some(io::ErrorKind::AlreadyExists)
+        );
+        assert_eq!(
+            kind(named("../Escape", None)),
+            Some(io::ErrorKind::InvalidInput)
+        );
+        let arm = "system-images;android-37.0;google_apis;arm64-v8a";
+        assert_eq!(
+            kind(named("Second", Some(arm))),
+            Some(io::ErrorKind::InvalidInput)
+        );
+        let playstore = "system-images;android-37.0;google_apis_playstore;x86_64";
+        assert_eq!(
+            kind(named("Second", Some(playstore))),
+            Some(io::ErrorKind::InvalidInput)
+        );
+        let image_only = Request {
+            name: None,
+            image: Some(X86_OTHER.into()),
+        };
+        assert_eq!(kind(image_only), Some(io::ErrorKind::InvalidInput));
+        assert!(layout.avd.join("Stray.avd").is_dir());
+    }
+
+    #[test]
+    fn per_avd_images_load_and_must_be_owned_and_installed() {
+        let packages = serde_json::json!([
+            "cmdline-tools;latest",
+            "platform-tools",
+            "emulator",
+            X86_DEFAULT,
+            X86_OTHER
+        ]);
+        let (_root, layout) = multi_fixture(
+            "per avd images",
+            serde_json::json!({"avds": ["ExistingManaged", "Second"], "avd_images": {"Second": X86_OTHER}, "sdk_packages": packages}),
+        );
+        let plan = load_or_plan(&layout, Host::WindowsX64, &Request::default()).unwrap();
+        let images: Vec<_> = plan
+            .targets
+            .iter()
+            .map(|(name, image)| (name.as_str(), image.manifest_package()))
+            .collect();
+        assert_eq!(
+            images,
+            vec![
+                ("ExistingManaged", X86_DEFAULT.to_owned()),
+                ("Second", X86_OTHER.to_owned())
+            ]
+        );
+
+        for extra in [
+            serde_json::json!({"avds": ["ExistingManaged", "Second"], "avd_images": {"Second": X86_OTHER}}),
+            serde_json::json!({"avd_images": {"Ghost": X86_OTHER}, "sdk_packages": packages}),
+            serde_json::json!({"avd_images": {"ExistingManaged": "system-images;android-37.0;google_apis;arm64-v8a"}}),
+            serde_json::json!({"avd_images": ["Second"]}),
+            serde_json::json!({"sdk_packages": ["cmdline-tools;latest", "platform-tools", "emulator", X86_DEFAULT, X86_DEFAULT]}),
+            serde_json::json!({"sdk_packages": ["cmdline-tools;latest", "platform-tools", "emulator", X86_DEFAULT, "unknown"]}),
+        ] {
+            let (_root, layout) = multi_fixture("bad per avd images", extra.clone());
+            let error = load_or_plan(&layout, Host::WindowsX64, &Request::default()).unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::InvalidData, "{extra}");
+        }
+    }
+
+    #[test]
+    fn registering_a_new_avd_keeps_existing_entries_and_records_only_differing_images() {
+        let (_root, layout) = multi_fixture("register avd", serde_json::json!({}));
+        let default = host_image(X86_DEFAULT, Host::WindowsX64).unwrap();
+        let other = host_image(X86_OTHER, Host::WindowsX64).unwrap();
+        let mut manifest = crate::managed::read_manifest(&layout).unwrap();
+        register_avd(&layout, &mut manifest, "Second", &default, &default).unwrap();
+        register_avd(&layout, &mut manifest, "Third", &other, &default).unwrap();
+        let written: serde_json::Value =
+            serde_json::from_slice(&fs::read(&layout.manifest).unwrap()).unwrap();
+        assert_eq!(
+            written["avds"],
+            serde_json::json!(["ExistingManaged", "Second", "Third"])
+        );
+        assert_eq!(
+            written["avd_images"],
+            serde_json::json!({"Third": X86_OTHER})
+        );
+    }
+
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    fn fake_sdk(label: &str, avdmanager: &str) -> (crate::test_support::TempRoot, Layout) {
+        use std::os::unix::fs::PermissionsExt;
+        let image = "system-images;android-36;google_apis;arm64-v8a";
+        let root = temp_root(label);
+        let layout = fixture_layout(root.to_path_buf());
+        prepare_managed_dirs(&layout).unwrap();
+        for (path, body) in [
+            (avdmanager_path(&layout.sdk), avdmanager),
+            (layout.sdk.join("platform-tools/adb"), ""),
+            (crate::avd::emulator_path(&layout.sdk), ""),
+            (
+                layout
+                    .sdk
+                    .join("system-images/android-36/google_apis/arm64-v8a/package.xml"),
+                "",
+            ),
+        ] {
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(&path, body).unwrap();
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let existing = layout.avd.join("Existing.avd");
+        fs::create_dir_all(&existing).unwrap();
+        fs::write(
+            existing.join("config.ini"),
+            "image.sysdir.1=system-images/android-36/google_apis/arm64-v8a/\ntarget=android-36\nhw.ramSize=4096\n",
+        )
+        .unwrap();
+        fs::write(existing.join("userdata.img"), b"keep").unwrap();
+        fs::write(
+            layout.avd.join("Existing.ini"),
+            format!("path={}\n", existing.display()),
+        )
+        .unwrap();
+        let manifest = serde_json::json!({
+            "schema": 1,
+            "sdk_packages": ["cmdline-tools;latest", "platform-tools", "emulator", image],
+            "system_image": image,
+            "arch": "arm64-v8a",
+            "host": "macos-aarch64",
+            "avds": ["Existing"],
+        });
+        fs::write(&layout.manifest, serde_json::to_vec(&manifest).unwrap()).unwrap();
+        (root, layout)
+    }
+
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    const FAKE_AVDMANAGER: &str = r#"#!/bin/sh
+while [ $# -gt 0 ]; do case "$1" in --name) name=$2;; --path) path=$2;; esac; shift; done
+mkdir -p "$path"
+printf 'partial\n' > "$path/userdata.img"
+[ -n "$FAIL" ] && { echo "creation failed" >&2; exit 1; }
+printf 'image.sysdir.1=system-images/android-36/google_apis/arm64-v8a/\ntarget=android-36\nhw.ramSize=4096\n' > "$path/config.ini"
+printf 'path=%s\n' "$path" > "$(dirname "$path")/$name.ini"
+"#;
+
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    #[test]
+    fn failed_creation_leaves_manifest_and_other_avd_untouched() {
+        let script = FAKE_AVDMANAGER.replace("[ -n \"$FAIL\" ]", "true");
+        let (_root, layout) = fake_sdk("failed creation", &script);
+        let before = fs::read(&layout.manifest).unwrap();
+        let error = run(&layout, &named("Second", None)).unwrap_err();
+        assert!(error.to_string().contains("avdmanager failed"), "{error}");
+        assert_eq!(fs::read(&layout.manifest).unwrap(), before);
+        assert!(!layout.avd.join("Second.avd").exists());
+        assert!(!layout.avd.join("Second.ini").exists());
+        assert_eq!(
+            fs::read(layout.avd.join("Existing.avd/userdata.img")).unwrap(),
+            b"keep"
+        );
+        // The failed name stays free for a retry.
+        let (_retry_root, retry) = fake_sdk("retry creation", FAKE_AVDMANAGER);
+        run(&retry, &named("Second", None)).unwrap();
+    }
+
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    #[test]
+    fn added_avd_shares_installed_sdk_and_is_registered_after_creation() {
+        let (_root, layout) = fake_sdk("added avd", FAKE_AVDMANAGER);
+        let sdk_before = crate::managed::disk_usage(&layout.sdk).unwrap();
+        run(&layout, &named("Second", None)).unwrap();
+        let manifest: serde_json::Value =
+            serde_json::from_slice(&fs::read(&layout.manifest).unwrap()).unwrap();
+        assert_eq!(manifest["avds"], serde_json::json!(["Existing", "Second"]));
+        assert!(manifest.get("avd_images").is_none());
+        assert_eq!(crate::managed::disk_usage(&layout.sdk).unwrap(), sdk_before);
+        assert!(layout.avd.join("Second.avd/config.ini").is_file());
+        assert_eq!(
+            fs::read(layout.avd.join("Existing.avd/userdata.img")).unwrap(),
+            b"keep"
+        );
+        let error = run(&layout, &named("Second", None)).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::AlreadyExists);
+        assert!(crate::managed::resolve_managed_avd(&layout, "Second").is_ok());
+        assert!(crate::managed::resolve_managed_avd(&layout, "Existing").is_ok());
+    }
+
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    #[test]
+    fn setup_refuses_while_another_command_holds_the_manifest_lock() {
+        let (_root, layout) = fake_sdk("locked setup", FAKE_AVDMANAGER);
+        let before = fs::read(&layout.manifest).unwrap();
+        let held = crate::managed::lock_manifest(&layout).unwrap();
+        let error = run(&layout, &named("Second", None)).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
+        assert_eq!(fs::read(&layout.manifest).unwrap(), before);
+        assert!(!layout.avd.join("Second.avd").exists());
+        drop(held);
+        run(&layout, &named("Second", None)).unwrap();
     }
 
     #[test]

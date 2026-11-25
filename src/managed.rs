@@ -87,15 +87,59 @@ pub fn run(args: Vec<String>) -> io::Result<()> {
             }
             clean(&layout, args.iter().skip(1).any(|arg| arg == "--yes"))
         }
-        "setup" if args.len() == 1 => setup(&layout),
+        "setup" => setup(&layout, parse_setup(&args[1..])?),
         "help" if args.len() == 1 => {
-            println!("managed root|status|setup|clean [--yes]\nManaged setup supports Windows x86_64 and Apple Silicon macOS arm64.\nDefault EmuTrim managed root: ~/.emutrim\nOverride: EMUTRIM_HOME");
+            println!("managed root|status|setup [AVD] [--image=PACKAGE]|clean [--yes]\nsetup without AVD prepares or repairs the managed AVDs; with AVD it adds a new managed AVD sharing the installed SDK. --image selects its google_apis system image.\nManaged setup supports Windows x86_64 and Apple Silicon macOS arm64.\nDefault EmuTrim managed root: ~/.emutrim\nOverride: EMUTRIM_HOME");
             Ok(())
         }
         _ => Err(io::Error::new(
             io::ErrorKind::InvalidInput,
-            "usage: emutrim managed root|status|setup|clean [--yes]",
+            "usage: emutrim managed root|status|setup [AVD] [--image=PACKAGE]|clean [--yes]",
         )),
+    }
+}
+
+fn parse_setup(args: &[String]) -> io::Result<setup::Request> {
+    let mut request = setup::Request::default();
+    for arg in args {
+        let slot = match arg.strip_prefix("--image=") {
+            Some(image) => (&mut request.image, image),
+            None if !arg.starts_with('-') => (&mut request.name, arg.as_str()),
+            None => (&mut request.image, ""),
+        };
+        if slot.1.is_empty() || slot.0.is_some() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "usage: emutrim managed setup [AVD] [--image=PACKAGE]",
+            ));
+        }
+        *slot.0 = Some(slot.1.to_owned());
+    }
+    Ok(request)
+}
+
+/// Exclusive lock serializing manifest updates; held while setup or clear rewrites it.
+pub(crate) fn lock_manifest(layout: &Layout) -> io::Result<fs::File> {
+    let path = layout.managed.join("manifest.lock");
+    match fs::symlink_metadata(&path) {
+        Ok(metadata) if is_link_or_reparse(&metadata) || !metadata.is_file() => {
+            return Err(invalid_manifest("manifest lock is not a regular file"))
+        }
+        Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
+        _ => {}
+    }
+    let file = OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(&path)?;
+    match file.try_lock() {
+        Ok(()) => Ok(file),
+        Err(fs::TryLockError::WouldBlock) => Err(io::Error::new(
+            io::ErrorKind::WouldBlock,
+            "another EmuTrim command is updating the managed manifest; retry when it finishes",
+        )),
+        Err(fs::TryLockError::Error(error)) => Err(error),
     }
 }
 
@@ -321,6 +365,13 @@ fn plan_managed_clean_with(
                 "managed Emulator running; PID(s): {}",
                 active.join(", ")
             )),
+        );
+    }
+    if let Err(error) = lock_manifest(layout) {
+        return make(
+            true,
+            Some(size),
+            Some(format!("managed manifest busy: {error}")),
         );
     }
     make(true, Some(size), None)
@@ -711,6 +762,13 @@ impl ClearPlan {
         if self.targets.is_empty() {
             return Ok(());
         }
+        let _lock = lock_manifest(&self.layout)?;
+        if read_manifest(&self.layout)? != self.manifest {
+            return Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "managed manifest changed after the clear plan; rerun clear",
+            ));
+        }
         for target in &self.targets {
             reset::refuse_if_pending(&self.layout, target)?;
         }
@@ -729,6 +787,13 @@ impl ClearPlan {
             .and_then(serde_json::Value::as_array_mut)
             .ok_or_else(|| invalid_manifest("manifest avds changed after validation"))?;
         avds.retain(|entry| !entry.as_str().is_some_and(|name| removed.contains(name)));
+        if let Some(images) = self
+            .manifest
+            .get_mut("avd_images")
+            .and_then(serde_json::Value::as_object_mut)
+        {
+            images.retain(|name, _| !removed.contains(name.as_str()));
+        }
         let prepared_manifest = prepare_manifest(&self.layout.manifest, &self.manifest)?;
         for target in &self.targets {
             if target.avd_dir.exists() {
@@ -938,8 +1003,8 @@ fn running_managed_emulators_in(emulator_dir: &Path) -> io::Result<Vec<String>> 
     ))
 }
 
-fn setup(layout: &Layout) -> io::Result<()> {
-    setup::run(layout)
+fn setup(layout: &Layout, request: setup::Request) -> io::Result<()> {
+    setup::run(layout, &request)
 }
 
 #[cfg(test)]
@@ -1224,6 +1289,82 @@ mod tests {
             ),
             ["14454"]
         );
+    }
+
+    #[test]
+    fn clear_fails_closed_when_manifest_changes_or_is_locked() {
+        let layout = clear_fixture(&["Alpha", "Beta"]);
+        let plan = plan_clear(&layout, Some("Alpha")).unwrap();
+        let mut changed: serde_json::Value =
+            serde_json::from_slice(&fs::read(&layout.manifest).unwrap()).unwrap();
+        changed["avds"] = serde_json::json!(["Alpha", "Beta", "Gamma"]);
+        fs::write(&layout.manifest, serde_json::to_vec(&changed).unwrap()).unwrap();
+        let error = plan.execute_with(&NoConsoles).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
+        assert!(layout.avd.join("Alpha.avd/userdata.img").exists());
+
+        let plan = plan_clear(&layout, Some("Alpha")).unwrap();
+        let held = lock_manifest(&layout).unwrap();
+        assert_eq!(
+            lock_manifest(&layout).unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+        assert!(plan_managed_clean_with(&layout, |_| Ok(Vec::new()))
+            .blocker
+            .is_some_and(|reason| reason.contains("busy")));
+        let error = plan.clone().execute_with(&NoConsoles).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
+        assert!(layout.avd.join("Alpha.avd/userdata.img").exists());
+        drop(held);
+        plan.execute_with(&NoConsoles).unwrap();
+        let manifest: serde_json::Value =
+            serde_json::from_slice(&fs::read(&layout.manifest).unwrap()).unwrap();
+        assert_eq!(manifest["avds"], serde_json::json!(["Beta", "Gamma"]));
+        assert!(layout.avd.join("Beta.avd/userdata.img").exists());
+        fs::remove_dir_all(layout.root).unwrap();
+    }
+
+    #[test]
+    fn clearing_one_avd_drops_only_its_image_entry() {
+        let layout = clear_fixture(&["Alpha", "Beta"]);
+        let mut manifest: serde_json::Value =
+            serde_json::from_slice(&fs::read(&layout.manifest).unwrap()).unwrap();
+        manifest["avd_images"] = serde_json::json!({"Alpha": "a", "Beta": "b"});
+        fs::write(&layout.manifest, serde_json::to_vec(&manifest).unwrap()).unwrap();
+        plan_clear(&layout, Some("Alpha"))
+            .unwrap()
+            .execute_with(&NoConsoles)
+            .unwrap();
+        let manifest: serde_json::Value =
+            serde_json::from_slice(&fs::read(&layout.manifest).unwrap()).unwrap();
+        assert_eq!(manifest["avds"], serde_json::json!(["Beta"]));
+        assert_eq!(manifest["avd_images"], serde_json::json!({"Beta": "b"}));
+        assert!(layout.avd.join("Beta.avd/userdata.img").exists());
+        fs::remove_dir_all(layout.root).unwrap();
+    }
+
+    #[test]
+    fn setup_arguments_accept_an_optional_name_and_image() {
+        let parse = |args: &[&str]| {
+            parse_setup(&args.iter().map(|arg| (*arg).to_owned()).collect::<Vec<_>>())
+        };
+        let request = parse(&[]).unwrap();
+        assert!(request.name.is_none() && request.image.is_none());
+        let request = parse(&[
+            "Second",
+            "--image=system-images;android-37.0;google_apis;arm64-v8a",
+        ])
+        .unwrap();
+        assert_eq!(request.name.as_deref(), Some("Second"));
+        assert!(request.image.is_some());
+        for bad in [
+            &["A", "B"][..],
+            &["--image="],
+            &["--yes"],
+            &["--image=a", "--image=b"],
+        ] {
+            assert!(parse(bad).is_err(), "{bad:?}");
+        }
     }
 
     #[test]
