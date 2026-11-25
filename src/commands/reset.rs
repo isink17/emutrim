@@ -9,6 +9,7 @@ const USAGE: &str = "usage: emutrim reset <AVD_NAME> [--yes] [--reservation-port
 pub fn run(args: Vec<String>) -> io::Result<()> {
     let (name, yes, reservation_port) = parse_args(&args)?;
     let layout = Layout::resolve()?;
+    let _lock = managed::lock_avd(&layout, name)?;
     let pending = managed::reset::validate_named(&layout, name)?;
     let target = managed::resolve_managed_avd(&layout, name).map_err(|error| {
         if pending {
