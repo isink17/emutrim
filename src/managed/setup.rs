@@ -470,9 +470,10 @@ pub(super) struct Request {
 
 pub(super) fn run(layout: &Layout, request: &Request) -> io::Result<()> {
     let host = Host::current()?;
-    prepare_managed_dirs(layout)?;
+    // Only the root may exist before locking; clean holds the lock while it deletes the tree.
+    reject_reparse_ancestors(&layout.root)?;
+    fs::create_dir_all(&layout.root)?;
     let _lock = super::lock_manifest(layout)?;
-    // A clean that held the lock may have removed the tree after the first preparation.
     prepare_managed_dirs(layout)?;
     let plan = load_or_plan(layout, host, request)?;
     let mut manifest = plan.manifest;
@@ -548,9 +549,22 @@ pub(super) fn run(layout: &Layout, request: &Request) -> io::Result<()> {
                 register_avd(layout, &mut manifest, name, image, &plan.default_image)
             });
             if let Err(error) = created {
-                let _ =
-                    clear_partial_avd(layout, &avd_path, &layout.avd.join(format!("{name}.ini")));
-                return Err(error);
+                // A manifest that already lists the AVD owns it, so its files must stay.
+                if super::read_manifest(layout).is_ok_and(|current| {
+                    current["avds"]
+                        .as_array()
+                        .is_some_and(|avds| avds.iter().any(|avd| avd == name.as_str()))
+                }) {
+                    return Err(error);
+                }
+                let ini = layout.avd.join(format!("{name}.ini"));
+                return Err(match clear_partial_avd(layout, &avd_path, &ini) {
+                    Ok(()) => error,
+                    Err(cleanup) => io::Error::new(
+                        error.kind(),
+                        format!("{error}; removing the partial AVD also failed: {cleanup}"),
+                    ),
+                });
             }
             println!("managed system image: {}", image.manifest_package());
         } else if validate_avd(layout, name, image)?.is_none() {
@@ -1513,6 +1527,19 @@ printf 'path=%s\n' "$path" > "$(dirname "$path")/$name.ini"
         assert_eq!(error.kind(), io::ErrorKind::AlreadyExists);
         assert!(crate::managed::resolve_managed_avd(&layout, "Second").is_ok());
         assert!(crate::managed::resolve_managed_avd(&layout, "Existing").is_ok());
+    }
+
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    #[test]
+    fn locked_setup_creates_nothing_beyond_the_root() {
+        let root = temp_root("locked fresh setup");
+        let layout = fixture_layout(root.to_path_buf());
+        fs::create_dir_all(&layout.root).unwrap();
+        let held = crate::managed::lock_manifest(&layout).unwrap();
+        let error = run(&layout, &Request::default()).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
+        assert!(!layout.managed.exists());
+        drop(held);
     }
 
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]

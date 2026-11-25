@@ -134,13 +134,21 @@ pub(crate) fn lock_manifest(layout: &Layout) -> io::Result<fs::File> {
         .truncate(false)
         .write(true)
         .open(&path)?;
-    match file.try_lock() {
-        Ok(()) => Ok(file),
-        Err(fs::TryLockError::WouldBlock) => Err(io::Error::new(
-            io::ErrorKind::WouldBlock,
-            "another EmuTrim command is updating the managed manifest; retry when it finishes",
-        )),
-        Err(fs::TryLockError::Error(error)) => Err(error),
+    // A child spawned by any thread briefly shares this descriptor before exec, delaying
+    // release by a few milliseconds; only a lock still held after the grace period is busy.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(250);
+    loop {
+        match file.try_lock() {
+            Ok(()) => return Ok(file),
+            Err(fs::TryLockError::WouldBlock) if std::time::Instant::now() < deadline => {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            Err(fs::TryLockError::WouldBlock) => return Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "another EmuTrim command is updating the managed manifest; retry when it finishes",
+            )),
+            Err(fs::TryLockError::Error(error)) => return Err(error),
+        }
     }
 }
 
@@ -230,7 +238,7 @@ fn clean_with(
         Some(Err(error)) => Some(format!("managed manifest busy: {error}")),
         _ => None,
     };
-    let mut plan = plan_managed_clean_with(layout, &running, false);
+    let mut plan = plan_managed_clean_with(layout, &running);
     if plan.blocker.is_none() && plan.exists {
         plan.blocker = busy.clone();
     }
@@ -250,7 +258,7 @@ fn clean_with(
         return Err(io::Error::new(io::ErrorKind::PermissionDenied, reason));
     }
     // Replan immediately before the mutation to catch changed paths or process state.
-    let current = plan_managed_clean_with(layout, &running, false);
+    let current = plan_managed_clean_with(layout, &running);
     if let Some(reason) = current.blocker {
         return Err(io::Error::new(io::ErrorKind::PermissionDenied, reason));
     }
@@ -285,13 +293,12 @@ pub(crate) struct ManagedCleanPlan {
 }
 
 pub(crate) fn plan_managed_clean(layout: &Layout) -> ManagedCleanPlan {
-    plan_managed_clean_with(layout, running_managed_emulators, true)
+    plan_managed_clean_with(layout, running_managed_emulators)
 }
 
 fn plan_managed_clean_with(
     layout: &Layout,
     running: impl FnOnce(&Layout) -> io::Result<Vec<String>>,
-    check_lock: bool,
 ) -> ManagedCleanPlan {
     let make = |exists, size, blocker| ManagedCleanPlan {
         path: layout.managed.clone(),
@@ -389,15 +396,6 @@ fn plan_managed_clean_with(
                 active.join(", ")
             )),
         );
-    }
-    if check_lock {
-        if let Err(error) = lock_manifest(layout) {
-            return make(
-                true,
-                Some(size),
-                Some(format!("managed manifest busy: {error}")),
-            );
-        }
     }
     make(true, Some(size), None)
 }
@@ -1240,19 +1238,16 @@ mod tests {
     #[test]
     fn managed_clean_plan_reports_eligible_running_and_ambiguous_states() {
         let layout = clear_fixture(&[]);
-        let eligible = plan_managed_clean_with(&layout, |_| Ok(Vec::new()), true);
+        let eligible = plan_managed_clean_with(&layout, |_| Ok(Vec::new()));
         assert!(eligible.blocker.is_none());
         assert!(eligible.exists);
         assert!(eligible.size.unwrap() > 0);
         assert_eq!(eligible.path, layout.managed);
 
-        let running = plan_managed_clean_with(&layout, |_| Ok(vec!["1234".into()]), true);
+        let running = plan_managed_clean_with(&layout, |_| Ok(vec!["1234".into()]));
         assert!(running.blocker.unwrap().contains("PID(s): 1234"));
-        let unknown = plan_managed_clean_with(
-            &layout,
-            |_| Err(io::Error::other("process query failed")),
-            true,
-        );
+        let unknown =
+            plan_managed_clean_with(&layout, |_| Err(io::Error::other("process query failed")));
         assert!(unknown.blocker.unwrap().contains("state unknown"));
         fs::remove_dir_all(layout.root).unwrap();
 
@@ -1266,7 +1261,7 @@ mod tests {
                 layout.managed.join("link"),
             )
             .unwrap();
-            assert!(plan_managed_clean_with(&layout, |_| Ok(Vec::new()), true)
+            assert!(plan_managed_clean_with(&layout, |_| Ok(Vec::new()))
                 .blocker
                 .unwrap()
                 .contains("symlink"));
@@ -1279,13 +1274,13 @@ mod tests {
         let layout = clear_fixture(&[]);
         fs::remove_dir_all(&layout.sdk).unwrap();
         fs::write(&layout.manifest, br#"{"schema":1,"avds":[]}"#).unwrap();
-        let plan = plan_managed_clean_with(&layout, |_| Ok(Vec::new()), true);
+        let plan = plan_managed_clean_with(&layout, |_| Ok(Vec::new()));
         assert!(plan.blocker.is_none());
         assert!(plan.size.unwrap() > 0);
 
         fs::create_dir_all(layout.sdk.join(".cache")).unwrap();
         fs::write(layout.sdk.join(".cache/metadata"), b"partial SDK metadata").unwrap();
-        let plan = plan_managed_clean_with(&layout, |_| Ok(Vec::new()), true);
+        let plan = plan_managed_clean_with(&layout, |_| Ok(Vec::new()));
         assert!(plan.blocker.is_none());
         assert!(plan.size.unwrap() > 20);
         fs::remove_dir_all(layout.root).unwrap();
@@ -1337,9 +1332,6 @@ mod tests {
             lock_manifest(&layout).unwrap_err().kind(),
             io::ErrorKind::WouldBlock
         );
-        assert!(plan_managed_clean_with(&layout, |_| Ok(Vec::new()), true)
-            .blocker
-            .is_some_and(|reason| reason.contains("busy")));
         let error = plan.clone().execute_with(&NoConsoles).unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
         assert!(layout.avd.join("Alpha.avd/userdata.img").exists());
@@ -1356,6 +1348,10 @@ mod tests {
     fn clean_holds_the_root_lock_through_deletion() {
         let layout = clear_fixture(&["Alpha"]);
         let held = lock_manifest(&layout).unwrap();
+        // Read-only planning (dashboard) never takes the lock, so it cannot make setup busy.
+        assert!(plan_managed_clean_with(&layout, |_| Ok(Vec::new()))
+            .blocker
+            .is_none());
         assert!(!layout
             .root
             .join("managed.lock")
