@@ -16,6 +16,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 pub(crate) enum Operation {
     Start,
     Stop,
+    /// Stop and start under one hold of the AVD lock.
+    Restart,
     Reset,
     Clear,
 }
@@ -52,7 +54,37 @@ pub(crate) struct Guard {
 /// Takes the AVD lock, then records the operation. Failing to record aborts before any
 /// lifecycle action.
 pub(crate) fn begin(layout: &Layout, name: &str, operation: Operation) -> io::Result<Guard> {
-    let lock = lock_avd(layout, name)?;
+    record(layout, name, operation, lock_avd(layout, name)?)
+}
+
+/// One operation per AVD. Every lock is taken before any record is written, so a busy AVD
+/// leaves no record behind for the others.
+pub(crate) fn begin_all(
+    layout: &Layout,
+    names: &[&str],
+    operation: Operation,
+) -> io::Result<Vec<Guard>> {
+    let locks = names
+        .iter()
+        .map(|name| lock_avd(layout, name))
+        .collect::<io::Result<Vec<_>>>()?;
+    let mut guards = Vec::new();
+    for (name, lock) in names.iter().zip(locks) {
+        match record(layout, name, operation, lock) {
+            Ok(guard) => guards.push(guard),
+            Err(error) => {
+                for guard in guards {
+                    let _ =
+                        guard.finish::<()>(Err(io::Error::new(error.kind(), error.to_string())));
+                }
+                return Err(error);
+            }
+        }
+    }
+    Ok(guards)
+}
+
+fn record(layout: &Layout, name: &str, operation: Operation, lock: fs::File) -> io::Result<Guard> {
     let path = record_path(layout, name);
     let record = Record {
         schema_version: 1,
@@ -315,6 +347,29 @@ pub(crate) mod tests {
             })
         ));
         drop(guard);
+    }
+
+    #[test]
+    fn busy_target_leaves_no_record_for_the_others() {
+        let layout = layout();
+        begin(&layout, "A", Operation::Start)
+            .unwrap()
+            .finish(Ok(()))
+            .unwrap();
+        let held = lock_avd(&layout, "B").unwrap();
+        let error = begin_all(&layout, &["A", "B"], Operation::Clear)
+            .err()
+            .unwrap();
+        assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
+        let last = observe(&layout, "A").last.unwrap();
+        assert_eq!(
+            (last.operation, last.result),
+            (Operation::Start, "succeeded")
+        );
+        assert_eq!(observe(&layout, "B").last, None);
+        drop(held);
+        let guards = begin_all(&layout, &["A", "B"], Operation::Clear).unwrap();
+        assert_eq!(guards.len(), 2);
     }
 
     #[test]

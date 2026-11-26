@@ -164,7 +164,7 @@ fn admit_with(
     processes: impl FnOnce() -> io::Result<Vec<(String, String)>>,
 ) -> io::Result<fs::File> {
     let launches = lock_dir(layout, LAUNCHES)?;
-    let _fleet = lock_fleet(layout)?;
+    let _fleet = lock_fleet(layout, ADMISSION_WAIT)?;
     // Read under the fleet lock so a limit change applies to the next admission.
     let limits = Limits {
         configured: configured(layout)?,
@@ -223,8 +223,9 @@ pub(crate) fn configure(layout: &Layout, limit: Option<usize>) -> io::Result<Lim
     limits(layout)
 }
 
-/// Limits and active instances, for diagnostics. Creates nothing.
-pub(crate) fn usage(layout: &Layout) -> io::Result<(Limits, BTreeSet<String>)> {
+/// Limits and active instances, for diagnostics. Creates nothing but the fleet lock. Waits at
+/// most `wait` for a concurrent admission, then reports the count as busy.
+pub(crate) fn usage(layout: &Layout, wait: Duration) -> io::Result<(Limits, BTreeSet<String>)> {
     let limits = limits(layout)?;
     let emulator_dir = layout.sdk.join("emulator");
     let processes = || {
@@ -235,7 +236,7 @@ pub(crate) fn usage(layout: &Layout) -> io::Result<(Limits, BTreeSet<String>)> {
     };
     let launches = layout.root.join(LAUNCHES);
     let active = if launches.is_dir() {
-        let _fleet = lock_fleet(layout)?;
+        let _fleet = lock_fleet(layout, wait)?;
         active_instances(&lock_dir(layout, LAUNCHES)?, processes)?
     } else {
         active_instances(&launches, processes)?
@@ -286,9 +287,11 @@ fn refuse_unmanaged_with(
     Ok(())
 }
 
-/// Admission is short; wait for a concurrent admission instead of failing it.
-fn lock_fleet(layout: &Layout) -> io::Result<fs::File> {
-    let deadline = Instant::now() + Duration::from_secs(30);
+/// Admission is short; an admission waits for a concurrent one instead of failing.
+pub(crate) const ADMISSION_WAIT: Duration = Duration::from_secs(30);
+
+fn lock_fleet(layout: &Layout, wait: Duration) -> io::Result<fs::File> {
+    let deadline = Instant::now() + wait;
     loop {
         match lock_file(
             &layout.root.join("fleet.lock"),
@@ -729,6 +732,17 @@ mod tests {
         manifest["max_instances"] = 11.into();
         fs::write(&layout.manifest, serde_json::to_vec(&manifest).unwrap()).unwrap();
         admit_with(&layout, "C", Some(10), || Ok(Vec::new())).unwrap_err();
+    }
+
+    #[test]
+    fn status_usage_does_not_wait_for_an_admission() {
+        let layout = layout();
+        lock_dir(&layout, LAUNCHES).unwrap();
+        let _admission = lock_fleet(&layout, Duration::ZERO).unwrap();
+        let started = Instant::now();
+        let error = usage(&layout, Duration::ZERO).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
+        assert!(started.elapsed() < Duration::from_secs(5));
     }
 
     #[test]

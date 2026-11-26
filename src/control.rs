@@ -2,10 +2,12 @@
 //!
 //! Status is derived from independent evidence: managed Emulator processes, ADB transports
 //! with authenticated console names, reservation records, pending reset markers, per-AVD
-//! operation records and the instance limit. Missing or conflicting evidence yields
-//! `Unknown`, never `Stopped`. Controls act only on managed AVDs and call the same functions
-//! as the CLI commands.
+//! operation records and the instance limit. Each source is read separately, so a status is
+//! not an atomic snapshot. Missing or conflicting evidence yields `Unknown`, never `Stopped`.
+//! Controls act only on managed AVDs, call the same functions as the CLI commands, and report
+//! progress through a caller-supplied sink instead of stdout.
 
+use crate::lifecycle::Sink;
 use crate::managed::operation::{self, ActiveOperation, LastOperation};
 use crate::managed::{self, fleet, Layout};
 use crate::reservation::InventoryItem;
@@ -33,6 +35,7 @@ pub(crate) enum Lifecycle {
     Booting,
     Ready,
     Stopping,
+    Restarting,
     Resetting,
     Failed,
     Unknown,
@@ -113,8 +116,8 @@ pub(crate) struct AdbTarget {
     pub boot_completed: Option<Result<bool, String>>,
 }
 
-/// Everything status derivation reads; gathered once so the snapshot is coherent and the
-/// derivation is testable without a host.
+/// Everything status derivation reads, gathered once so derivation is testable without a
+/// host. Sources are read one after another; they are not one atomic observation.
 #[derive(Clone, Debug)]
 pub(crate) struct Evidence {
     pub managed: Result<Vec<String>, String>,
@@ -133,7 +136,8 @@ fn adb_addr() -> SocketAddr {
     SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 5037)
 }
 
-/// Reads host state without changing it.
+/// Reads host state without changing it. Never waits for an admission in progress: the
+/// instance limit is then reported unavailable.
 pub(crate) fn gather(layout: &Layout) -> Evidence {
     let managed = managed::managed_avd_names(layout).map_err(|error| error.to_string());
     let external_base = crate::avd::avd_base().ok().filter(|base| {
@@ -162,7 +166,7 @@ pub(crate) fn gather(layout: &Layout) -> Evidence {
         .flatten()
         .map(|name| (name.clone(), operation::observe(layout, name)))
         .collect();
-    let limit = fleet::usage(layout)
+    let limit = fleet::usage(layout, std::time::Duration::ZERO)
         .map(|(limits, active)| LimitStatus {
             effective: limits.effective(),
             configured: limits.configured,
@@ -424,6 +428,7 @@ fn lifecycle(observed: Observed, view: &operation::View, reasons: &mut Vec<Strin
                 _ => Lifecycle::Starting,
             },
             operation::Operation::Stop => Lifecycle::Stopping,
+            operation::Operation::Restart => Lifecycle::Restarting,
             operation::Operation::Reset => Lifecycle::Resetting,
             operation::Operation::Clear => from_observed(observed),
         },
@@ -647,6 +652,8 @@ pub(crate) struct Started {
     pub guest: &'static str,
 }
 
+// ponytail: no in-tree caller until the dashboard wires its controls.
+#[allow(dead_code)]
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 pub(crate) struct Stopped {
     pub avd: String,
@@ -683,10 +690,18 @@ fn external_names() -> Vec<String> {
         .unwrap_or_default()
 }
 
-pub(crate) fn start(options: &crate::StartArgs) -> Result<Started, ControlError> {
+// ponytail: no in-tree caller until the dashboard wires its controls.
+#[allow(dead_code)]
+pub(crate) fn start(
+    options: &crate::StartArgs,
+    progress: Sink<'_>,
+) -> Result<Started, ControlError> {
     require_managed(&Layout::resolve()?, &options.name, &external_names())?;
-    let report = crate::start_avd(options, true)?;
-    Ok(Started {
+    Ok(started(options, crate::start_avd(options, true, progress)?))
+}
+
+fn started(options: &crate::StartArgs, report: crate::StartReport) -> Started {
+    Started {
         avd: options.name.clone(),
         serial: report.serial,
         console_port: report.port,
@@ -695,36 +710,83 @@ pub(crate) fn start(options: &crate::StartArgs) -> Result<Started, ControlError>
             Some(crate::SlimResult::Slimmed(_)) => "slimmed",
             None => "not-modified",
         },
-    })
+    }
 }
 
+// ponytail: no in-tree caller until the dashboard wires its controls.
+#[allow(dead_code)]
 pub(crate) fn stop(name: &str) -> Result<Stopped, ControlError> {
     require_managed(&Layout::resolve()?, name, &external_names())?;
-    Ok(match crate::commands::stop::stop_avd(name)? {
-        crate::commands::stop::StopOutcome::Stopped { port, .. } => Stopped {
-            avd: name.to_owned(),
-            console_port: Some(port),
-        },
-        crate::commands::stop::StopOutcome::AlreadyStopped { .. } => Stopped {
-            avd: name.to_owned(),
-            console_port: None,
-        },
-    })
+    Ok(stopped(name, crate::commands::stop::stop_avd(name)?))
 }
 
-/// Stop, then start with the same admission as any start. A failed start leaves it stopped.
-pub(crate) fn restart(options: &crate::StartArgs) -> Result<Started, ControlError> {
-    stop(&options.name)?;
-    start(options)
+// ponytail: no in-tree caller until the dashboard wires its controls.
+#[allow(dead_code)]
+fn stopped(name: &str, outcome: crate::commands::stop::StopOutcome) -> Stopped {
+    Stopped {
+        avd: name.to_owned(),
+        console_port: match outcome {
+            crate::commands::stop::StopOutcome::Stopped { port, .. } => Some(port),
+            crate::commands::stop::StopOutcome::AlreadyStopped { .. } => None,
+        },
+    }
+}
+
+/// Stop, then start with the same admission as any start, under one hold of the AVD lock so
+/// no other start, stop, reset or clear of this AVD runs in between. Another AVD may still
+/// take the freed capacity first: the start then fails with `limit-reached` and the AVD stays
+/// stopped.
+pub(crate) fn restart(
+    options: &crate::StartArgs,
+    progress: Sink<'_>,
+) -> Result<Started, ControlError> {
+    let layout = Layout::resolve()?;
+    require_managed(&layout, &options.name, &external_names())?;
+    let launch = restart_locked(
+        &layout,
+        &options.name,
+        || crate::commands::stop::stop_locked(&options.name),
+        || crate::launch_locked(&layout, options, true, progress),
+    )?;
+    Ok(started(options, crate::finish_start(options, launch)?))
+}
+
+fn restart_locked<S, T>(
+    layout: &Layout,
+    name: &str,
+    stop: impl FnOnce() -> io::Result<S>,
+    start: impl FnOnce() -> io::Result<T>,
+) -> io::Result<T> {
+    let operation = operation::begin(layout, name, operation::Operation::Restart)?;
+    operation.finish(stop().and_then(|_| start()))
 }
 
 /// Confirmed reset; it leaves the AVD stopped.
-pub(crate) fn reset(name: &str, reservation_port: Option<u16>) -> Result<(), ControlError> {
+pub(crate) fn reset(
+    name: &str,
+    reservation_port: Option<u16>,
+    progress: Sink<'_>,
+) -> Result<(), ControlError> {
     require_managed(&Layout::resolve()?, name, &external_names())?;
     Ok(crate::commands::reset::reset_avd(
         name,
         true,
         reservation_port,
+        progress,
+    )?)
+}
+
+// ponytail: no in-tree caller until the dashboard wires its controls.
+#[allow(dead_code)]
+/// Confirmed clear of one stopped managed AVD's resources.
+pub(crate) fn clear(name: &str) -> Result<(), ControlError> {
+    let layout = Layout::resolve()?;
+    require_managed(&layout, name, &external_names())?;
+    let plan = managed::plan_clear(&layout, Some(name))?;
+    plan.check_running(&managed::SystemClearOps)?;
+    Ok(crate::commands::clear::execute(
+        plan,
+        &managed::SystemClearOps,
     )?)
 }
 
@@ -734,7 +796,7 @@ pub(crate) fn configure_limit(
     limit: Option<usize>,
 ) -> Result<LimitStatus, ControlError> {
     fleet::configure(layout, limit)?;
-    let (limits, active) = fleet::usage(layout)?;
+    let (limits, active) = fleet::usage(layout, fleet::ADMISSION_WAIT)?;
     Ok(LimitStatus {
         effective: limits.effective(),
         configured: limits.configured,
@@ -806,11 +868,14 @@ pub(crate) fn run_restart(args: Vec<String>) -> io::Result<()> {
             ))
         }
     };
-    let started = restart(&crate::StartArgs {
-        name: name.clone(),
-        headless,
-        ..Default::default()
-    })?;
+    let started = restart(
+        &crate::StartArgs {
+            name: name.clone(),
+            headless,
+            ..Default::default()
+        },
+        &crate::lifecycle::print_progress,
+    )?;
     println!("restarted {} as {}", started.avd, started.serial);
     Ok(())
 }

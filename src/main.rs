@@ -341,7 +341,7 @@ fn start(args: Vec<String>) -> io::Result<()> {
     let managed = args.iter().any(|arg| arg == "--managed");
     let args: Vec<String> = args.into_iter().filter(|arg| arg != "--managed").collect();
     let options = start_args(args)?;
-    let report = start_avd(&options, managed)?;
+    let report = start_avd(&options, managed, &lifecycle::print_progress)?;
     match report.slim {
         Some(SlimResult::AlreadyApplied) => println!("already slimmed; no guest changes needed"),
         Some(SlimResult::Slimmed(count)) => println!("slimmed {count} package(s)"),
@@ -363,46 +363,63 @@ pub(crate) struct StartReport {
 }
 
 /// Start shared by the CLI and the fleet control API.
-pub(crate) fn start_avd(options: &StartArgs, managed: bool) -> io::Result<StartReport> {
+pub(crate) fn start_avd(
+    options: &StartArgs,
+    managed: bool,
+    progress: lifecycle::Sink<'_>,
+) -> io::Result<StartReport> {
     let layout = managed::Layout::resolve()?;
     // Held until the launch is verified; afterwards the running process blocks reset and clear.
-    let operation = managed
-        .then(|| {
-            managed::operation::begin(&layout, &options.name, managed::operation::Operation::Start)
-        })
-        .transpose()?;
-    let launch = (|| {
-        managed::reset::refuse_named(&layout, &options.name)?;
-        if managed {
-            managed::resolve_managed_avd(&layout, &options.name)?;
-        } else {
-            managed::fleet::refuse_unmanaged_start(&layout, &options.name)?;
-        }
-        let _launch_slot = managed
-            .then(|| managed::fleet::admit(&layout, &options.name))
-            .transpose()?;
-        lifecycle::launch_and_wait(
-            &options.name,
-            options.ram,
-            lifecycle::LaunchOptions {
-                snapshot: if options.cold_boot {
-                    avd::SnapshotMode::ColdBoot
-                } else {
-                    avd::SnapshotMode::Normal
-                },
-                headless: options.headless,
-                managed,
-                verify_process: !options.no_slim,
-                timings: options.timings,
-                reservation_port: options.reservation_port,
-                reservation_sha256: options.reservation_sha256.clone(),
-            },
-        )
-    })();
-    let launch = match operation {
-        Some(operation) => operation.finish(launch)?,
-        None => launch?,
+    let launch = if managed {
+        managed::operation::begin(&layout, &options.name, managed::operation::Operation::Start)?
+            .finish(launch_locked(&layout, options, true, progress))?
+    } else {
+        launch_locked(&layout, options, false, progress)?
     };
+    finish_start(options, launch)
+}
+
+/// Admission and verified launch; a managed caller already holds the AVD's lock.
+pub(crate) fn launch_locked(
+    layout: &managed::Layout,
+    options: &StartArgs,
+    managed: bool,
+    progress: lifecycle::Sink<'_>,
+) -> io::Result<lifecycle::VerifiedEmulator> {
+    managed::reset::refuse_named(layout, &options.name)?;
+    if managed {
+        managed::resolve_managed_avd(layout, &options.name)?;
+    } else {
+        managed::fleet::refuse_unmanaged_start(layout, &options.name)?;
+    }
+    let _launch_slot = managed
+        .then(|| managed::fleet::admit(layout, &options.name))
+        .transpose()?;
+    lifecycle::launch_and_wait(
+        &options.name,
+        options.ram,
+        lifecycle::LaunchOptions {
+            progress,
+            snapshot: if options.cold_boot {
+                avd::SnapshotMode::ColdBoot
+            } else {
+                avd::SnapshotMode::Normal
+            },
+            headless: options.headless,
+            managed,
+            verify_process: !options.no_slim,
+            timings: options.timings,
+            reservation_port: options.reservation_port,
+            reservation_sha256: options.reservation_sha256.clone(),
+        },
+    )
+}
+
+/// Guest slimming after a verified launch; runs outside the AVD lock.
+pub(crate) fn finish_start(
+    options: &StartArgs,
+    launch: lifecycle::VerifiedEmulator,
+) -> io::Result<StartReport> {
     let slim = if options.no_slim {
         None
     } else {

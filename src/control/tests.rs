@@ -297,6 +297,7 @@ fn active_operation_sets_lifecycle_and_blocks_every_control() {
         (Operation::Start, false, Lifecycle::Starting),
         (Operation::Start, true, Lifecycle::Booting),
         (Operation::Stop, true, Lifecycle::Stopping),
+        (Operation::Restart, true, Lifecycle::Restarting),
         (Operation::Reset, true, Lifecycle::Resetting),
         (Operation::Clear, false, Lifecycle::Stopped),
     ] {
@@ -529,4 +530,98 @@ fn status_json_uses_stable_lowercase_names() {
     );
     assert_eq!(json["instances"][2]["ownership"], "external");
     assert_eq!(json["limit"]["in_use"], 1);
+}
+
+#[test]
+fn restart_holds_the_avd_lock_from_stop_through_start() {
+    use crate::managed::operation::{begin, observe};
+    let layout = crate::managed::operation::tests::layout();
+    let excluded = |phase: &str| {
+        assert!(
+            matches!(
+                observe(&layout, "A").active,
+                Some(ActiveOperation::Recorded {
+                    operation: Operation::Restart,
+                    ..
+                })
+            ),
+            "{phase}"
+        );
+        for operation in [
+            Operation::Start,
+            Operation::Stop,
+            Operation::Reset,
+            Operation::Clear,
+        ] {
+            let error = begin(&layout, "a", operation).err().unwrap();
+            assert_eq!(
+                error.kind(),
+                io::ErrorKind::WouldBlock,
+                "{phase} {operation:?}"
+            );
+        }
+        begin(&layout, "B", Operation::Start)
+            .unwrap()
+            .finish(Ok(()))
+            .unwrap();
+    };
+    let port = restart_locked(
+        &layout,
+        "A",
+        || {
+            excluded("stop");
+            Ok(())
+        },
+        || {
+            excluded("start");
+            Ok(5554)
+        },
+    )
+    .unwrap();
+    assert_eq!(port, 5554);
+    let view = observe(&layout, "A");
+    assert_eq!(view.active, None);
+    let last = view.last.unwrap();
+    assert_eq!(
+        (last.operation, last.result),
+        (Operation::Restart, "succeeded")
+    );
+}
+
+#[test]
+fn restart_refused_after_stop_is_a_failed_restart_and_releases_the_lock() {
+    use crate::managed::operation::{begin, observe};
+    let layout = crate::managed::operation::tests::layout();
+    let error = restart_locked(
+        &layout,
+        "A",
+        || Ok(()),
+        || -> io::Result<()> {
+            Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "managed instance limit reached",
+            ))
+        },
+    )
+    .unwrap_err();
+    assert_eq!(ControlError::from(error).kind, ErrorKind::Busy);
+    let last = observe(&layout, "A").last.unwrap();
+    assert_eq!(
+        (last.operation, last.result),
+        (Operation::Restart, "failed")
+    );
+    begin(&layout, "A", Operation::Start)
+        .unwrap()
+        .finish(Ok(()))
+        .unwrap();
+    // A busy AVD refuses restart before stopping anything.
+    let _held = begin(&layout, "A", Operation::Reset).unwrap();
+    let error = restart_locked(
+        &layout,
+        "A",
+        || -> io::Result<()> { panic!("stop must not run") },
+        || Ok(()),
+    )
+    .unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
 }

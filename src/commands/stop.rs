@@ -177,6 +177,11 @@ pub(crate) fn stop_avd(target: &str) -> io::Result<StopOutcome> {
     }
 }
 
+/// Stop of a managed AVD whose lock the caller already holds.
+pub(crate) fn stop_locked(name: &str) -> io::Result<StopOutcome> {
+    stop_target(name, None, &SystemStopOps, STOP_TIMEOUT)
+}
+
 /// Takes the per-AVD lock of a managed target so an external stop cannot race start, reset or
 /// clear of that AVD. For a serial it returns the AVD name the lock was chosen for.
 fn managed_avd_operation(

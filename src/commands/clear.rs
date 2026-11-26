@@ -53,14 +53,17 @@ pub fn run(args: Vec<String>) -> io::Result<()> {
         println!("dry run; pass --yes to delete these managed AVD resources");
         return Ok(());
     }
-    execute(plan, &SystemClearOps)
+    execute(plan, &SystemClearOps)?;
+    println!("managed AVD resources removed");
+    Ok(())
 }
 
 fn requires_terminal(interactive_form: bool, stdin_terminal: bool, stdout_terminal: bool) -> bool {
     interactive_form && !(stdin_terminal && stdout_terminal)
 }
 
-fn execute(plan: ClearPlan, ops: &impl ClearOps) -> io::Result<()> {
+/// Confirmed clear shared by the CLI and the fleet control API.
+pub(crate) fn execute(plan: ClearPlan, ops: &impl ClearOps) -> io::Result<()> {
     let operations = plan.begin_targets()?;
     let result = plan
         .check_running(ops)
@@ -71,9 +74,7 @@ fn execute(plan: ClearPlan, ops: &impl ClearOps) -> io::Result<()> {
             Err(error) => Err(io::Error::new(error.kind(), error.to_string())),
         });
     }
-    result?;
-    println!("managed AVD resources removed");
-    Ok(())
+    result
 }
 
 fn parse_args(args: &[String]) -> io::Result<(Option<&str>, bool)> {

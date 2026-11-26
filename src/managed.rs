@@ -311,7 +311,7 @@ fn status(layout: &Layout) -> io::Result<()> {
         }
     }
     println!("logical disk usage: {} bytes", disk_usage(&layout.managed)?);
-    let (limits, active) = fleet::usage(layout)?;
+    let (limits, active) = fleet::usage(layout, fleet::ADMISSION_WAIT)?;
     println!("{}", fleet::describe(&limits));
     println!(
         "managed instances: {} of {} in use",
@@ -975,10 +975,12 @@ impl ClearPlan {
     /// Per-AVD locks held across the running check and deletion so start and reset cannot race.
     /// One recorded clear operation per target; each holds that AVD's lock.
     pub(crate) fn begin_targets(&self) -> io::Result<Vec<operation::Guard>> {
-        self.targets
+        let names: Vec<&str> = self
+            .targets
             .iter()
-            .map(|target| operation::begin(&self.layout, &target.name, operation::Operation::Clear))
-            .collect()
+            .map(|target| target.name.as_str())
+            .collect();
+        operation::begin_all(&self.layout, &names, operation::Operation::Clear)
     }
 
     pub(crate) fn check_running(&self, ops: &impl ClearOps) -> io::Result<()> {

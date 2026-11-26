@@ -9,21 +9,36 @@ const USAGE: &str = "usage: emutrim reset <AVD_NAME> [--yes] [--reservation-port
 pub fn run(args: Vec<String>) -> io::Result<()> {
     let (name, yes, reservation_port) = parse_args(&args)?;
     if yes {
-        return Ok(crate::control::reset(name, reservation_port)?);
+        return Ok(crate::control::reset(
+            name,
+            reservation_port,
+            &lifecycle::print_progress,
+        )?);
     }
-    reset_avd(name, false, reservation_port)
+    reset_avd(name, false, reservation_port, &lifecycle::print_progress)
 }
 
 /// Reset shared by the CLI and the fleet control API; without `yes` it only validates and
 /// prints the plan. A confirmed reset is recorded as the AVD's operation.
-pub(crate) fn reset_avd(name: &str, yes: bool, reservation_port: Option<u16>) -> io::Result<()> {
+pub(crate) fn reset_avd(
+    name: &str,
+    yes: bool,
+    reservation_port: Option<u16>,
+    progress: lifecycle::Sink<'_>,
+) -> io::Result<()> {
     let layout = Layout::resolve()?;
     if !yes {
         let _lock = managed::lock_avd(&layout, name)?;
-        return reset_locked(&layout, name, false, reservation_port);
+        return reset_locked(&layout, name, false, reservation_port, progress);
     }
     let operation = managed::operation::begin(&layout, name, managed::operation::Operation::Reset)?;
-    operation.finish(reset_locked(&layout, name, true, reservation_port))
+    operation.finish(reset_locked(
+        &layout,
+        name,
+        true,
+        reservation_port,
+        progress,
+    ))
 }
 
 fn reset_locked(
@@ -31,6 +46,7 @@ fn reset_locked(
     name: &str,
     yes: bool,
     reservation_port: Option<u16>,
+    progress: lifecycle::Sink<'_>,
 ) -> io::Result<()> {
     let layout = layout.clone();
     let pending = managed::reset::validate_named(&layout, name)?;
@@ -69,13 +85,13 @@ fn reset_locked(
     }
     #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
     avd::available_console_port()?;
-    print_plan(name);
+    progress(lifecycle::Progress::ResetPlan { avd: name });
     if !yes {
         println!("No changes made. Re-run with --yes to reset.");
         return Ok(());
     }
     if pending {
-        println!("retrying pending reset for {name}");
+        progress(lifecycle::Progress::RetryingPendingReset { avd: name });
     }
     let _launch_slot = managed::fleet::admit(&layout, name)?;
     execute_reset(
@@ -84,7 +100,9 @@ fn reset_locked(
             layout: &layout,
             target: &target,
             reservation_port,
+            progress,
         },
+        progress,
     )
 }
 
@@ -119,14 +137,6 @@ fn safe_cli_name(name: &str) -> bool {
             .all(|byte| byte.is_ascii_alphanumeric() || b"._-".contains(&byte))
 }
 
-fn print_plan(name: &str) {
-    println!("Reset plan for managed AVD {name:?}:");
-    println!("  preserve AVD definition, managed SDK/system image, and SD-card image");
-    println!("  launch with -wipe-data -no-snapshot-load");
-    println!("  wait for verified boot; prove EmuTrim guest state is absent");
-    println!("  stop exact emulator and leave AVD stopped");
-}
-
 trait ResetOps {
     fn persist_marker(&self) -> io::Result<()>;
     fn launch(&self) -> io::Result<VerifiedEmulator>;
@@ -135,7 +145,11 @@ trait ResetOps {
     fn clear_marker(&self) -> io::Result<()>;
 }
 
-fn execute_reset(target: &ClearTarget, ops: &impl ResetOps) -> io::Result<()> {
+fn execute_reset(
+    target: &ClearTarget,
+    ops: &impl ResetOps,
+    progress: lifecycle::Sink<'_>,
+) -> io::Result<()> {
     ops.persist_marker()?;
     let launched = ops.launch()?;
     if launched.name != target.name() || avd::console_port(&launched.serial) != Some(launched.port)
@@ -153,7 +167,9 @@ fn execute_reset(target: &ClearTarget, ops: &impl ResetOps) -> io::Result<()> {
     }
     ops.stop(&launched)?;
     ops.clear_marker()?;
-    println!("reset complete; {name} is stopped", name = launched.name);
+    progress(lifecycle::Progress::ResetComplete {
+        avd: &launched.name,
+    });
     Ok(())
 }
 
@@ -161,6 +177,7 @@ struct SystemResetOps<'a> {
     layout: &'a Layout,
     target: &'a ClearTarget,
     reservation_port: Option<u16>,
+    progress: lifecycle::Sink<'a>,
 }
 
 impl ResetOps for SystemResetOps<'_> {
@@ -172,6 +189,7 @@ impl ResetOps for SystemResetOps<'_> {
             self.target.name().as_str(),
             None,
             lifecycle::LaunchOptions {
+                progress: self.progress,
                 snapshot: SnapshotMode::Reset,
                 headless: false,
                 managed: true,
@@ -361,7 +379,7 @@ mod tests {
     fn marker_failure_prevents_any_launch() {
         let (layout, target) = fixture();
         let ops = fake(Some("marker"), true);
-        assert!(execute_reset(&target, &ops).is_err());
+        assert!(execute_reset(&target, &ops, &|_| {}).is_err());
         assert_eq!(*ops.events.borrow(), ["marker"]);
         assert!(!ops.marker.get());
         fs::remove_dir_all(layout.root).unwrap();
@@ -371,7 +389,7 @@ mod tests {
     fn reset_clears_marker_only_after_state_proof_and_exact_stop() {
         let (layout, target) = fixture();
         let ops = fake(None, true);
-        assert!(execute_reset(&target, &ops).is_ok());
+        assert!(execute_reset(&target, &ops, &|_| {}).is_ok());
         assert_eq!(
             *ops.events.borrow(),
             ["marker", "launch", "state", "stop", "clear"]
@@ -385,7 +403,7 @@ mod tests {
         let (layout, target) = fixture();
         let mut ops = fake(None, true);
         ops.launch_name = "Other";
-        assert!(execute_reset(&target, &ops).is_err());
+        assert!(execute_reset(&target, &ops, &|_| {}).is_err());
         assert_eq!(*ops.events.borrow(), ["marker", "launch"]);
         assert!(ops.marker.get());
         fs::remove_dir_all(layout.root).unwrap();
@@ -420,7 +438,7 @@ mod tests {
         ] {
             let (layout, target) = fixture();
             let ops = fake(fail, state_absent);
-            assert!(execute_reset(&target, &ops).is_err());
+            assert!(execute_reset(&target, &ops, &|_| {}).is_err());
             assert_eq!(*ops.events.borrow(), expected);
             assert!(ops.marker.get());
             fs::remove_dir_all(layout.root).unwrap();
