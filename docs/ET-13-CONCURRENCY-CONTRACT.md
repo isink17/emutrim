@@ -31,9 +31,14 @@ not qualify native Emulator runtime behavior.
 6. Stop and cleanup target only positively authenticated instance identity.
    Uncertain cleanup never retires or reuses a pair.
 
-7. At most the effective managed instance limit of managed emulators run or launch at
-   once: the manifest's `max_instances` (default and hard ceiling 10), lowered per
-   command by `EMUTRIM_MAX_INSTANCES`. Admission is in `src/managed/fleet.rs`.
+7. In addition to 1-6, which still apply to every admitted launch, managed `start` and
+   `reset` are admitted only while fewer managed instances than the effective limit are
+   running or launching. The effective limit is the manifest's `max_instances` (default
+   and hard ceiling 10), optionally lowered per command by `EMUTRIM_MAX_INSTANCES`; it
+   is never raised above the stored value or 10. Unidentified managed processes, unreadable
+   markers, invalid stored values and failed process inspection refuse or count, never
+   free, capacity. Lowering the limit refuses new launches and stops nothing. Admission
+   is in `src/managed/fleet.rs`; it does not limit emulators launched outside EmuTrim.
 
 ## Evidence boundary
 
