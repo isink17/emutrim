@@ -68,7 +68,7 @@ Use the serial printed by `start` with `status`; `emulator-5554` is an example. 
 
 ## Managed Android environment
 
-Managed setup creates an isolated SDK and AVD environment under `~/.emutrim/managed` (or the root selected by `EMUTRIM_HOME`). It does not alter Android Studio's SDK or AVD definitions. Licenses are never auto-accepted. Setup is supported on Windows x86_64 and Apple Silicon macOS arm64.
+Managed setup creates an isolated SDK and AVD environment under `~/.emutrim/managed` (or the root selected by `EMUTRIM_HOME`). At most 10 managed emulators run or launch at once; `emutrim managed limit N` stores a lower limit for the environment (`managed limit default` restores 10), and `EMUTRIM_MAX_INSTANCES` can lower it further for one command. `start --managed` and `reset` refuse a new instance at the limit, lowering the limit never stops running emulators, and `managed status` shows the limits and current usage. It does not alter Android Studio's SDK or AVD definitions. Licenses are never auto-accepted. Setup is supported on Windows x86_64 and Apple Silicon macOS arm64.
 
 Licenses are never accepted automatically. Before installing packages, `managed setup` prints an estimated disk requirement (about 7 GB for SDK packages plus up to 6 GB for the AVD once used, measured on Apple Silicon with API 37) and the command to review and accept licenses. When it finishes, it prints the generated AVD name and a ready-to-copy start command:
 
@@ -151,6 +151,7 @@ Supported profile groups are `animations`, `bglimit`, `sync`, `location`, `setup
 | Command | Behavior |
 | --- | --- |
 | `managed root` | Print the EmuTrim data root. `EMUTRIM_HOME` overrides the default. |
+| `managed limit [1-10\|default]` | Show or store the managed instance limit for this environment. |
 | `managed status` | Report isolated managed SDK/AVD setup. |
 | `managed setup [AVD] [--image=PACKAGE]` | Set up managed Android assets on Windows x86_64 or Apple Silicon macOS arm64; with AVD, add another managed AVD sharing the SDK. |
 | `managed clean [--yes]` | Preview cleanup; `--yes` removes managed payloads after safety checks. |

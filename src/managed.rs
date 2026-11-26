@@ -5,6 +5,7 @@ use std::io::Write;
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 
+pub(crate) mod fleet;
 pub(crate) mod reset;
 mod setup;
 
@@ -88,13 +89,14 @@ pub fn run(args: Vec<String>) -> io::Result<()> {
             clean(&layout, args.iter().skip(1).any(|arg| arg == "--yes"))
         }
         "setup" => setup(&layout, parse_setup(&args[1..])?),
+        "limit" => fleet::run_limit(&layout, &args[1..]),
         "help" if args.len() == 1 => {
-            println!("managed root|status|setup [AVD] [--image=PACKAGE]|clean [--yes]\nsetup without AVD prepares or repairs the managed AVDs; with AVD it adds a new managed AVD sharing the installed SDK. --image selects its google_apis system image.\nManaged setup supports Windows x86_64 and Apple Silicon macOS arm64.\nDefault EmuTrim managed root: ~/.emutrim\nOverride: EMUTRIM_HOME");
+            println!("managed root|status|limit [1-10|default]|setup [AVD] [--image=PACKAGE]|clean [--yes]\nsetup without AVD prepares or repairs the managed AVDs; with AVD it adds a new managed AVD sharing the installed SDK. --image selects its google_apis system image.\nManaged setup supports Windows x86_64 and Apple Silicon macOS arm64.\nDefault EmuTrim managed root: ~/.emutrim\nOverride: EMUTRIM_HOME\nlimit stores the managed instance limit (default 10, the hard ceiling); EMUTRIM_MAX_INSTANCES can only lower it for one command.");
             Ok(())
         }
         _ => Err(io::Error::new(
             io::ErrorKind::InvalidInput,
-            "usage: emutrim managed root|status|setup [AVD] [--image=PACKAGE]|clean [--yes]",
+            "usage: emutrim managed root|status|limit [1-10|default]|setup [AVD] [--image=PACKAGE]|clean [--yes]",
         )),
     }
 }
@@ -144,25 +146,32 @@ fn lock_manifest_avds(layout: &Layout) -> io::Result<Vec<fs::File>> {
 
 /// Exclusive per-AVD lock serializing start, reset and clear of one managed AVD.
 pub(crate) fn lock_avd(layout: &Layout, name: &str) -> io::Result<fs::File> {
-    let dir = layout.root.join("avd-locks");
+    let dir = lock_dir(layout, "avd-locks")?;
+    lock_file(
+        &dir.join(format!("{}.lock", avd_lock_id(name))),
+        &format!("another EmuTrim command is starting, resetting or clearing managed AVD {name:?}; retry when it finishes"),
+    )
+}
+
+fn lock_dir(layout: &Layout, name: &str) -> io::Result<PathBuf> {
+    let dir = layout.root.join(name);
     match fs::symlink_metadata(&dir) {
         Ok(metadata) if is_link_or_reparse(&metadata) || !metadata.is_dir() => {
-            return Err(invalid_manifest("AVD lock directory is not a directory"))
+            return Err(invalid_manifest("lock directory is not a directory"))
         }
         Ok(_) => {}
         Err(error) if error.kind() == io::ErrorKind::NotFound => fs::create_dir_all(&dir)?,
         Err(error) => return Err(error),
     }
-    // AVD names resolve case-insensitively on the default macOS and Windows file systems.
-    let id: String = name
-        .to_ascii_lowercase()
+    Ok(dir)
+}
+
+// AVD names resolve case-insensitively on the default macOS and Windows file systems.
+fn avd_lock_id(name: &str) -> String {
+    name.to_ascii_lowercase()
         .bytes()
         .map(|byte| format!("{byte:02x}"))
-        .collect();
-    lock_file(
-        &dir.join(format!("{id}.lock")),
-        &format!("another EmuTrim command is starting, resetting or clearing managed AVD {name:?}; retry when it finishes"),
-    )
+        .collect()
 }
 
 fn lock_file(path: &Path, busy: &str) -> io::Result<fs::File> {
@@ -282,6 +291,16 @@ fn status(layout: &Layout) -> io::Result<()> {
         }
     }
     println!("logical disk usage: {} bytes", disk_usage(&layout.managed)?);
+    let (limits, active) = fleet::usage(layout)?;
+    println!("{}", fleet::describe(&limits));
+    println!(
+        "managed instances: {} of {} in use",
+        active.len(),
+        limits.effective()
+    );
+    for instance in active {
+        println!("managed instance: {instance}");
+    }
     match fs::read_to_string(&layout.manifest) {
         Ok(data) => println!(
             "manifest: {}",
@@ -1124,43 +1143,51 @@ fn emulator_processes(processes: &str, emulator_dir: &Path) -> Vec<(String, Stri
 /// Shared SDK helpers that never name an AVD and must stay up for other running AVDs.
 const SHARED_HELPERS: [&str; 2] = ["netsimd", "crashpad_handler"];
 
+/// AVD names a managed process runs; `None` for shared helpers. An empty list or an empty
+/// name means the AVD cannot be identified.
+fn process_avds(command: &str) -> Option<Vec<&str>> {
+    let mut tokens = command
+        .split_whitespace()
+        .map(|token| token.trim_matches('"'));
+    let program = tokens.next().unwrap_or_default();
+    let program = program
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    let program = program.strip_suffix(".exe").unwrap_or(&program);
+    if SHARED_HELPERS.contains(&program) {
+        return None;
+    }
+    let args: Vec<_> = tokens.collect();
+    Some(
+        args.iter()
+            .enumerate()
+            .filter_map(|(index, arg)| {
+                if *arg == "-avd" {
+                    Some(args.get(index + 1).copied().unwrap_or_default())
+                } else {
+                    arg.strip_prefix('@').map(|avd| avd.trim_matches('"'))
+                }
+            })
+            .collect(),
+    )
+}
+
 /// PIDs that run one of `targets` or whose AVD cannot be identified (fail closed).
 fn blocking_pids(processes: &[(String, String)], targets: &[ClearTarget]) -> Vec<String> {
     processes
         .iter()
         .filter(|(_, command)| {
-            let mut tokens = command
-                .split_whitespace()
-                .map(|token| token.trim_matches('"'));
-            let program = tokens.next().unwrap_or_default();
-            let program = program
-                .rsplit(['/', '\\'])
-                .next()
-                .unwrap_or_default()
-                .to_ascii_lowercase();
-            let program = program.strip_suffix(".exe").unwrap_or(&program);
-            if SHARED_HELPERS.contains(&program) {
-                return false;
-            }
-            let args: Vec<_> = tokens.collect();
-            let avds: Vec<_> = args
-                .iter()
-                .enumerate()
-                .filter_map(|(index, arg)| {
-                    if *arg == "-avd" {
-                        Some(args.get(index + 1).copied().unwrap_or_default())
-                    } else {
-                        arg.strip_prefix('@').map(|avd| avd.trim_matches('"'))
-                    }
-                })
-                .collect();
-            avds.is_empty()
-                || avds.iter().any(|avd| {
-                    avd.is_empty()
-                        || targets
-                            .iter()
-                            .any(|target| target.name.eq_ignore_ascii_case(avd))
-                })
+            process_avds(command).is_some_and(|avds| {
+                avds.is_empty()
+                    || avds.iter().any(|avd| {
+                        avd.is_empty()
+                            || targets
+                                .iter()
+                                .any(|target| target.name.eq_ignore_ascii_case(avd))
+                    })
+            })
         })
         .map(|(pid, _)| pid.clone())
         .collect()

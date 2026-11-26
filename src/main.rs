@@ -346,7 +346,12 @@ fn start(args: Vec<String>) -> io::Result<()> {
     managed::reset::refuse_named(&layout, &options.name)?;
     if managed {
         managed::resolve_managed_avd(&layout, &options.name)?;
+    } else {
+        managed::fleet::refuse_unmanaged_start(&layout, &options.name)?;
     }
+    let launch_slot = managed
+        .then(|| managed::fleet::admit(&layout, &options.name))
+        .transpose()?;
     let launch = lifecycle::launch_and_wait(
         &options.name,
         options.ram,
@@ -364,6 +369,7 @@ fn start(args: Vec<String>) -> io::Result<()> {
             reservation_sha256: options.reservation_sha256,
         },
     )?;
+    drop(launch_slot);
     drop(avd_lock);
     let serial = launch.serial;
     let result = if options.no_slim {
