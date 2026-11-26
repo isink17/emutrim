@@ -7,6 +7,8 @@ use std::time::{Duration, Instant};
 const STOP_TIMEOUT: Duration = Duration::from_secs(30);
 // Each poll runs lsof, which scans every process; 100 ms polling cost ~27% CPU during stop.
 const SHUTDOWN_POLL: Duration = Duration::from_millis(250);
+// Console reuse check while the emulator still runs; completion always uses a fresh check.
+const LIVE_CONSOLE_POLL: Duration = Duration::from_secs(1);
 
 trait ProcessLiveness {
     fn is_alive(&mut self) -> io::Result<bool>;
@@ -54,6 +56,19 @@ trait StopOps {
     fn avd_name(&self, port: u16) -> io::Result<String>;
     fn shutdown(&self, port: u16, deadline: Instant) -> io::Result<()>;
     fn console_owner_pid(&self, port: u16) -> io::Result<Option<u32>>;
+    /// Owners of every listening console port; one query where the platform allows it.
+    fn console_owners(&self) -> io::Result<Vec<(u16, u32)>> {
+        let mut owners = Vec::new();
+        for port in (crate::reservation_schema::FIRST_CONSOLE_PORT
+            ..=crate::reservation_schema::LAST_CONSOLE_PORT)
+            .step_by(2)
+        {
+            if let Some(owner) = self.console_owner_pid(port)? {
+                owners.push((port, owner));
+            }
+        }
+        Ok(owners)
+    }
     fn process_parent_pid(&self, pid: u32) -> io::Result<Option<u32>>;
     fn shutdown_helper_pids(&self, pid: u32, deadline: Instant) -> io::Result<Vec<u32>>;
     fn watch_process(&self, pid: u32) -> io::Result<Box<dyn ProcessLiveness + '_>>;
@@ -91,6 +106,10 @@ impl StopOps for SystemStopOps {
     }
     fn console_owner_pid(&self, port: u16) -> io::Result<Option<u32>> {
         platform::console_owner_pid(port)
+    }
+    #[cfg(target_os = "macos")]
+    fn console_owners(&self) -> io::Result<Vec<(u16, u32)>> {
+        platform::console_owners()
     }
     fn process_parent_pid(&self, pid: u32) -> io::Result<Option<u32>> {
         platform::process_parent_pid(pid)
@@ -276,13 +295,7 @@ fn stop_target(
         vec![(port, owner, name)]
     } else {
         let mut matches = Vec::new();
-        for port in (crate::reservation_schema::FIRST_CONSOLE_PORT
-            ..=crate::reservation_schema::LAST_CONSOLE_PORT)
-            .step_by(2)
-        {
-            let Some(owner) = ops.console_owner_pid(port)? else {
-                continue;
-            };
+        for (port, owner) in ops.console_owners()? {
             let name = ops.avd_name(port).map_err(|error| {
                 io::Error::new(
                     error.kind(),
@@ -433,6 +446,10 @@ fn wait_until_stopped<'a>(
     let mut next_helper_check = Instant::now();
     let mut shutdown_helpers = Vec::new();
     let mut helpers_clear_since = None;
+    let mut next_console_check = Instant::now();
+    let mut console_owner = None;
+    let mut adb_state: Option<String> = None;
+    let mut adb_checked = false;
     loop {
         let now = Instant::now();
         if now >= next_helper_check {
@@ -462,7 +479,22 @@ fn wait_until_stopped<'a>(
         } else {
             process_exit_at.get_or_insert_with(Instant::now);
         }
-        let console_owner = ops.console_owner_pid(port)?;
+        // Console and ADB only decide completion or the post-exit ambiguity once the owner or
+        // every required process has exited; until then the console is checked for reuse at
+        // a slower cadence, and ADB is not needed at all.
+        let settling = !owner_alive || !process_alive;
+        if settling || now >= next_console_check {
+            console_owner = ops.console_owner_pid(port)?;
+            next_console_check = now + LIVE_CONSOLE_POLL;
+        }
+        if settling {
+            adb_checked = true;
+            adb_state = ops
+                .devices()?
+                .into_iter()
+                .find(|device| device.serial == serial)
+                .map(|device| device.state);
+        }
         if let Some(pid) = console_owner.filter(|pid| *pid != owner_pid) {
             return Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
@@ -471,11 +503,6 @@ fn wait_until_stopped<'a>(
                 ),
             ));
         }
-        let devices = ops.devices()?;
-        let adb_state = devices
-            .iter()
-            .find(|device| device.serial == serial)
-            .map(|device| device.state.as_str());
         if !owner_alive
             && console_owner == Some(owner_pid)
             && process_exit_at.is_some_and(|exited| exited.elapsed() >= Duration::from_secs(1))
@@ -506,7 +533,11 @@ fn wait_until_stopped<'a>(
                     "emulator-{port} shutdown timed out: {}; console listener {}; exact ADB transport {}; helper enumeration {}; current shutdown helper PIDs {}",
                     format_process_states(&process_states),
                     if console_owner.is_some() { "still present" } else { "absent" },
-                    adb_state.unwrap_or("absent"),
+                    if adb_checked {
+                        adb_state.as_deref().unwrap_or("absent")
+                    } else {
+                        "not checked while the emulator runs"
+                    },
                     if shutdown_helpers.is_empty() { "clear" } else { "active" },
                     format_pid_list(&shutdown_helpers)
                 ),
@@ -1042,7 +1073,8 @@ mod tests {
             ..Default::default()
         };
         ops.kills.borrow_mut().push(5554);
-        owners(&ops, 5554, std::iter::repeat_n(Some(42), 102).chain([None]));
+        // While the process runs the console is read about once a second, not every poll.
+        owners(&ops, 5554, std::iter::repeat_n(Some(42), 20).chain([None]));
         let mut processes = process_watches(&ops, 42);
         let start = Instant::now();
         wait_until_stopped(
@@ -1055,6 +1087,65 @@ mod tests {
         )
         .unwrap();
         assert!(start.elapsed() > Duration::from_secs(10));
+    }
+
+    #[test]
+    fn running_emulator_is_not_polled_through_adb_and_console_only_once_a_second() {
+        let ops = FakeOps {
+            process_states: RefCell::new(std::iter::repeat_n(true, 12).chain([false]).collect()),
+            ..Default::default()
+        };
+        ops.kills.borrow_mut().push(5554);
+        owners(&ops, 5554, std::iter::repeat_n(Some(42), 3).chain([None]));
+        let mut processes = process_watches(&ops, 42);
+        let start = Instant::now();
+        wait_until_stopped(
+            5554,
+            "emulator-5554",
+            42,
+            start + Duration::from_secs(10),
+            &ops,
+            &mut processes,
+        )
+        .unwrap();
+        let events = ops.events.borrow();
+        let exit = events.iter().position(|event| *event == "devices").unwrap();
+        // About 3 s of running polls: console at most once a second, ADB never.
+        let running_owner_checks = events[..exit]
+            .iter()
+            .filter(|event| **event == "owner")
+            .count();
+        assert!(
+            (3..=5).contains(&running_owner_checks),
+            "{running_owner_checks}"
+        );
+        // Completion still needed fresh console and ADB checks after the exit.
+        let settled = &events[exit..];
+        assert!(settled.iter().filter(|event| **event == "devices").count() >= 4);
+        assert!(settled.iter().filter(|event| **event == "owner").count() >= 4);
+    }
+
+    #[test]
+    fn exited_owner_still_holding_the_console_is_checked_every_poll() {
+        let ops = FakeOps {
+            process_states: RefCell::new([true, false].into()),
+            ..Default::default()
+        };
+        ops.kills.borrow_mut().push(5554);
+        owners(&ops, 5554, std::iter::repeat_n(Some(42), 100));
+        let mut processes = process_watches(&ops, 42);
+        let start = Instant::now();
+        let error = wait_until_stopped(
+            5554,
+            "emulator-5554",
+            42,
+            start + Duration::from_secs(10),
+            &ops,
+            &mut processes,
+        )
+        .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+        assert!(start.elapsed() < Duration::from_secs(3));
     }
 
     #[test]
