@@ -76,6 +76,22 @@ Restart as one locked operation (same host and AVD, after the restart fix): `res
 
 ADB-unavailable, interrupted and failed operations are covered by unit tests only.
 
+### Stop and reset helper overhead (ET-44, macOS arm64, 2026-11-26)
+
+Same host, AVD `EmuTrim_Mac_B`, dev root `.emutrim-dev`, release builds of `release/v1.0` at `9d3b034` (before) and the ET-44 branch (after), with a temporary uncommitted trace of every helper call. Each stop run: `start --managed --headless`, 8 s settle, then `stop EmuTrim_Mac_B` (by AVD name) under `/usr/bin/time -l`; before and after runs were interleaved. CPU is user+sys of EmuTrim and its reaped helper processes.
+
+| | Before (6 stops) | After (3 final stops) |
+| --- | --- | --- |
+| Stop wall time | 10.4–15.9 s, mean 12.8 s | 9.9–11.0 s, mean 10.3 s |
+| EmuTrim CPU | 2.96–3.83 s, mean 3.39 s | 0.58–0.61 s, mean 0.59 s (−83%) |
+| Helper subprocesses | 115–138 (`lsof` 98–113, `ps` 17–25) | 18–19 (`lsof`) |
+| Helper wall time | 3.2–4.2 s | 0.56–0.60 s |
+| Emulator CPU during stop (sampled every 0.25 s) | 3.0–3.6 s | 3.3–4.0 s (not reduced; first run followed a reset boot) |
+
+One `reset EmuTrim_Mac_B --yes` each: before 49.8 s wall, 183 helper subprocesses (`lsof` 145, `ps` 38), 6.0 s helper time; after 40.1 s wall, 34 (`lsof` 33 + 1 ranged), 1.35 s. Reset CPU (48–68 s) is dominated by the wiped Emulator itself, a child of the reset process.
+
+All stops and resets succeeded. Afterwards `restart` reported `ready` on 5588 with reservation `verified-active` and `restart succeeded`; every start reused retired pair 5588 and each stop left no live reservation.
+
 ## Outstanding before release
 
 - Release CI across Windows, macOS and Linux.
