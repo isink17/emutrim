@@ -140,6 +140,8 @@ Use `slim` options to tailor the profile: repeat `--keep=PACKAGE` to preserve pa
 | --- | --- |
 | `start <AVD> [--managed] [--ram=N] [--reservation-port=N] [--reservation-sha256=HEX] [--no-slim] [--timings] [--cold-boot] [--headless]` | Launch, verify the exact emulator transport and completed boot, then apply the profile unless `--no-slim` is set. `--ram` is MB; without it, use configured AVD RAM. `--reservation-port` selects one exact console/ADB pair and fails closed when it is unavailable; `--reservation-sha256` (Windows) additionally pins the exact retired record. `--cold-boot` bypasses Quick Boot for this launch; `--headless` adds `-no-window`. |
 | `stop <SERIAL\|AVD>` | Stop one authenticated emulator; physical devices and ambiguous AVD names are refused. Shutdown does not require boot completion. |
+| `restart <AVD> [--headless]` | Stop and start a managed AVD; the start goes through the instance limit. External AVDs are refused. |
+| `fleet [--json]` | Read-only fleet snapshot: per-AVD lifecycle, active and last operation, serial, reservations, pending reset, instance limit, and which controls are available and why not. |
 | `slim [SERIAL] [--dry-run] [--keep=PACKAGE] [--skip=GROUP]` | Apply the reversible profile; without a serial, requires exactly one running emulator. |
 | `restore [SERIAL]` / `off [SERIAL]` | Restore recorded original state; `off` is an alias. Without a serial, requires exactly one running emulator. |
 | `watch [SERIAL \| --serial=SERIAL] [--adb-port=N] [--dry-run] [--keep=PACKAGE] [--skip=GROUP]` | Watch ADB device events and handle eligible emulator connections; a serial restricts it to that one emulator. Dry-run reports without mutation. |

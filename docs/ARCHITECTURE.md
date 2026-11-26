@@ -29,7 +29,8 @@ flowchart LR
 | Reservations | `reservation_schema.rs`, `reservation/acquisition*.rs`, `reservation/mod.rs`, `observer_macos.rs` | Per-port records and locks; a read-only observer for `devices` and `dashboard`. |
 | Platform | `platform/windows.rs`, `macos.rs`, `unsupported.rs` | Process ownership, listener owner, stats. Windows uses named Job objects; macOS uses `/usr/sbin/lsof` and `/bin/ps`. |
 | Slim | `slim/mod.rs`, `profile.rs`, `state.rs` | Guest profile plan, apply, restore, state codec. |
-| Managed | `managed.rs`, `managed/setup.rs`, `managed/reset.rs`, `managed/fleet.rs` | Isolated SDK/AVD under `EMUTRIM_HOME`, setup, `clear`, `clean`, reset-pending markers, instance limit. |
+| Managed | `managed.rs`, `managed/setup.rs`, `managed/reset.rs`, `managed/fleet.rs`, `managed/operation.rs` | Isolated SDK/AVD under `EMUTRIM_HOME`, setup, `clear`, `clean`, reset-pending markers, instance limit, per-AVD operation records. |
+| Fleet control | `control.rs` | ET-14 fleet status model and typed start/stop/restart/reset/limit API used by the CLI; `fleet [--json]`, `restart`. |
 | Inventory | `commands/devices.rs`, `commands/status.rs` | Read-only device, AVD, reservation and evidence inventory; `dashboard` serves it on `127.0.0.1:8765`. |
 
 ## Filesystem locations
@@ -95,6 +96,23 @@ On macOS, `VERIFIED_ACTIVE` stores the verified console owner's PID and start ti
 - `clear --yes` removes `<name>.avd` and `<name>.ini` of managed AVDs that are not running and rewrites the manifest atomically. `managed clean --yes` removes `managed/` after re-planning.
 - Named `reset` and `clear` refuse only processes under the managed `emulator/` directory that name the target with `-avd`/`@`, or that name no AVD; the shared helpers `netsimd` and `crashpad_handler` are ignored. `clear all` and `managed clean` still refuse any managed Emulator process. A per-AVD lock in `<root>/avd-locks/` serializes managed `start` (until boot is verified), `reset`, `clear` and `stop` of the same AVD; `managed clean` holds every manifest AVD's lock. All locks are try-locks with a short bounded retry, so lock-order inversions fail with `WouldBlock` instead of deadlocking.
 - Managed `start` and `reset --yes` must be admitted under the instance limit (`managed/fleet.rs`). The persistent limit is `max_instances` in the managed manifest, set with `managed limit 1-10|default` under the manifest lock; unset means 10, the ET-13 hard ceiling, and any other stored value fails closed. `EMUTRIM_MAX_INSTANCES` (1 to 10) can only lower it for one command; the effective limit is the smaller of the two. Under `<root>/fleet.lock`, admission rereads the manifest limit and counts distinct AVD names of processes under the managed `emulator/` directory (shared helpers ignored, an emulator's QEMU child counted with it, each process naming no AVD counted separately) plus launch markers in `<root>/launches/` that are still locked. Markers are inspected before processes are listed: a launcher releases its marker only after its emulator is visible, so the reverse order could miss an instance that finishes launching between the two reads. A concurrent `managed limit` change takes effect at the next admission. The admitted command holds its marker until the launch is verified (`start`) or the reset finishes, so concurrent launches cannot pass the limit. An unlocked marker is stale and counts for nothing; a marker that cannot be opened counts as held. Lowering the limit refuses new launches only. A non-managed `start` is refused when its SDK, AVD home or `.ini` path resolves into the managed tree, so it cannot skip admission. `managed status` prints the configured, per-command and effective limits and the active instances. Admission is taken after the AVD lock; the fleet lock waits up to 30 s because admission itself is short.
+
+## Fleet status and control
+
+`control.rs` gathers one snapshot of independent evidence and derives each AVD's state from it:
+
+- managed Emulator processes (by `-avd`/`@` name; shared helpers ignored),
+- ADB transports with the AVD name from the authenticated console and `sys.boot_completed`,
+- reservation records naming the AVD,
+- pending reset markers,
+- the per-AVD operation record,
+- the instance limit and its usage.
+
+Each instance reports `observed` (stopped, starting, booting, ready, unknown), the active operation, the last operation result, and a derived `lifecycle` (stopped, starting, booting, ready, stopping, resetting, failed, unknown). Missing or conflicting evidence is `unknown`, never `stopped`: process inspection failure, ADB unavailable while a process runs, a transport or a live reservation (`reserved` through `verified-active`) without a process, several transports for one AVD, an unidentified managed process, or an unreadable boot state. `failed` means the last operation failed or was interrupted and the instance is not stopped. Each instance lists start, stop, restart, reset and clear with availability and the reason when unavailable. External AVDs are observed through ADB only and every control is unavailable for them.
+
+Operation records: `start --managed`, `stop` of a managed AVD, `reset --yes` and `clear --yes` take the per-AVD lock through `managed/operation.rs`, which writes `<root>/avd-locks/<id>.operation.json` (operation, PID, start time, outcome) atomically before acting and records success or failure on completion. The lock decides: a record describes the active operation only while the lock is held; if the lock is held but the record is not `running` for that AVD, the operation is unknown; a released lock with a `running` record means the operation was interrupted. Records never authorize reservation reuse or prove an emulator stopped.
+
+Controls (`control::start`, `stop`, `restart`, `reset`, `configure_limit`) accept only manifest-listed managed AVDs, return typed results and `ControlError { kind, message }` (`limit-reached` carries the instances in use and the limit), and call the same functions as the CLI (`start_avd`, `stop_avd`, `reset_avd`, `fleet::configure`). No daemon or HTTP mutation endpoint exists.
 
 ## Slim and restore
 
