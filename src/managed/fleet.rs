@@ -172,7 +172,7 @@ fn admit_with(
         command,
     };
     let limit = limits.effective();
-    let active = active_instances(&processes()?, &launches)?;
+    let active = active_instances(&launches, processes)?;
     if !active.contains(&name.to_ascii_lowercase()) && active.len() >= limit {
         return Err(io::Error::new(
             io::ErrorKind::WouldBlock,
@@ -194,13 +194,18 @@ fn admit_with(
 pub(crate) fn usage(layout: &Layout) -> io::Result<(Limits, BTreeSet<String>)> {
     let limits = limits(layout)?;
     let emulator_dir = layout.sdk.join("emulator");
-    let processes = emulator_processes(&process_table(&emulator_dir)?, &emulator_dir);
+    let processes = || {
+        Ok(emulator_processes(
+            &process_table(&emulator_dir)?,
+            &emulator_dir,
+        ))
+    };
     let launches = layout.root.join(LAUNCHES);
     let active = if launches.is_dir() {
         let _fleet = lock_fleet(layout)?;
-        active_instances(&processes, &lock_dir(layout, LAUNCHES)?)?
+        active_instances(&lock_dir(layout, LAUNCHES)?, processes)?
     } else {
-        active_instances(&processes, &launches)?
+        active_instances(&launches, processes)?
     };
     Ok((limits, active))
 }
@@ -265,13 +270,33 @@ fn lock_fleet(layout: &Layout) -> io::Result<fs::File> {
 
 /// One entry per running or launching managed emulator. Helper processes of one emulator
 /// share its AVD name; a process whose AVD is unknown counts on its own (conservative).
+///
+/// Markers are inspected before processes are listed. A launcher releases its marker only
+/// after its emulator is visible, so an instance whose marker is already free here is
+/// visible in the later process listing; the reverse order could miss it entirely.
 fn active_instances(
-    processes: &[(String, String)],
     launches: &Path,
+    processes: impl FnOnce() -> io::Result<Vec<(String, String)>>,
 ) -> io::Result<BTreeSet<String>> {
     let mut active = BTreeSet::new();
-    for (pid, command) in processes {
-        let Some(avds) = process_avds(command) else {
+    match fs::read_dir(launches) {
+        Ok(entries) => {
+            for entry in entries {
+                let path = entry?.path();
+                if marker_held(&path)? {
+                    let file = path.file_name().unwrap_or_default().to_string_lossy();
+                    active.insert(
+                        decode_marker(&file)
+                            .unwrap_or_else(|| format!("unidentified launch {file}")),
+                    );
+                }
+            }
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error),
+    }
+    for (pid, command) in processes()? {
+        let Some(avds) = process_avds(&command) else {
             continue;
         };
         if avds.is_empty() || avds.iter().any(|avd| avd.is_empty()) {
@@ -282,20 +307,6 @@ fn active_instances(
                 .filter(|avd| !avd.is_empty())
                 .map(|avd| avd.to_ascii_lowercase()),
         );
-    }
-    let entries = match fs::read_dir(launches) {
-        Ok(entries) => entries,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(active),
-        Err(error) => return Err(error),
-    };
-    for entry in entries {
-        let path = entry?.path();
-        if marker_held(&path)? {
-            let file = path.file_name().unwrap_or_default().to_string_lossy();
-            active.insert(
-                decode_marker(&file).unwrap_or_else(|| format!("unidentified launch {file}")),
-            );
-        }
     }
     Ok(active)
 }
@@ -595,7 +606,8 @@ mod tests {
     #[test]
     fn helpers_and_qemu_children_count_once_per_avd() {
         let layout = layout();
-        let active = active_instances(&running(&["A", "b"]), &layout.root.join(LAUNCHES)).unwrap();
+        let active =
+            active_instances(&layout.root.join(LAUNCHES), || Ok(running(&["A", "b"]))).unwrap();
         assert_eq!(active.into_iter().collect::<Vec<_>>(), ["a", "b"]);
     }
 
@@ -606,7 +618,7 @@ mod tests {
             ("7".to_owned(), "/emulator -list-avds".to_owned()),
             ("8".to_owned(), "/emulator -avd".to_owned()),
         ];
-        let active = active_instances(&processes, &layout.root.join(LAUNCHES)).unwrap();
+        let active = active_instances(&layout.root.join(LAUNCHES), || Ok(processes)).unwrap();
         assert_eq!(active.len(), 2);
     }
 
@@ -643,6 +655,65 @@ mod tests {
         admit_with(&layout, "C", Some(1), || Ok(running(&["B"]))).unwrap_err();
         // Stop: process gone, capacity reused.
         admit_with(&layout, "C", Some(1), || Ok(Vec::new())).unwrap();
+    }
+
+    /// Old order: process snapshot (A not yet visible), then A became visible, finished and
+    /// released its marker, then marker inspection found it free: A was never counted.
+    #[test]
+    fn marker_released_during_process_snapshot_is_still_counted() {
+        let layout = layout();
+        let marker = std::cell::Cell::new(Some(
+            admit_with(&layout, "A", Some(2), || Ok(Vec::new())).unwrap(),
+        ));
+        let error = admit_with(&layout, "B", Some(1), || {
+            // B's listing predates A's process; A then appears, finishes and releases its marker.
+            drop(marker.take());
+            Ok(Vec::new())
+        })
+        .unwrap_err();
+        assert!(error.to_string().contains("1 of 1 in use (a)"));
+    }
+
+    #[test]
+    fn markers_are_inspected_before_processes_are_listed() {
+        let layout = layout();
+        let marker = std::cell::Cell::new(Some(
+            admit_with(&layout, "A", Some(2), || Ok(Vec::new())).unwrap(),
+        ));
+        let active = active_instances(&layout.root.join(LAUNCHES), || {
+            drop(marker.take());
+            Ok(Vec::new())
+        })
+        .unwrap();
+        assert_eq!(active.into_iter().collect::<Vec<_>>(), ["a"]);
+    }
+
+    #[test]
+    fn launcher_killed_after_spawn_leaves_emulator_counted_by_process() {
+        let layout = layout();
+        let marker = admit_with(&layout, "A", Some(1), || Ok(Vec::new())).unwrap();
+        // The launcher dies: the OS releases its lock, the spawned emulator keeps running.
+        drop(marker);
+        let error = admit_with(&layout, "B", Some(1), || Ok(running(&["A"]))).unwrap_err();
+        assert!(error.to_string().contains("1 of 1 in use (a)"));
+    }
+
+    #[test]
+    fn limit_read_once_under_fleet_lock_and_never_above_ceiling() {
+        let layout = layout();
+        with_manifest(&layout);
+        set_configured(&layout, Some(2)).unwrap();
+        // A concurrent `managed limit 1` landing after the read applies to the next admission.
+        let _a = admit_with(&layout, "A", None, || {
+            set_configured(&layout, Some(1)).unwrap();
+            Ok(running(&["B"]))
+        })
+        .unwrap();
+        admit_with(&layout, "C", None, || Ok(running(&["B"]))).unwrap_err();
+        let mut manifest = read_manifest(&layout).unwrap();
+        manifest["max_instances"] = 11.into();
+        fs::write(&layout.manifest, serde_json::to_vec(&manifest).unwrap()).unwrap();
+        admit_with(&layout, "C", Some(10), || Ok(Vec::new())).unwrap_err();
     }
 
     #[test]
