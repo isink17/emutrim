@@ -346,6 +346,8 @@ fn start(args: Vec<String>) -> io::Result<()> {
     managed::reset::refuse_named(&layout, &options.name)?;
     if managed {
         managed::resolve_managed_avd(&layout, &options.name)?;
+    } else {
+        managed::fleet::refuse_unmanaged_start(&layout, &options.name)?;
     }
     let launch_slot = managed
         .then(|| managed::fleet::admit(&layout, &options.name))

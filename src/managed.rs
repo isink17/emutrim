@@ -89,13 +89,14 @@ pub fn run(args: Vec<String>) -> io::Result<()> {
             clean(&layout, args.iter().skip(1).any(|arg| arg == "--yes"))
         }
         "setup" => setup(&layout, parse_setup(&args[1..])?),
+        "limit" => fleet::run_limit(&layout, &args[1..]),
         "help" if args.len() == 1 => {
-            println!("managed root|status|setup [AVD] [--image=PACKAGE]|clean [--yes]\nsetup without AVD prepares or repairs the managed AVDs; with AVD it adds a new managed AVD sharing the installed SDK. --image selects its google_apis system image.\nManaged setup supports Windows x86_64 and Apple Silicon macOS arm64.\nDefault EmuTrim managed root: ~/.emutrim\nOverride: EMUTRIM_HOME");
+            println!("managed root|status|limit [1-10|default]|setup [AVD] [--image=PACKAGE]|clean [--yes]\nsetup without AVD prepares or repairs the managed AVDs; with AVD it adds a new managed AVD sharing the installed SDK. --image selects its google_apis system image.\nManaged setup supports Windows x86_64 and Apple Silicon macOS arm64.\nDefault EmuTrim managed root: ~/.emutrim\nOverride: EMUTRIM_HOME\nlimit stores the managed instance limit (default 10, the hard ceiling); EMUTRIM_MAX_INSTANCES can only lower it for one command.");
             Ok(())
         }
         _ => Err(io::Error::new(
             io::ErrorKind::InvalidInput,
-            "usage: emutrim managed root|status|setup [AVD] [--image=PACKAGE]|clean [--yes]",
+            "usage: emutrim managed root|status|limit [1-10|default]|setup [AVD] [--image=PACKAGE]|clean [--yes]",
         )),
     }
 }
@@ -290,11 +291,12 @@ fn status(layout: &Layout) -> io::Result<()> {
         }
     }
     println!("logical disk usage: {} bytes", disk_usage(&layout.managed)?);
-    let (limit, active) = fleet::usage(layout)?;
+    let (limits, active) = fleet::usage(layout)?;
+    println!("{}", fleet::describe(&limits));
     println!(
-        "managed instances: {} of {limit} in use (EMUTRIM_MAX_INSTANCES; ceiling {})",
+        "managed instances: {} of {} in use",
         active.len(),
-        fleet::CEILING
+        limits.effective()
     );
     for instance in active {
         println!("managed instance: {instance}");
