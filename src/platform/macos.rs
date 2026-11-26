@@ -35,6 +35,66 @@ pub fn console_owner_pid(port: u16) -> io::Result<Option<u32>> {
     )))
 }
 
+/// Listening owners of every even console port in one `lsof` scan instead of one per port.
+pub fn console_owners() -> io::Result<Vec<(u16, u32)>> {
+    use crate::reservation_schema::{FIRST_CONSOLE_PORT, LAST_CONSOLE_PORT};
+    let range = format!("-iTCP:{FIRST_CONSOLE_PORT}-{LAST_CONSOLE_PORT}");
+    let output = Command::new(LSOF)
+        .args(["-nP", "-a", &range, "-sTCP:LISTEN", "-F", "pn"])
+        .output()?;
+    if output.stderr.is_empty()
+        && (output.status.success()
+            || (output.status.code() == Some(1) && output.stdout.is_empty()))
+    {
+        return parse_lsof_listeners(&output.stdout);
+    }
+    Err(io::Error::other(format!(
+        "{LSOF} failed with status {}",
+        output.status
+    )))
+}
+
+/// `-F pn` records: `p<pid>` then one `n<address>:<port>` per listening socket. A console
+/// port with several owners is malformed, as in `console_owner_pid`.
+fn parse_lsof_listeners(output: &[u8]) -> io::Result<Vec<(u16, u32)>> {
+    let malformed = || io::Error::new(io::ErrorKind::InvalidData, "malformed lsof listener output");
+    let text = std::str::from_utf8(output).map_err(|_| malformed())?;
+    let mut owners = std::collections::BTreeMap::<u16, u32>::new();
+    let mut pid = None;
+    for line in text.lines().filter(|line| !line.is_empty()) {
+        if let Some(value) = line.strip_prefix('p') {
+            pid = Some(
+                value
+                    .parse::<u32>()
+                    .ok()
+                    .filter(|pid| *pid != 0)
+                    .ok_or_else(malformed)?,
+            );
+        } else if let Some(name) = line.strip_prefix('n') {
+            let pid = pid.ok_or_else(malformed)?;
+            let port = name
+                .rsplit_once(':')
+                .and_then(|(_, port)| port.parse::<u16>().ok())
+                .ok_or_else(malformed)?;
+            if !crate::reservation_schema::valid_port(port) {
+                continue;
+            }
+            if owners
+                .insert(port, pid)
+                .is_some_and(|previous| previous != pid)
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "TCP listener has multiple process owners",
+                ));
+            }
+        } else if !line.starts_with('f') {
+            return Err(malformed());
+        }
+    }
+    Ok(owners.into_iter().collect())
+}
+
 #[derive(Debug)]
 pub struct ProcessWatch {
     pid: u32,
@@ -127,6 +187,7 @@ const SZOMB: i8 = 5;
 struct KinfoProc([u8; KINFO_PROC_SIZE]);
 
 extern "C" {
+    fn getuid() -> u32;
     fn sysctl(
         name: *mut i32,
         namelen: u32,
@@ -139,6 +200,11 @@ extern "C" {
 
 /// Process state from `sysctl(CTL_KERN, KERN_PROC, KERN_PROC_PID)`. Any error is unknown status.
 fn native_status(pid: u32) -> io::Result<NativeStatus> {
+    Ok(native_proc(pid)?.0)
+}
+
+/// Status and parent PID from one `kinfo_proc`.
+fn native_proc(pid: u32) -> io::Result<(NativeStatus, Option<u32>)> {
     let pid = i32::try_from(pid)
         .ok()
         .filter(|pid| *pid > 0)
@@ -164,10 +230,27 @@ fn native_status(pid: u32) -> io::Result<NativeStatus> {
             "process {pid} status unknown: sysctl failed: {error}"
         )));
     }
-    parse_kinfo(&info.0, len, pid)
+    let status = parse_kinfo(&info.0, len, pid)?;
+    let parent = (status != NativeStatus::Absent).then(|| kinfo_ppid(&info.0));
+    Ok((status, parent))
 }
 
-/// kinfo_proc offsets (macOS SDK, arm64): p_starttime 0 (i64 sec, i32 usec at 8), p_stat 36, p_pid 40.
+/// `kp_eproc.e_ppid` (offset 560 in the 648-byte arm64 `kinfo_proc`).
+fn kinfo_ppid(info: &[u8]) -> u32 {
+    u32::from_ne_bytes(info[560..564].try_into().unwrap())
+}
+
+/// `kp_proc.p_comm` (offset 243, 17 bytes, NUL-terminated).
+fn kinfo_comm(info: &[u8]) -> &[u8] {
+    let comm = &info[243..260];
+    &comm[..comm
+        .iter()
+        .position(|byte| *byte == 0)
+        .unwrap_or(comm.len())]
+}
+
+/// kinfo_proc offsets (macOS SDK, arm64): p_starttime 0 (i64 sec, i32 usec at 8), p_stat 36,
+/// p_pid 40, p_comm 243, e_pcred.p_ruid 392, e_ppid 560.
 fn parse_kinfo(info: &[u8], len: usize, pid: i32) -> io::Result<NativeStatus> {
     if len == 0 {
         return Ok(NativeStatus::Absent);
@@ -335,23 +418,13 @@ fn parse_lsof_pids(output: &[u8]) -> io::Result<Option<u32>> {
 }
 
 fn parent_pid(pid: u32) -> io::Result<u32> {
-    if pid == 0 || pid > i32::MAX as u32 {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "invalid process PID",
-        ));
-    }
-    let pid_arg = pid.to_string();
-    let output = Command::new(PS)
-        .args(["-o", "ppid=", "-p", &pid_arg])
-        .output()?;
-    if !output.status.success() {
-        return Err(io::Error::new(
+    match native_proc(pid)? {
+        (NativeStatus::Absent, _) => Err(io::Error::new(
             io::ErrorKind::NotFound,
             format!("process {pid} unavailable"),
-        ));
+        )),
+        (_, parent) => Ok(parent.unwrap_or_default()),
     }
-    parse_parent_pid(&output.stdout, pid)
 }
 
 pub fn process_parent_pid(pid: u32) -> io::Result<Option<u32>> {
@@ -359,40 +432,23 @@ pub fn process_parent_pid(pid: u32) -> io::Result<Option<u32>> {
     Ok((parent != 0 && parent != pid).then_some(parent))
 }
 
+/// `emulator -kill <pid>` helpers, found natively: the process table is filtered by command
+/// name, then only those candidates' arguments are read. A live candidate whose arguments
+/// cannot be read counts as a helper, so an unreadable process never ends the wait.
 pub fn shutdown_helper_pids(pid: u32, _deadline: Instant) -> io::Result<Vec<u32>> {
-    let output = Command::new(PS).args(["-axo", "pid=,command="]).output()?;
-    if !output.status.success() {
-        return Err(io::Error::other("failed to inspect Emulator processes"));
-    }
-    parse_shutdown_helper_pids(&output.stdout, pid)
-}
-
-fn parse_shutdown_helper_pids(output: &[u8], target_pid: u32) -> io::Result<Vec<u32>> {
-    let text = std::str::from_utf8(output)
-        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "ps output is not UTF-8"))?;
-    let target = target_pid.to_string();
+    let target = pid.to_string();
     let mut pids = Vec::new();
-    for line in text.lines().map(str::trim).filter(|line| !line.is_empty()) {
-        let Some((pid, command)) = line.split_once(char::is_whitespace) else {
-            continue;
-        };
-        if !pid.bytes().all(|byte| byte.is_ascii_digit()) {
-            continue;
-        }
-        let pid = pid
-            .parse::<u32>()
-            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid process PID"))?;
-        if pid != 0
-            && PathBuf::from(command.split_whitespace().next().unwrap_or_default())
-                .file_name()
-                .is_some_and(|name| name == "emulator")
-            && command
-                .split_whitespace()
-                .collect::<Vec<_>>()
-                .windows(2)
-                .any(|args| args == ["-kill", target.as_str()])
-        {
-            pids.push(pid);
+    for candidate in processes_named(b"emulator")? {
+        match process_args(candidate) {
+            Ok(args) => {
+                if is_shutdown_helper(&args, &target) {
+                    pids.push(candidate);
+                }
+            }
+            Err(_) => match native_status(candidate)? {
+                NativeStatus::Running(_) => pids.push(candidate),
+                NativeStatus::Zombie(_) | NativeStatus::Absent => {}
+            },
         }
     }
     pids.sort_unstable();
@@ -400,25 +456,138 @@ fn parse_shutdown_helper_pids(output: &[u8], target_pid: u32) -> io::Result<Vec<
     Ok(pids)
 }
 
-fn parse_parent_pid(output: &[u8], pid: u32) -> io::Result<u32> {
-    let text = std::str::from_utf8(output)
-        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "ps parent PID is not UTF-8"))?;
-    let mut lines = text.lines().map(str::trim).filter(|line| !line.is_empty());
-    let value = lines.next().ok_or_else(|| {
-        io::Error::new(
-            io::ErrorKind::NotFound,
-            format!("process {pid} unavailable"),
-        )
-    })?;
-    if lines.next().is_some() || !value.bytes().all(|byte| byte.is_ascii_digit()) {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "malformed ps parent PID output",
-        ));
+fn is_shutdown_helper(args: &[String], target: &str) -> bool {
+    args.first()
+        .and_then(|program| {
+            PathBuf::from(program)
+                .file_name()
+                .map(|name| name == "emulator")
+        })
+        .unwrap_or(false)
+        && args
+            .windows(2)
+            .any(|pair| pair[0] == "-kill" && pair[1] == target)
+}
+
+/// Non-zombie PIDs whose `p_comm` equals `name`, from `KERN_PROC_ALL`.
+fn processes_named(name: &[u8]) -> io::Result<Vec<u32>> {
+    let mut mib = [1, 14, 0]; // CTL_KERN, KERN_PROC, KERN_PROC_ALL
+    for _ in 0..8 {
+        let mut len = 0usize;
+        // SAFETY: size query; no buffer is written.
+        if unsafe {
+            sysctl(
+                mib.as_mut_ptr(),
+                3,
+                std::ptr::null_mut(),
+                &mut len,
+                std::ptr::null_mut(),
+                0,
+            )
+        } != 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        let count = len / KINFO_PROC_SIZE + 32;
+        let mut table: Vec<KinfoProc> = (0..count)
+            .map(|_| KinfoProc([0; KINFO_PROC_SIZE]))
+            .collect();
+        let mut len = count * KINFO_PROC_SIZE;
+        // SAFETY: table is `len` writable bytes with kinfo_proc alignment.
+        if unsafe {
+            sysctl(
+                mib.as_mut_ptr(),
+                3,
+                table.as_mut_ptr().cast(),
+                &mut len,
+                std::ptr::null_mut(),
+                0,
+            )
+        } != 0
+        {
+            let error = io::Error::last_os_error();
+            if error.raw_os_error() == Some(12) {
+                continue; // ENOMEM: the table grew between the two calls.
+            }
+            return Err(error);
+        }
+        if !len.is_multiple_of(KINFO_PROC_SIZE) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "unexpected process table size",
+            ));
+        }
+        // SAFETY: getuid has no preconditions.
+        let uid = unsafe { getuid() };
+        return Ok(select_named(&table[..len / KINFO_PROC_SIZE], name, uid));
     }
-    value
-        .parse::<u32>()
-        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid ps parent PID"))
+    Err(io::Error::other("process table kept growing"))
+}
+
+/// Live processes of `uid` named `name`. Shutdown helpers run as the stopping user; another
+/// user's process, whose arguments cannot be read, is never counted as one.
+fn select_named(table: &[KinfoProc], name: &[u8], uid: u32) -> Vec<u32> {
+    table
+        .iter()
+        .filter(|info| {
+            kinfo_comm(&info.0) == name
+                && info.0[36] as i8 != SZOMB
+                && u32::from_ne_bytes(info.0[392..396].try_into().unwrap()) == uid
+        })
+        .map(|info| i32::from_ne_bytes(info.0[40..44].try_into().unwrap()))
+        .filter(|pid| *pid > 0)
+        .map(|pid| pid as u32)
+        .collect()
+}
+
+/// Arguments from `KERN_PROCARGS2`.
+fn process_args(pid: u32) -> io::Result<Vec<String>> {
+    let pid = i32::try_from(pid)
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "invalid process PID"))?;
+    let mut mib = [1, 49, pid]; // CTL_KERN, KERN_PROCARGS2
+    let mut buffer = vec![0u8; 256 * 1024];
+    let mut len = buffer.len();
+    // SAFETY: buffer is `len` writable bytes; no new value is written.
+    if unsafe {
+        sysctl(
+            mib.as_mut_ptr(),
+            3,
+            buffer.as_mut_ptr().cast(),
+            &mut len,
+            std::ptr::null_mut(),
+            0,
+        )
+    } != 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    parse_procargs(&buffer[..len])
+}
+
+/// `argc`, the executable path, NUL padding, then `argc` NUL-terminated arguments.
+fn parse_procargs(data: &[u8]) -> io::Result<Vec<String>> {
+    let malformed = || io::Error::new(io::ErrorKind::InvalidData, "malformed process arguments");
+    let argc = i32::from_ne_bytes(data.get(..4).ok_or_else(malformed)?.try_into().unwrap());
+    let argc = usize::try_from(argc).map_err(|_| malformed())?;
+    let rest = &data[4..];
+    let path_end = rest
+        .iter()
+        .position(|byte| *byte == 0)
+        .ok_or_else(malformed)?;
+    let mut rest = &rest[path_end..];
+    while rest.first() == Some(&0) {
+        rest = &rest[1..];
+    }
+    let mut args = Vec::with_capacity(argc);
+    for _ in 0..argc {
+        let end = rest
+            .iter()
+            .position(|byte| *byte == 0)
+            .ok_or_else(malformed)?;
+        args.push(String::from_utf8_lossy(&rest[..end]).into_owned());
+        rest = &rest[end + 1..];
+    }
+    Ok(args)
 }
 
 pub fn terminate_launch_descendants(_launch_pid: u32, _timeout: Duration) -> io::Result<()> {
@@ -490,13 +659,40 @@ mod tests {
     }
 
     #[test]
-    fn parent_pid_parser_requires_one_numeric_row() {
-        assert_eq!(parse_parent_pid(b" 42\n", 99).unwrap(), 42);
-        assert_eq!(parse_parent_pid(b"0\n", 99).unwrap(), 0);
-        assert!(parse_parent_pid(b"", 99).is_err());
-        assert!(parse_parent_pid(b"42\n43\n", 99).is_err());
-        assert!(parse_parent_pid(b"PPID\n", 99).is_err());
-        assert!(parse_parent_pid(b"99999999999999999999\n", 99).is_err());
+    fn native_parent_pid_matches_ps_and_absent_is_not_found() {
+        let mut child = Command::new("/bin/sleep").arg("30").spawn().unwrap();
+        assert_eq!(parent_pid(child.id()).unwrap(), std::process::id());
+        let ps = Command::new(PS)
+            .args(["-o", "ppid=", "-p", &std::process::id().to_string()])
+            .output()
+            .unwrap();
+        let expected: u32 = String::from_utf8(ps.stdout)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        assert_eq!(parent_pid(std::process::id()).unwrap(), expected);
+        child.kill().unwrap();
+        child.wait().unwrap();
+        assert_eq!(
+            parent_pid(child.id()).unwrap_err().kind(),
+            io::ErrorKind::NotFound
+        );
+    }
+
+    #[test]
+    fn lsof_listener_parser_maps_console_ports_and_rejects_shared_owners() {
+        let output = b"p101\nf5\nn127.0.0.1:5554\nn[::1]:5554\np202\nf7\nn*:5556\nn*:5557\n";
+        assert_eq!(
+            parse_lsof_listeners(output).unwrap(),
+            [(5554, 101), (5556, 202)]
+        );
+        assert_eq!(parse_lsof_listeners(b"").unwrap(), []);
+        assert!(parse_lsof_listeners(b"p1\nn*:5554\np2\nn*:5554\n").is_err());
+        assert!(parse_lsof_listeners(b"n*:5554\n").is_err());
+        assert!(parse_lsof_listeners(b"p0\nn*:5554\n").is_err());
+        assert!(parse_lsof_listeners(b"p1\nn*:x\n").is_err());
+        assert!(parse_lsof_listeners(b"COMMAND\n").is_err());
     }
 
     #[test]
@@ -671,10 +867,81 @@ mod tests {
     }
 
     #[test]
-    fn shutdown_helper_parser_matches_exact_emulator_kill_target() {
-        let ps = b" 101 /sdk/emulator -kill 77 -sleep 20\n102 /sdk/emulator -kill 770 -sleep 20\n103 /other/tool -kill 77\n";
-        assert_eq!(parse_shutdown_helper_pids(ps, 77).unwrap(), [101]);
-        assert!(parse_shutdown_helper_pids(b"\xff", 77).is_err());
+    fn shutdown_helper_match_requires_emulator_and_exact_kill_target() {
+        let args = |list: &[&str]| list.iter().map(|arg| arg.to_string()).collect::<Vec<_>>();
+        assert!(is_shutdown_helper(
+            &args(&["/sdk/emulator", "-kill", "77", "-sleep", "20"]),
+            "77"
+        ));
+        assert!(!is_shutdown_helper(
+            &args(&["/sdk/emulator", "-kill", "770"]),
+            "77"
+        ));
+        assert!(!is_shutdown_helper(
+            &args(&["/other/tool", "-kill", "77"]),
+            "77"
+        ));
+        assert!(!is_shutdown_helper(
+            &args(&["/sdk/emulator", "-kill"]),
+            "77"
+        ));
+        assert!(!is_shutdown_helper(&[], "77"));
+    }
+
+    #[test]
+    fn helper_candidates_are_live_processes_of_the_current_user() {
+        let entry = |pid: i32, comm: &[u8], stat: i8, uid: u32| {
+            let mut info = KinfoProc([0; KINFO_PROC_SIZE]);
+            info.0[40..44].copy_from_slice(&pid.to_ne_bytes());
+            info.0[243..243 + comm.len()].copy_from_slice(comm);
+            info.0[36] = stat as u8;
+            info.0[392..396].copy_from_slice(&uid.to_ne_bytes());
+            info
+        };
+        let table = [
+            entry(10, b"emulator", 2, 501),
+            entry(11, b"emulator", 2, 502),
+            entry(12, b"emulator", SZOMB, 501),
+            entry(13, b"emulator-x", 2, 501),
+            entry(14, b"qemu-system", 2, 501),
+            entry(0, b"emulator", 2, 501),
+        ];
+        assert_eq!(select_named(&table, b"emulator", 501), [10]);
+    }
+
+    #[test]
+    fn procargs_parser_skips_path_padding_and_rejects_truncation() {
+        let mut data = 3i32.to_ne_bytes().to_vec();
+        data.extend_from_slice(b"/sdk/emulator\0\0\0/sdk/emulator\0-kill\x0077\0ENV=1\0");
+        assert_eq!(
+            parse_procargs(&data).unwrap(),
+            ["/sdk/emulator", "-kill", "77"]
+        );
+        assert!(parse_procargs(&data[..data.len() - 12]).is_err());
+        assert!(parse_procargs(b"\x01").is_err());
+        assert!(parse_procargs(&(-1i32).to_ne_bytes()).is_err());
+    }
+
+    #[test]
+    fn native_helper_scan_finds_processes_by_name_and_reads_their_arguments() {
+        let dir = std::env::temp_dir().join(format!("emutrim-helper-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let emulator = dir.join("emulator");
+        std::fs::copy("/bin/sleep", &emulator).unwrap();
+        let mut child = Command::new(&emulator).arg("30").spawn().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !processes_named(b"emulator").unwrap().contains(&child.id()) {
+            assert!(Instant::now() < deadline, "named process not listed");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(process_args(child.id()).unwrap()[1], "30");
+        assert!(!shutdown_helper_pids(77, Instant::now())
+            .unwrap()
+            .contains(&child.id()));
+        child.kill().unwrap();
+        child.wait().unwrap();
+        assert!(!processes_named(b"emulator").unwrap().contains(&child.id()));
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
