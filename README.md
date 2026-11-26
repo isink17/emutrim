@@ -68,7 +68,7 @@ Use the serial printed by `start` with `status`; `emulator-5554` is an example. 
 
 ## Managed Android environment
 
-Managed setup creates an isolated SDK and AVD environment under `~/.emutrim/managed` (or the root selected by `EMUTRIM_HOME`). It does not alter Android Studio's SDK or AVD definitions. Licenses are never auto-accepted. Setup is supported on Windows x86_64 and Apple Silicon macOS arm64.
+Managed setup creates an isolated SDK and AVD environment under `~/.emutrim/managed` (or the root selected by `EMUTRIM_HOME`). At most `EMUTRIM_MAX_INSTANCES` managed emulators (1 to 10, default 10) run or launch at once; `start --managed` and `reset` refuse a new instance at the limit, and `managed status` shows current usage. It does not alter Android Studio's SDK or AVD definitions. Licenses are never auto-accepted. Setup is supported on Windows x86_64 and Apple Silicon macOS arm64.
 
 Licenses are never accepted automatically. Before installing packages, `managed setup` prints an estimated disk requirement (about 7 GB for SDK packages plus up to 6 GB for the AVD once used, measured on Apple Silicon with API 37) and the command to review and accept licenses. When it finishes, it prints the generated AVD name and a ready-to-copy start command:
 

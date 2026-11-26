@@ -54,6 +54,7 @@ pub fn run(args: Vec<String>) -> io::Result<()> {
     if pending {
         println!("retrying pending reset for {name}");
     }
+    let _launch_slot = managed::fleet::admit(&layout, name)?;
     execute_reset(
         &target,
         &SystemResetOps {
