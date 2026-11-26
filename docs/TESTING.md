@@ -47,6 +47,22 @@ Binary built from `a538cb6`, dev root `.emutrim-dev`, one shared managed SDK wit
 
 The later review fixes (per-AVD lock taken by `stop` and `managed clean`, Windows command-line handling) are covered by unit tests only.
 
+### Managed instance limit (macOS arm64, 2026-11-26)
+
+Binary built from `a311627`, dev root `.emutrim-dev`, shared managed SDK with `system-images;android-37.0;google_apis;arm64-v8a`. B (`EmuTrim_Mac_B`) is kept; A (`EmuTrim_Mac_A`) was created with `managed setup EmuTrim_Mac_A` and removed at the end.
+
+1. `managed limit 1`, then `start EmuTrim_Mac_B --managed --headless` booted B as `emulator-5588` (qemu PID 75655, plus `crashpad_handler` and `netsimd`). `managed status` counted one instance; reservation 5588 `VERIFIED_ACTIVE`.
+2. `start EmuTrim_Mac_A --managed` was refused in 0.04 s with `managed instance limit reached: 1 of 1 in use (emutrim_mac_b)`. No process, reservation or launch marker was created for A.
+3. `reset EmuTrim_Mac_A --yes` was refused with the same error. A's files (mtime and size) were unchanged and `reset-pending/` stayed empty.
+4. `EMUTRIM_MAX_INSTANCES=5` did not raise the stored limit of 1 (refused). A non-managed `start` with `ANDROID_AVD_HOME` or `ANDROID_HOME` pointing into the managed tree was refused.
+5. `managed limit 2`, then A started as `emulator-5590` alongside B (reservation 5590 `VERIFIED_ACTIVE`).
+6. `managed limit 1` reported `2 of 1 in use`; both emulators kept their PIDs and start times and stayed `device` in `adb devices`.
+7. `stop` of A and B retired 5590 and 5588; usage returned to `0 of 1`.
+8. Concurrent `start` of A and B (B with `EMUTRIM_MAX_INSTANCES=10`) at limit 1: B started and reused retired pair 5588; A was refused with `1 of 1 in use (emutrim_mac_b)`.
+9. B was stopped (5588 `RETIRED`), `managed limit default` removed `max_instances` from the manifest, and `clear EmuTrim_Mac_A --yes` removed A. Unlocked launch markers for A and B remain in `<root>/launches/` and count for nothing.
+
+Five- and ten-instance runs and Windows-native acceptance are not covered (ET-18, ET-21/ET-22).
+
 ## Outstanding before release
 
 - Release CI across Windows, macOS and Linux.
