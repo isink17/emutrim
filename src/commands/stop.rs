@@ -479,14 +479,12 @@ fn wait_until_stopped<'a>(
         } else {
             process_exit_at.get_or_insert_with(Instant::now);
         }
-        // Console and ADB only decide completion or the post-exit ambiguity once the owner or
-        // every required process has exited; until then the console is checked for reuse at
-        // a slower cadence, and ADB is not needed at all.
+        // ADB matters only once the owner or every required process has exited. The console
+        // (an lsof scan) is read every poll only while completion is possible: no required
+        // process runs, no shutdown helper is listed and no ADB transport remains.
+        // Otherwise it is read once a second to catch port reuse and a console left behind
+        // by an exited owner. Completion and that ambiguity use only a fresh reading.
         let settling = !owner_alive || !process_alive;
-        if settling || now >= next_console_check {
-            console_owner = ops.console_owner_pid(port)?;
-            next_console_check = now + LIVE_CONSOLE_POLL;
-        }
         if settling {
             adb_checked = true;
             adb_state = ops
@@ -494,6 +492,13 @@ fn wait_until_stopped<'a>(
                 .into_iter()
                 .find(|device| device.serial == serial)
                 .map(|device| device.state);
+        }
+        let completion_possible =
+            !process_alive && shutdown_helpers.is_empty() && adb_state.is_none();
+        let console_fresh = completion_possible || now >= next_console_check;
+        if console_fresh {
+            console_owner = ops.console_owner_pid(port)?;
+            next_console_check = now + LIVE_CONSOLE_POLL;
         }
         if let Some(pid) = console_owner.filter(|pid| *pid != owner_pid) {
             return Err(io::Error::new(
@@ -503,7 +508,8 @@ fn wait_until_stopped<'a>(
                 ),
             ));
         }
-        if !owner_alive
+        if console_fresh
+            && !owner_alive
             && console_owner == Some(owner_pid)
             && process_exit_at.is_some_and(|exited| exited.elapsed() >= Duration::from_secs(1))
         {
@@ -520,6 +526,7 @@ fn wait_until_stopped<'a>(
             helpers_clear_since.get_or_insert_with(Instant::now);
         }
         if !process_alive
+            && console_fresh
             && console_owner.is_none()
             && adb_state.is_none()
             && helpers_clear_since.is_some_and(|clear| clear.elapsed() >= Duration::from_secs(1))
@@ -1123,6 +1130,69 @@ mod tests {
         let settled = &events[exit..];
         assert!(settled.iter().filter(|event| **event == "devices").count() >= 4);
         assert!(settled.iter().filter(|event| **event == "owner").count() >= 4);
+    }
+
+    #[test]
+    fn lingering_adb_transport_slows_console_reads_and_completion_reads_it_fresh() {
+        let ops = FakeOps {
+            process_states: RefCell::new([false].into()),
+            post_kill_devices: RefCell::new(
+                std::iter::repeat_n(vec![device("emulator-5554", "offline")], 12).collect(),
+            ),
+            ..Default::default()
+        };
+        ops.kills.borrow_mut().push(5554);
+        let mut processes = process_watches(&ops, 42);
+        wait_until_stopped(
+            5554,
+            "emulator-5554",
+            42,
+            Instant::now() + Duration::from_secs(10),
+            &ops,
+            &mut processes,
+        )
+        .unwrap();
+        let events = ops.events.borrow();
+        let polls: Vec<&[&str]> = events.split(|event| *event == "devices").skip(1).collect();
+        // 12 polls (about 3 s) with the transport still listed: one console read a second.
+        let lingering = polls[..12]
+            .iter()
+            .filter(|poll| poll.contains(&"owner"))
+            .count();
+        assert!((3..=4).contains(&lingering), "{lingering}");
+        // Every poll after the transport went away read the console, including the last.
+        assert!(polls[12..].iter().all(|poll| poll.contains(&"owner")));
+    }
+
+    #[test]
+    fn running_shutdown_helper_keeps_console_reads_at_one_a_second() {
+        let ops = FakeOps {
+            process_states: RefCell::new([false].into()),
+            shutdown_helpers: RefCell::new(std::iter::repeat_n(vec![77], 6).collect()),
+            ..Default::default()
+        };
+        ops.kills.borrow_mut().push(5554);
+        let mut processes = process_watches(&ops, 42);
+        wait_until_stopped(
+            5554,
+            "emulator-5554",
+            42,
+            Instant::now() + Duration::from_secs(10),
+            &ops,
+            &mut processes,
+        )
+        .unwrap();
+        let events = ops.events.borrow();
+        let polls: Vec<&[&str]> = events.split(|event| *event == "devices").skip(1).collect();
+        // The listed helper (about 3 s of enumerations) blocks completion.
+        let helper_polls = polls
+            .iter()
+            .take(10)
+            .filter(|poll| poll.contains(&"owner"))
+            .count();
+        assert!((2..=4).contains(&helper_polls), "{helper_polls}");
+        // The completing poll read the console fresh.
+        assert!(polls.last().unwrap().contains(&"owner"));
     }
 
     #[test]
