@@ -583,15 +583,9 @@ const LAST_CONSOLE_PORT: u16 = 5682;
 
 pub(crate) trait ClearOps {
     fn console_owner(&self, port: u16) -> io::Result<Option<u32>>;
-    /// Listening console ports; one query where the platform allows it.
-    fn console_ports(&self) -> io::Result<Vec<u16>> {
-        let mut ports = Vec::new();
-        for port in (FIRST_CONSOLE_PORT..=LAST_CONSOLE_PORT).step_by(2) {
-            if self.console_owner(port)?.is_some() {
-                ports.push(port);
-            }
-        }
-        Ok(ports)
+    /// Listening console ports in one query, or `None` to scan port by port.
+    fn console_ports(&self) -> io::Result<Option<Vec<u16>>> {
+        Ok(None)
     }
     fn console_avd_name(&self, port: u16) -> io::Result<String>;
     /// `(pid, command)` for processes whose executable is under `emulator_dir`; `command`
@@ -620,11 +614,13 @@ impl ClearOps for SystemClearOps {
         crate::platform::console_owner_pid(port)
     }
     #[cfg(target_os = "macos")]
-    fn console_ports(&self) -> io::Result<Vec<u16>> {
-        Ok(crate::platform::console_owners()?
-            .into_iter()
-            .map(|(port, _)| port)
-            .collect())
+    fn console_ports(&self) -> io::Result<Option<Vec<u16>>> {
+        Ok(Some(
+            crate::platform::console_owners()?
+                .into_iter()
+                .map(|(port, _)| port)
+                .collect(),
+        ))
     }
     fn console_avd_name(&self, port: u16) -> io::Result<String> {
         crate::avd::console::avd_name(port)
@@ -1119,7 +1115,15 @@ fn check_targets_not_running(
     }
     let names: std::collections::HashSet<_> =
         targets.iter().map(|target| target.name.as_str()).collect();
-    for port in ops.console_ports()? {
+    let batched = ops.console_ports()?;
+    for port in (FIRST_CONSOLE_PORT..=LAST_CONSOLE_PORT).step_by(2) {
+        let listening = match &batched {
+            Some(ports) => ports.contains(&port),
+            None => ops.console_owner(port)?.is_some(),
+        };
+        if !listening {
+            continue;
+        }
         let name = ops.console_avd_name(port).map_err(|error| {
             io::Error::new(
                 error.kind(),

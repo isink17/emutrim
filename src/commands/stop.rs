@@ -56,18 +56,14 @@ trait StopOps {
     fn avd_name(&self, port: u16) -> io::Result<String>;
     fn shutdown(&self, port: u16, deadline: Instant) -> io::Result<()>;
     fn console_owner_pid(&self, port: u16) -> io::Result<Option<u32>>;
-    /// Owners of every listening console port; one query where the platform allows it.
-    fn console_owners(&self) -> io::Result<Vec<(u16, u32)>> {
-        let mut owners = Vec::new();
-        for port in (crate::reservation_schema::FIRST_CONSOLE_PORT
-            ..=crate::reservation_schema::LAST_CONSOLE_PORT)
-            .step_by(2)
-        {
-            if let Some(owner) = self.console_owner_pid(port)? {
-                owners.push((port, owner));
-            }
-        }
-        Ok(owners)
+    /// Owners of every listening console port in one query, or `None` to scan port by port.
+    fn console_owners(&self) -> io::Result<Option<Vec<(u16, u32)>>> {
+        Ok(None)
+    }
+    /// macOS reads the console about once a second and ADB only after an exit while the
+    /// emulator still runs; other platforms read both on every shutdown poll.
+    fn sparse_shutdown_polls(&self) -> bool {
+        false
     }
     fn process_parent_pid(&self, pid: u32) -> io::Result<Option<u32>>;
     fn shutdown_helper_pids(&self, pid: u32, deadline: Instant) -> io::Result<Vec<u32>>;
@@ -108,8 +104,12 @@ impl StopOps for SystemStopOps {
         platform::console_owner_pid(port)
     }
     #[cfg(target_os = "macos")]
-    fn console_owners(&self) -> io::Result<Vec<(u16, u32)>> {
-        platform::console_owners()
+    fn console_owners(&self) -> io::Result<Option<Vec<(u16, u32)>>> {
+        platform::console_owners().map(Some)
+    }
+    #[cfg(target_os = "macos")]
+    fn sparse_shutdown_polls(&self) -> bool {
+        true
     }
     fn process_parent_pid(&self, pid: u32) -> io::Result<Option<u32>> {
         platform::process_parent_pid(pid)
@@ -295,7 +295,21 @@ fn stop_target(
         vec![(port, owner, name)]
     } else {
         let mut matches = Vec::new();
-        for (port, owner) in ops.console_owners()? {
+        let batched = ops.console_owners()?;
+        for port in (crate::reservation_schema::FIRST_CONSOLE_PORT
+            ..=crate::reservation_schema::LAST_CONSOLE_PORT)
+            .step_by(2)
+        {
+            let owner = match &batched {
+                Some(owners) => owners
+                    .iter()
+                    .find(|(listening, _)| *listening == port)
+                    .map(|(_, owner)| *owner),
+                None => ops.console_owner_pid(port)?,
+            };
+            let Some(owner) = owner else {
+                continue;
+            };
             let name = ops.avd_name(port).map_err(|error| {
                 io::Error::new(
                     error.kind(),
@@ -450,6 +464,7 @@ fn wait_until_stopped<'a>(
     let mut console_owner = None;
     let mut adb_state: Option<String> = None;
     let mut adb_checked = false;
+    let sparse = ops.sparse_shutdown_polls();
     loop {
         let now = Instant::now();
         if now >= next_helper_check {
@@ -479,13 +494,28 @@ fn wait_until_stopped<'a>(
         } else {
             process_exit_at.get_or_insert_with(Instant::now);
         }
-        // ADB matters only once the owner or every required process has exited. The console
-        // (an lsof scan) is read every poll only while completion is possible: no required
-        // process runs, no shutdown helper is listed and no ADB transport remains.
-        // Otherwise it is read once a second to catch port reuse and a console left behind
-        // by an exited owner. Completion and that ambiguity use only a fresh reading.
-        let settling = !owner_alive || !process_alive;
-        if settling {
+        // Sparse (macOS): ADB matters only once the owner or every required process has
+        // exited, and the console (an lsof scan) is read every poll only while completion is
+        // possible: no required process runs, no shutdown helper is listed and no ADB
+        // transport remains. Otherwise it is read once a second to catch port reuse and a
+        // console left behind by an exited owner. Completion and that ambiguity use only a
+        // fresh reading. Elsewhere the console and then ADB are read on every poll.
+        let read_console = || -> io::Result<Option<u32>> {
+            let console_owner = ops.console_owner_pid(port)?;
+            if let Some(pid) = console_owner.filter(|pid| *pid != owner_pid) {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    format!(
+                        "console port {port} was reused by PID {pid} after shutdown began; refusing to follow it"
+                    ),
+                ));
+            }
+            Ok(console_owner)
+        };
+        if !sparse {
+            console_owner = read_console()?;
+        }
+        if !sparse || !owner_alive || !process_alive {
             adb_checked = true;
             adb_state = ops
                 .devices()?
@@ -495,18 +525,10 @@ fn wait_until_stopped<'a>(
         }
         let completion_possible =
             !process_alive && shutdown_helpers.is_empty() && adb_state.is_none();
-        let console_fresh = completion_possible || now >= next_console_check;
-        if console_fresh {
-            console_owner = ops.console_owner_pid(port)?;
+        let console_fresh = !sparse || completion_possible || now >= next_console_check;
+        if sparse && console_fresh {
+            console_owner = read_console()?;
             next_console_check = now + LIVE_CONSOLE_POLL;
-        }
-        if let Some(pid) = console_owner.filter(|pid| *pid != owner_pid) {
-            return Err(io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                format!(
-                    "console port {port} was reused by PID {pid} after shutdown began; refusing to follow it"
-                ),
-            ));
         }
         if console_fresh
             && !owner_alive
@@ -695,11 +717,16 @@ mod tests {
         retirement_enabled: bool,
         retirement_fails: bool,
         retirement_events: Rc<RefCell<Vec<&'static str>>>,
+        sparse_polls: bool,
+        post_kill_devices_fail: bool,
     }
 
     impl StopOps for FakeOps {
         fn devices(&self) -> io::Result<Vec<adb::track::DeviceState>> {
             self.events.borrow_mut().push("devices");
+            if self.post_kill_devices_fail && !self.kills.borrow().is_empty() {
+                return Err(io::Error::other("fake ADB inspection failed"));
+            }
             if !self.kills.borrow().is_empty() {
                 return Ok(self
                     .post_kill_devices
@@ -762,6 +789,10 @@ mod tests {
 
         fn process_parent_pid(&self, _pid: u32) -> io::Result<Option<u32>> {
             Ok(self.parent_pid)
+        }
+
+        fn sparse_shutdown_polls(&self) -> bool {
+            self.sparse_polls
         }
 
         fn shutdown_helper_pids(&self, _pid: u32, _deadline: Instant) -> io::Result<Vec<u32>> {
@@ -1077,6 +1108,7 @@ mod tests {
     fn shutdown_over_ten_seconds_can_complete_within_thirty_second_bound() {
         let ops = FakeOps {
             process_states: RefCell::new(std::iter::repeat_n(true, 102).chain([false]).collect()),
+            sparse_polls: true,
             ..Default::default()
         };
         ops.kills.borrow_mut().push(5554);
@@ -1100,6 +1132,7 @@ mod tests {
     fn running_emulator_is_not_polled_through_adb_and_console_only_once_a_second() {
         let ops = FakeOps {
             process_states: RefCell::new(std::iter::repeat_n(true, 12).chain([false]).collect()),
+            sparse_polls: true,
             ..Default::default()
         };
         ops.kills.borrow_mut().push(5554);
@@ -1139,6 +1172,7 @@ mod tests {
             post_kill_devices: RefCell::new(
                 std::iter::repeat_n(vec![device("emulator-5554", "offline")], 12).collect(),
             ),
+            sparse_polls: true,
             ..Default::default()
         };
         ops.kills.borrow_mut().push(5554);
@@ -1169,6 +1203,7 @@ mod tests {
         let ops = FakeOps {
             process_states: RefCell::new([false].into()),
             shutdown_helpers: RefCell::new(std::iter::repeat_n(vec![77], 6).collect()),
+            sparse_polls: true,
             ..Default::default()
         };
         ops.kills.borrow_mut().push(5554);
@@ -1193,6 +1228,130 @@ mod tests {
         assert!((2..=4).contains(&helper_polls), "{helper_polls}");
         // The completing poll read the console fresh.
         assert!(polls.last().unwrap().contains(&"owner"));
+    }
+
+    fn conservative_and_sparse(build: impl Fn(bool) -> FakeOps) -> [FakeOps; 2] {
+        [build(false), build(true)]
+    }
+
+    #[test]
+    fn conservative_policy_reads_console_then_adb_on_every_poll() {
+        let ops = FakeOps {
+            process_states: RefCell::new(std::iter::repeat_n(true, 6).chain([false]).collect()),
+            ..Default::default()
+        };
+        ops.kills.borrow_mut().push(5554);
+        owners(&ops, 5554, std::iter::repeat_n(Some(42), 4).chain([None]));
+        let mut processes = process_watches(&ops, 42);
+        wait_until_stopped(
+            5554,
+            "emulator-5554",
+            42,
+            Instant::now() + Duration::from_secs(10),
+            &ops,
+            &mut processes,
+        )
+        .unwrap();
+        let events = ops.events.borrow();
+        let polls: Vec<&[&str]> = events.split(|event| *event == "process").skip(1).collect();
+        let observations: Vec<Vec<&str>> = polls
+            .iter()
+            .map(|poll| {
+                poll.iter()
+                    .copied()
+                    .filter(|event| *event == "owner" || *event == "devices")
+                    .collect()
+            })
+            .filter(|observed: &Vec<&str>| !observed.is_empty())
+            .collect();
+        assert!(observations.len() >= 7, "{observations:?}");
+        assert!(
+            observations
+                .iter()
+                .all(|observed| observed.as_slice() == ["owner", "devices"]),
+            "{observations:?}"
+        );
+    }
+
+    #[test]
+    fn sparse_policy_is_off_by_default_and_on_for_macos_system_ops() {
+        assert!(!FakeOps::default().sparse_shutdown_polls());
+        assert_eq!(
+            SystemStopOps.sparse_shutdown_polls(),
+            cfg!(target_os = "macos")
+        );
+    }
+
+    #[test]
+    fn reused_console_is_refused_under_both_policies() {
+        for ops in conservative_and_sparse(|sparse_polls| FakeOps {
+            process_states: RefCell::new([false].into()),
+            sparse_polls,
+            ..Default::default()
+        }) {
+            ops.kills.borrow_mut().push(5554);
+            owners(&ops, 5554, [Some(99)]);
+            let mut processes = process_watches(&ops, 42);
+            let error = wait_until_stopped(
+                5554,
+                "emulator-5554",
+                42,
+                Instant::now() + Duration::from_secs(5),
+                &ops,
+                &mut processes,
+            )
+            .unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+            assert!(error.to_string().contains("reused by PID 99"), "{error}");
+        }
+    }
+
+    #[test]
+    fn adb_inspection_failure_fails_closed_under_both_policies() {
+        for ops in conservative_and_sparse(|sparse_polls| FakeOps {
+            process_states: RefCell::new([false].into()),
+            post_kill_devices_fail: true,
+            sparse_polls,
+            ..Default::default()
+        }) {
+            ops.kills.borrow_mut().push(5554);
+            let mut processes = process_watches(&ops, 42);
+            let error = wait_until_stopped(
+                5554,
+                "emulator-5554",
+                42,
+                Instant::now() + Duration::from_secs(5),
+                &ops,
+                &mut processes,
+            )
+            .unwrap_err();
+            assert!(error.to_string().contains("fake ADB inspection failed"));
+        }
+    }
+
+    #[test]
+    fn completing_poll_reads_console_and_adb_fresh_under_both_policies() {
+        for ops in conservative_and_sparse(|sparse_polls| FakeOps {
+            process_states: RefCell::new([true, true, false].into()),
+            sparse_polls,
+            ..Default::default()
+        }) {
+            ops.kills.borrow_mut().push(5554);
+            owners(&ops, 5554, [Some(42), Some(42)]);
+            let mut processes = process_watches(&ops, 42);
+            wait_until_stopped(
+                5554,
+                "emulator-5554",
+                42,
+                Instant::now() + Duration::from_secs(10),
+                &ops,
+                &mut processes,
+            )
+            .unwrap();
+            let events = ops.events.borrow();
+            let last_poll = events.rsplit(|event| *event == "process").next().unwrap();
+            assert!(last_poll.contains(&"owner") && last_poll.contains(&"devices"));
+        }
     }
 
     #[test]
