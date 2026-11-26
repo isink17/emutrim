@@ -61,9 +61,17 @@ fn requires_terminal(interactive_form: bool, stdin_terminal: bool, stdout_termin
 }
 
 fn execute(plan: ClearPlan, ops: &impl ClearOps) -> io::Result<()> {
-    let _locks = plan.lock_targets()?;
-    plan.check_running(ops)?;
-    plan.execute_with(ops)?;
+    let operations = plan.begin_targets()?;
+    let result = plan
+        .check_running(ops)
+        .and_then(|()| plan.execute_with(ops));
+    for operation in operations {
+        let _ = operation.finish(match &result {
+            Ok(()) => Ok(()),
+            Err(error) => Err(io::Error::new(error.kind(), error.to_string())),
+        });
+    }
+    result?;
     println!("managed AVD resources removed");
     Ok(())
 }

@@ -8,8 +8,31 @@ const USAGE: &str = "usage: emutrim reset <AVD_NAME> [--yes] [--reservation-port
 
 pub fn run(args: Vec<String>) -> io::Result<()> {
     let (name, yes, reservation_port) = parse_args(&args)?;
+    if yes {
+        return Ok(crate::control::reset(name, reservation_port)?);
+    }
+    reset_avd(name, false, reservation_port)
+}
+
+/// Reset shared by the CLI and the fleet control API; without `yes` it only validates and
+/// prints the plan. A confirmed reset is recorded as the AVD's operation.
+pub(crate) fn reset_avd(name: &str, yes: bool, reservation_port: Option<u16>) -> io::Result<()> {
     let layout = Layout::resolve()?;
-    let _lock = managed::lock_avd(&layout, name)?;
+    if !yes {
+        let _lock = managed::lock_avd(&layout, name)?;
+        return reset_locked(&layout, name, false, reservation_port);
+    }
+    let operation = managed::operation::begin(&layout, name, managed::operation::Operation::Reset)?;
+    operation.finish(reset_locked(&layout, name, true, reservation_port))
+}
+
+fn reset_locked(
+    layout: &Layout,
+    name: &str,
+    yes: bool,
+    reservation_port: Option<u16>,
+) -> io::Result<()> {
+    let layout = layout.clone();
     let pending = managed::reset::validate_named(&layout, name)?;
     let target = managed::resolve_managed_avd(&layout, name).map_err(|error| {
         if pending {

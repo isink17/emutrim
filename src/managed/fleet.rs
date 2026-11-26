@@ -2,8 +2,7 @@
 
 use super::{
     avd_lock_id, emulator_processes, invalid_manifest, lock_dir, lock_file, lock_manifest,
-    open_lock_no_follow, prepare_manifest, process_avds, process_table, read_manifest,
-    replace_file, Layout,
+    prepare_manifest, process_avds, process_table, read_manifest, replace_file, Layout,
 };
 use std::collections::BTreeSet;
 use std::ffi::OsString;
@@ -18,7 +17,7 @@ const LIMIT_ENV: &str = "EMUTRIM_MAX_INSTANCES";
 const LIMIT_KEY: &str = "max_instances";
 const LAUNCHES: &str = "launches";
 
-#[derive(Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct Limits {
     /// Persistent per-environment limit from the manifest; the ceiling when unset.
     pub configured: usize,
@@ -102,7 +101,7 @@ pub(crate) fn run_limit(layout: &Layout, args: &[String]) -> io::Result<()> {
                         })?,
                 )
             };
-            set_configured(layout, limit)?;
+            crate::control::configure_limit(layout, limit)?;
         }
         _ => {
             return Err(io::Error::new(
@@ -176,18 +175,52 @@ fn admit_with(
     if !active.contains(&name.to_ascii_lowercase()) && active.len() >= limit {
         return Err(io::Error::new(
             io::ErrorKind::WouldBlock,
-            format!(
-                "managed instance limit reached: {} of {limit} in use ({}); stop a managed emulator first ({})",
-                active.len(),
-                active.into_iter().collect::<Vec<_>>().join(", "),
-                describe(&limits),
-            ),
+            LimitReached {
+                in_use: active.into_iter().collect(),
+                limit,
+                limits: describe(&limits),
+            },
         ));
     }
     lock_file(
         &launches.join(format!("{}.lock", avd_lock_id(name))),
         &format!("managed AVD {name:?} is already launching; retry when it finishes"),
     )
+}
+
+/// Admission refusal, kept typed inside the `io::Error` so callers can report it structurally.
+#[derive(Debug)]
+pub(crate) struct LimitReached {
+    pub in_use: Vec<String>,
+    pub limit: usize,
+    limits: String,
+}
+
+impl std::fmt::Display for LimitReached {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            formatter,
+            "managed instance limit reached: {} of {} in use ({}); stop a managed emulator first ({})",
+            self.in_use.len(),
+            self.limit,
+            self.in_use.join(", "),
+            self.limits
+        )
+    }
+}
+
+impl std::error::Error for LimitReached {}
+
+/// Stores the limit (`None` restores the default) and returns the resulting limits.
+pub(crate) fn configure(layout: &Layout, limit: Option<usize>) -> io::Result<Limits> {
+    if let Some(limit) = limit.filter(|limit| !(1..=CEILING).contains(limit)) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("managed limit must be an integer from 1 to {CEILING}; got {limit}"),
+        ));
+    }
+    set_configured(layout, limit)?;
+    limits(layout)
 }
 
 /// Limits and active instances, for diagnostics. Creates nothing.
@@ -283,7 +316,7 @@ fn active_instances(
         Ok(entries) => {
             for entry in entries {
                 let path = entry?.path();
-                if marker_held(&path)? {
+                if super::lock_held(&path) {
                     let file = path.file_name().unwrap_or_default().to_string_lossy();
                     active.insert(
                         decode_marker(&file)
@@ -321,24 +354,6 @@ fn decode_marker(file: &str) -> Option<String> {
         .map(|index| u8::from_str_radix(hex.get(index..index + 2)?, 16).ok())
         .collect::<Option<Vec<_>>>()?;
     String::from_utf8(bytes).ok()
-}
-
-/// A marker that cannot be opened or locked counts as held (fail closed).
-fn marker_held(path: &Path) -> io::Result<bool> {
-    let Ok(file) = open_lock_no_follow(path) else {
-        return Ok(true);
-    };
-    // Same grace as `lock_file`: a spawning child may briefly share the descriptor.
-    let deadline = Instant::now() + Duration::from_millis(250);
-    loop {
-        match file.try_lock() {
-            Ok(()) => return Ok(false),
-            Err(fs::TryLockError::WouldBlock) if Instant::now() < deadline => {
-                std::thread::sleep(Duration::from_millis(5));
-            }
-            Err(_) => return Ok(true),
-        }
-    }
 }
 
 #[cfg(test)]
@@ -714,6 +729,23 @@ mod tests {
         manifest["max_instances"] = 11.into();
         fs::write(&layout.manifest, serde_json::to_vec(&manifest).unwrap()).unwrap();
         admit_with(&layout, "C", Some(10), || Ok(Vec::new())).unwrap_err();
+    }
+
+    #[test]
+    fn limit_refusal_is_structured_for_the_control_api() {
+        let layout = layout();
+        let error = admit_with(&layout, "C", Some(2), || Ok(running(&["A", "B"]))).unwrap_err();
+        let message = error.to_string();
+        let error = crate::control::ControlError::from(error);
+        assert_eq!(error.kind, crate::control::ErrorKind::LimitReached);
+        assert_eq!(error.in_use.unwrap(), ["a", "b"]);
+        assert_eq!(error.limit, Some(2));
+        assert_eq!(error.message, message);
+        let back = io::Error::from(crate::control::ControlError::from(
+            admit_with(&layout, "C", Some(2), || Ok(running(&["A", "B"]))).unwrap_err(),
+        ));
+        assert_eq!(back.kind(), io::ErrorKind::WouldBlock);
+        assert_eq!(back.to_string(), message);
     }
 
     #[test]

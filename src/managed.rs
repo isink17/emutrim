@@ -6,6 +6,7 @@ use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 
 pub(crate) mod fleet;
+pub(crate) mod operation;
 pub(crate) mod reset;
 mod setup;
 
@@ -172,6 +173,25 @@ fn avd_lock_id(name: &str) -> String {
         .bytes()
         .map(|byte| format!("{byte:02x}"))
         .collect()
+}
+
+/// Whether another handle holds the lock at `path`. A lock that cannot be opened or probed
+/// counts as held (fail closed). Probing may briefly take a free lock.
+pub(crate) fn lock_held(path: &Path) -> bool {
+    let Ok(file) = open_lock_no_follow(path) else {
+        return true;
+    };
+    // Same grace as `lock_file`: a spawning child may briefly share the descriptor.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(250);
+    loop {
+        match file.try_lock() {
+            Ok(()) => return false,
+            Err(fs::TryLockError::WouldBlock) if std::time::Instant::now() < deadline => {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            Err(_) => return true,
+        }
+    }
 }
 
 fn lock_file(path: &Path, busy: &str) -> io::Result<fs::File> {
@@ -637,6 +657,43 @@ pub(crate) fn resolve_managed_avd(layout: &Layout, name: &str) -> io::Result<Cle
         })
 }
 
+/// AVD names the managed manifest lists; none when no managed environment exists.
+pub(crate) fn managed_avd_names(layout: &Layout) -> io::Result<Vec<String>> {
+    let manifest = match read_manifest(layout) {
+        Ok(manifest) => manifest,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(error),
+    };
+    Ok(manifest["avds"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(serde_json::Value::as_str)
+        .map(str::to_owned)
+        .collect())
+}
+
+/// `(pid, AVD names)` of managed Emulator processes; shared helpers are left out and an
+/// empty name list means the AVD could not be identified.
+pub(crate) fn managed_processes(layout: &Layout) -> io::Result<Vec<(u32, Vec<String>)>> {
+    let emulator_dir = layout.sdk.join("emulator");
+    Ok(
+        emulator_processes(&process_table(&emulator_dir)?, &emulator_dir)
+            .into_iter()
+            .filter_map(|(pid, command)| {
+                let avds = process_avds(&command)?;
+                Some((
+                    pid.parse().ok()?,
+                    avds.into_iter()
+                        .filter(|avd| !avd.is_empty())
+                        .map(str::to_owned)
+                        .collect(),
+                ))
+            })
+            .collect(),
+    )
+}
+
 fn read_manifest(layout: &Layout) -> io::Result<serde_json::Value> {
     validate_manifest_file(layout)?;
     let data = fs::read(&layout.manifest)?;
@@ -916,10 +973,11 @@ impl ClearPlan {
     }
 
     /// Per-AVD locks held across the running check and deletion so start and reset cannot race.
-    pub(crate) fn lock_targets(&self) -> io::Result<Vec<fs::File>> {
+    /// One recorded clear operation per target; each holds that AVD's lock.
+    pub(crate) fn begin_targets(&self) -> io::Result<Vec<operation::Guard>> {
         self.targets
             .iter()
-            .map(|target| lock_avd(&self.layout, &target.name))
+            .map(|target| operation::begin(&self.layout, &target.name, operation::Operation::Clear))
             .collect()
     }
 
@@ -1446,12 +1504,12 @@ mod tests {
         );
         let plan = plan_clear(&layout, Some("Alpha")).unwrap();
         assert_eq!(
-            plan.lock_targets().unwrap_err().kind(),
+            plan.begin_targets().err().unwrap().kind(),
             io::ErrorKind::WouldBlock
         );
         let beta = lock_avd(&layout, "Beta").unwrap();
         drop(held);
-        assert_eq!(plan.lock_targets().unwrap().len(), 1);
+        assert_eq!(plan.begin_targets().unwrap().len(), 1);
         drop(beta);
         fs::remove_dir_all(layout.root).unwrap();
     }
