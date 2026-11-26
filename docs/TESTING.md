@@ -72,6 +72,8 @@ Binary built from the ET-14 branch, dev root `.emutrim-dev`. `fleet --json` was 
 3. `restart EmuTrim_Mac_B --headless`: `stopping` (operation `stop`) while the process exited and the reservation was still `verified-active` (observed unknown), then `starting`, `booting`, `ready` on 5588 again.
 4. `restart Pixel_7` (external) was refused as read-only. B was stopped and A cleared; reservations 5588, 5590 and 5592 ended `RETIRED`.
 
+Restart as one locked operation (same host and AVD, after the restart fix): `restart EmuTrim_Mac_B --headless` from `ready` showed `restarting` (operation `restart`) through stop, start and boot, with every control unavailable. Concurrent `stop`, `start --managed` and `reset` (preview) of B during the restart were refused with the per-AVD busy error. The restart printed the same progress lines as before, ended `ready` on 5588, and recorded `restart succeeded`. `fleet --json` took 0.24 to 5.4 s per call (slowest while the old transport was going away; ADB and console reads are bounded by their socket timeouts).
+
 ADB-unavailable, interrupted and failed operations are covered by unit tests only.
 
 ## Outstanding before release

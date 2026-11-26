@@ -99,21 +99,23 @@ On macOS, `VERIFIED_ACTIVE` stores the verified console owner's PID and start ti
 
 ## Fleet status and control
 
-`control.rs` gathers one snapshot of independent evidence and derives each AVD's state from it:
+`control.rs` reads each evidence source once, one after another, and derives each AVD's state from them. The sources are not one atomic snapshot:
 
 - managed Emulator processes (by `-avd`/`@` name; shared helpers ignored),
 - ADB transports with the AVD name from the authenticated console and `sys.boot_completed`,
 - reservation records naming the AVD,
 - pending reset markers,
 - the per-AVD operation record,
-- the instance limit and its usage,
+- the instance limit and its usage (status never waits for an admission holding `fleet.lock`; the limit is then reported unavailable),
 - API level and RAM from the AVD config.
 
-Each instance reports `observed` (stopped, starting, booting, ready, unknown), the active operation, the last operation result, and a derived `lifecycle` (stopped, starting, booting, ready, stopping, resetting, failed, unknown). Missing or conflicting evidence is `unknown`, never `stopped`: process inspection failure, ADB unavailable while a process runs, a transport or a live reservation (`reserved` through `verified-active`) without a process, several transports for one AVD, an unidentified managed process, or an unreadable boot state. `failed` means the last operation failed or was interrupted and the instance is not stopped. Each instance lists start, stop, restart, reset and clear with availability and the reason when unavailable. External AVDs are observed through ADB only and every control is unavailable for them.
+Each instance reports `observed` (stopped, starting, booting, ready, unknown), the active operation, the last operation result, and a derived `lifecycle` (stopped, starting, booting, ready, stopping, restarting, resetting, failed, unknown). Missing or conflicting evidence is `unknown`, never `stopped`: process inspection failure, ADB unavailable while a process runs, a transport or a live reservation (`reserved` through `verified-active`) without a process, several transports for one AVD, an unidentified managed process, or an unreadable boot state. `failed` means the last operation failed or was interrupted and the instance is not stopped. Each instance lists start, stop, restart, reset and clear with availability and the reason when unavailable. External AVDs are observed through ADB only and every control is unavailable for them.
 
-Operation records: `start --managed`, `stop` of a managed AVD, `reset --yes` and `clear --yes` take the per-AVD lock through `managed/operation.rs`, which writes `<root>/avd-locks/<id>.operation.json` (operation, PID, start time, outcome) atomically before acting and records success or failure on completion. The lock decides: a record describes the active operation only while the lock is held; if the lock is held but the record is not `running` for that AVD, the operation is unknown; a released lock with a `running` record means the operation was interrupted. Records never authorize reservation reuse or prove an emulator stopped.
+Operation records: `start --managed`, `stop` of a managed AVD, `restart`, `reset --yes` and `clear --yes` take the per-AVD lock through `managed/operation.rs`, which writes `<root>/avd-locks/<id>.operation.json` (operation, PID, start time, outcome) atomically before acting and records success or failure on completion. `clear` takes every target's lock before writing any record, so a busy target leaves no record on the others. The lock decides: a record describes the active operation only while the lock is held; if the lock is held but the record is not `running` for that AVD, the operation is unknown; a released lock with a `running` record means the operation was interrupted. Records never authorize reservation reuse or prove an emulator stopped; control availability treats any held lock as busy whatever the record says. Known limit: between a new holder taking the lock and writing its record (milliseconds), an interrupted earlier `running` record can be shown as the active operation; availability is unaffected.
 
-Controls (`control::start`, `stop`, `restart`, `reset`, `configure_limit`) accept only manifest-listed managed AVDs, return typed results and `ControlError { kind, message }` (`limit-reached` carries the instances in use and the limit), and call the same functions as the CLI (`start_avd`, `stop_avd`, `reset_avd`, `fleet::configure`). No daemon or HTTP mutation endpoint exists.
+`restart` is one `restart` operation: it stops and starts under a single hold of the AVD lock, so no start, stop, reset or clear of that AVD runs in between. Its start goes through the same admission as any start; another AVD may take the freed capacity first, and restart then fails with `limit-reached` leaving the AVD stopped.
+
+Controls (`control::start`, `stop`, `restart`, `reset`, `clear`, `configure_limit`) accept only manifest-listed managed AVDs, return typed results and `ControlError { kind, message }` (`limit-reached` carries the instances in use and the limit), and call the same functions as the CLI (`start_avd`, `stop_avd`, `reset_avd`, `clear::execute`, `fleet::configure`). Progress (launch, transport and boot waits, reset steps) goes to a caller-supplied `lifecycle::Sink`; the CLI passes `print_progress`, so a dashboard can run controls without writing to stdout. No daemon or HTTP mutation endpoint exists.
 
 ## Slim and restore
 
