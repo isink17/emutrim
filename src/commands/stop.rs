@@ -147,7 +147,7 @@ fn adb_addr() -> SocketAddr {
 }
 
 #[derive(Debug, Eq, PartialEq)]
-enum StopOutcome {
+pub(crate) enum StopOutcome {
     Stopped { port: u16, name: String },
     AlreadyStopped { name: String },
 }
@@ -159,17 +159,34 @@ pub fn run(args: Vec<String>) -> io::Result<()> {
             "usage: stop <SERIAL|AVD>",
         ));
     }
-    let (expected, _lock) = managed_avd_lock(&args[0])?;
-    match stop_target(&args[0], expected.as_deref(), &SystemStopOps, STOP_TIMEOUT)? {
+    match stop_avd(&args[0])? {
         StopOutcome::Stopped { port, name } => println!("Stopped emulator-{port} ({name})."),
         StopOutcome::AlreadyStopped { name } => println!("{name} is already stopped."),
     }
     Ok(())
 }
 
+/// Stop shared by the CLI and the fleet control API. A managed target's stop holds its AVD
+/// lock and is recorded as that AVD's operation.
+pub(crate) fn stop_avd(target: &str) -> io::Result<StopOutcome> {
+    let (expected, operation) = managed_avd_operation(target)?;
+    let result = stop_target(target, expected.as_deref(), &SystemStopOps, STOP_TIMEOUT);
+    match operation {
+        Some(operation) => operation.finish(result),
+        None => result,
+    }
+}
+
+/// Stop of a managed AVD whose lock the caller already holds.
+pub(crate) fn stop_locked(name: &str) -> io::Result<StopOutcome> {
+    stop_target(name, None, &SystemStopOps, STOP_TIMEOUT)
+}
+
 /// Takes the per-AVD lock of a managed target so an external stop cannot race start, reset or
 /// clear of that AVD. For a serial it returns the AVD name the lock was chosen for.
-fn managed_avd_lock(target: &str) -> io::Result<(Option<String>, Option<std::fs::File>)> {
+fn managed_avd_operation(
+    target: &str,
+) -> io::Result<(Option<String>, Option<managed::operation::Guard>)> {
     let (name, expected) = match avd::console_port(target) {
         Some(port) => {
             if SystemStopOps.console_owner_pid(port)?.is_none() {
@@ -189,7 +206,14 @@ fn managed_avd_lock(target: &str) -> io::Result<(Option<String>, Option<std::fs:
     if managed::resolve_managed_avd(&layout, &name).is_err() {
         return Ok((expected, None));
     }
-    Ok((expected, Some(managed::lock_avd(&layout, &name)?)))
+    Ok((
+        expected,
+        Some(managed::operation::begin(
+            &layout,
+            &name,
+            managed::operation::Operation::Stop,
+        )?),
+    ))
 }
 
 pub(crate) fn stop_launched(serial: &str, expected_name: &str, launch_pid: u32) -> io::Result<()> {

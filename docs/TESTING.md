@@ -63,6 +63,19 @@ Binary built from `a311627`, dev root `.emutrim-dev`, shared managed SDK with `s
 
 Five- and ten-instance runs and Windows-native acceptance are not covered (ET-18, ET-21/ET-22).
 
+### Fleet status during lifecycle operations (macOS arm64, 2026-11-26)
+
+Binary built from the ET-14 branch, dev root `.emutrim-dev`. `fleet --json` was polled from a second process every 0.4 s.
+
+1. `start EmuTrim_Mac_B --managed --headless`: B went `starting` (process 84222, reservation 5588 `spawned-unverified`, operation `start`), then `booting` with `emulator-5588`, then `ready` with 5588 `verified-active` and last operation `start succeeded`.
+2. Disposable A was created; `reset EmuTrim_Mac_A --yes` showed `resetting` with operation `reset` throughout, while `observed` moved stopped, starting, booting (`emulator-5590`), starting, then unknown (process gone, 5590 still `verified-active`), and `pending_reset` was true during the wipe. Afterwards A was `stopped`, last operation `reset succeeded`.
+3. `restart EmuTrim_Mac_B --headless`: `stopping` (operation `stop`) while the process exited and the reservation was still `verified-active` (observed unknown), then `starting`, `booting`, `ready` on 5588 again.
+4. `restart Pixel_7` (external) was refused as read-only. B was stopped and A cleared; reservations 5588, 5590 and 5592 ended `RETIRED`.
+
+Restart as one locked operation (same host and AVD, after the restart fix): `restart EmuTrim_Mac_B --headless` from `ready` showed `restarting` (operation `restart`) through stop, start and boot, with every control unavailable. Concurrent `stop`, `start --managed` and `reset` (preview) of B during the restart were refused with the per-AVD busy error. The restart printed the same progress lines as before, ended `ready` on 5588, and recorded `restart succeeded`. `fleet --json` took 0.24 to 5.4 s per call (slowest while the old transport was going away; ADB and console reads are bounded by their socket timeouts).
+
+ADB-unavailable, interrupted and failed operations are covered by unit tests only.
+
 ## Outstanding before release
 
 - Release CI across Windows, macOS and Linux.

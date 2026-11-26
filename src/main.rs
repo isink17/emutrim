@@ -2,6 +2,7 @@ mod adb;
 mod avd;
 mod cli;
 mod commands;
+mod control;
 mod lifecycle;
 mod managed;
 mod output;
@@ -90,6 +91,8 @@ fn run() -> io::Result<()> {
             "usage: dashboard",
         )),
         "managed" => managed::run(args),
+        "fleet" => control::run(args),
+        "restart" => control::run_restart(args),
         "start" => start(args),
         "reset" => commands::reset::run(args),
         "status" => {
@@ -338,24 +341,65 @@ fn start(args: Vec<String>) -> io::Result<()> {
     let managed = args.iter().any(|arg| arg == "--managed");
     let args: Vec<String> = args.into_iter().filter(|arg| arg != "--managed").collect();
     let options = start_args(args)?;
+    let report = start_avd(&options, managed, &lifecycle::print_progress)?;
+    match report.slim {
+        Some(SlimResult::AlreadyApplied) => println!("already slimmed; no guest changes needed"),
+        Some(SlimResult::Slimmed(count)) => println!("slimmed {count} package(s)"),
+        None => println!("guest was not modified"),
+    }
+    if options.timings {
+        let mut timing = report.timing;
+        timing.ready = Some(Instant::now());
+        println!("startup timing: {}", timing.format());
+    }
+    Ok(())
+}
+
+pub(crate) struct StartReport {
+    pub serial: String,
+    pub port: u16,
+    pub slim: Option<SlimResult>,
+    timing: StartupTiming,
+}
+
+/// Start shared by the CLI and the fleet control API.
+pub(crate) fn start_avd(
+    options: &StartArgs,
+    managed: bool,
+    progress: lifecycle::Sink<'_>,
+) -> io::Result<StartReport> {
     let layout = managed::Layout::resolve()?;
     // Held until the launch is verified; afterwards the running process blocks reset and clear.
-    let avd_lock = managed
-        .then(|| managed::lock_avd(&layout, &options.name))
-        .transpose()?;
-    managed::reset::refuse_named(&layout, &options.name)?;
-    if managed {
-        managed::resolve_managed_avd(&layout, &options.name)?;
+    let launch = if managed {
+        managed::operation::begin(&layout, &options.name, managed::operation::Operation::Start)?
+            .finish(launch_locked(&layout, options, true, progress))?
     } else {
-        managed::fleet::refuse_unmanaged_start(&layout, &options.name)?;
+        launch_locked(&layout, options, false, progress)?
+    };
+    finish_start(options, launch)
+}
+
+/// Admission and verified launch; a managed caller already holds the AVD's lock.
+pub(crate) fn launch_locked(
+    layout: &managed::Layout,
+    options: &StartArgs,
+    managed: bool,
+    progress: lifecycle::Sink<'_>,
+) -> io::Result<lifecycle::VerifiedEmulator> {
+    managed::reset::refuse_named(layout, &options.name)?;
+    if managed {
+        managed::resolve_managed_avd(layout, &options.name)?;
+    } else {
+        managed::fleet::refuse_unmanaged_start(layout, &options.name)?;
     }
-    let launch_slot = managed
-        .then(|| managed::fleet::admit(&layout, &options.name))
+    let _launch_slot = managed
+        .then(|| managed::fleet::admit(layout, &options.name))
         .transpose()?;
-    let launch = lifecycle::launch_and_wait(
+    lifecycle::launch_and_wait(
         &options.name,
         options.ram,
         lifecycle::LaunchOptions {
+            progress,
             snapshot: if options.cold_boot {
                 avd::SnapshotMode::ColdBoot
             } else {
@@ -366,35 +410,27 @@ fn start(args: Vec<String>) -> io::Result<()> {
             verify_process: !options.no_slim,
             timings: options.timings,
             reservation_port: options.reservation_port,
-            reservation_sha256: options.reservation_sha256,
+            reservation_sha256: options.reservation_sha256.clone(),
         },
-    )?;
-    drop(launch_slot);
-    drop(avd_lock);
-    let serial = launch.serial;
-    let result = if options.no_slim {
-        Ok(())
+    )
+}
+
+/// Guest slimming after a verified launch; runs outside the AVD lock.
+pub(crate) fn finish_start(
+    options: &StartArgs,
+    launch: lifecycle::VerifiedEmulator,
+) -> io::Result<StartReport> {
+    let slim = if options.no_slim {
+        None
     } else {
-        match slim_after_boot(default_adb_addr(), &serial)? {
-            SlimResult::AlreadyApplied => {
-                println!("already slimmed; no guest changes needed");
-                Ok(())
-            }
-            SlimResult::Slimmed(count) => {
-                println!("slimmed {count} package(s)");
-                Ok(())
-            }
-        }
+        Some(slim_after_boot(default_adb_addr(), &launch.serial)?)
     };
-    if options.no_slim && result.is_ok() {
-        println!("guest was not modified");
-    }
-    if result.is_ok() && options.timings {
-        let mut timing = launch.timing;
-        timing.ready = Some(Instant::now());
-        println!("startup timing: {}", timing.format());
-    }
-    result
+    Ok(StartReport {
+        serial: launch.serial,
+        port: launch.port,
+        slim,
+        timing: launch.timing,
+    })
 }
 
 #[derive(Debug, Default)]
@@ -447,7 +483,7 @@ impl StartupTiming {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum SlimResult {
+pub(crate) enum SlimResult {
     AlreadyApplied,
     Slimmed(usize),
 }
@@ -459,15 +495,16 @@ fn slim_after_boot(addr: SocketAddr, serial: &str) -> io::Result<SlimResult> {
     }
 }
 
-struct StartArgs {
-    name: String,
-    ram: Option<u32>,
-    reservation_port: Option<u16>,
-    reservation_sha256: Option<String>,
-    no_slim: bool,
-    timings: bool,
-    cold_boot: bool,
-    headless: bool,
+#[derive(Clone, Debug, Default)]
+pub(crate) struct StartArgs {
+    pub name: String,
+    pub ram: Option<u32>,
+    pub reservation_port: Option<u16>,
+    pub reservation_sha256: Option<String>,
+    pub no_slim: bool,
+    pub timings: bool,
+    pub cold_boot: bool,
+    pub headless: bool,
 }
 
 fn start_args(args: Vec<String>) -> io::Result<StartArgs> {

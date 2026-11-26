@@ -30,7 +30,40 @@ pub(crate) struct VerifiedEmulator {
     pub timing: crate::StartupTiming,
 }
 
-pub(crate) struct LaunchOptions {
+/// Lifecycle progress for whoever drives the launch: the CLI prints it, other callers may
+/// ignore it.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum Progress<'a> {
+    Launched { avd: &'a str, serial: &'a str },
+    WaitingForTransport,
+    WaitingForBoot,
+    ResetPlan { avd: &'a str },
+    RetryingPendingReset { avd: &'a str },
+    ResetComplete { avd: &'a str },
+}
+
+pub(crate) type Sink<'s> = &'s dyn Fn(Progress<'_>);
+
+/// The CLI's progress output.
+pub(crate) fn print_progress(event: Progress<'_>) {
+    match event {
+        Progress::Launched { avd, serial } => println!("started {avd} as {serial}"),
+        Progress::WaitingForTransport => println!("waiting for ADB transport..."),
+        Progress::WaitingForBoot => println!("waiting for Android boot..."),
+        Progress::ResetPlan { avd } => {
+            println!("Reset plan for managed AVD {avd:?}:");
+            println!("  preserve AVD definition, managed SDK/system image, and SD-card image");
+            println!("  launch with -wipe-data -no-snapshot-load");
+            println!("  wait for verified boot; prove EmuTrim guest state is absent");
+            println!("  stop exact emulator and leave AVD stopped");
+        }
+        Progress::RetryingPendingReset { avd } => println!("retrying pending reset for {avd}"),
+        Progress::ResetComplete { avd } => println!("reset complete; {avd} is stopped"),
+    }
+}
+
+pub(crate) struct LaunchOptions<'s> {
+    pub progress: Sink<'s>,
     pub snapshot: avd::SnapshotMode,
     pub headless: bool,
     pub managed: bool,
@@ -46,6 +79,7 @@ pub(crate) fn launch_and_wait(
     options: LaunchOptions,
 ) -> io::Result<VerifiedEmulator> {
     let LaunchOptions {
+        progress,
         snapshot,
         headless,
         managed,
@@ -86,6 +120,7 @@ pub(crate) fn launch_and_wait(
             name,
             &config_path,
             timings,
+            progress,
             reservation_port,
             reservation_sha256.as_deref(),
         )
@@ -123,6 +158,7 @@ pub(crate) fn launch_and_wait(
                         }
                     },
                     timings,
+                    progress,
                 )
             },
         )
@@ -135,6 +171,7 @@ fn run_reserved_launch(
     name: &str,
     config_path: &std::path::Path,
     timings: bool,
+    progress: Sink<'_>,
     requested_port: Option<u16>,
     expected_record_sha256: Option<&str>,
 ) -> io::Result<VerifiedEmulator> {
@@ -216,7 +253,7 @@ fn run_reserved_launch(
                 &mut reservation,
                 &job,
                 || command.spawn_in_job(&job, timings),
-                |child| wait_for_job_launch(child, name, serial, port, &job, timings),
+                |child| wait_for_job_launch(child, name, serial, port, &job, timings, progress),
             );
         }
         #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
@@ -232,6 +269,7 @@ fn run_reserved_launch(
                     true,
                     platform::belongs_to_launch,
                     timings,
+                    progress,
                 )?;
                 let owner = platform::launch_console_owner(port, verified.launch_pid)?;
                 let owner = crate::reservation_schema::MacosProcessIdentity {
@@ -638,6 +676,7 @@ fn cleanup_owned_launch(launch: &mut impl OwnedLaunch) -> io::Result<()> {
     all(target_os = "macos", target_arch = "aarch64"),
     not(any(windows, all(target_os = "macos", target_arch = "aarch64")))
 ))]
+#[allow(clippy::too_many_arguments)]
 fn wait_for_launch<P: LaunchProcess>(
     child: &mut P,
     name: &str,
@@ -646,6 +685,7 @@ fn wait_for_launch<P: LaunchProcess>(
     verify_process: bool,
     owns_process: impl Fn(u32, u32) -> io::Result<bool>,
     timings: bool,
+    progress: Sink<'_>,
 ) -> io::Result<VerifiedEmulator> {
     let launch_pid = child.id();
     let mut timing = crate::StartupTiming {
@@ -653,8 +693,11 @@ fn wait_for_launch<P: LaunchProcess>(
         launched: Some(Instant::now()),
         ..crate::StartupTiming::default()
     };
-    println!("started {name} as {serial}");
-    println!("waiting for ADB transport...");
+    progress(Progress::Launched {
+        avd: name,
+        serial: &serial,
+    });
+    progress(Progress::WaitingForTransport);
     let deadline = Instant::now() + Duration::from_secs(120);
     let ready = crate::wait_for_transport_with(
         &serial,
@@ -711,7 +754,7 @@ fn wait_for_launch<P: LaunchProcess>(
         ));
     }
 
-    println!("waiting for Android boot...");
+    progress(Progress::WaitingForBoot);
     let deadline = Instant::now() + Duration::from_secs(120);
     let boot = crate::wait_for_boot_until(
         &serial,
@@ -763,6 +806,7 @@ fn wait_for_job_launch(
     port: u16,
     job: &platform::PersistentJob,
     timings: bool,
+    progress: Sink<'_>,
 ) -> io::Result<VerifiedEmulator> {
     let launch_pid = child.id();
     let mut timing = crate::StartupTiming {
@@ -770,8 +814,11 @@ fn wait_for_job_launch(
         launched: Some(Instant::now()),
         ..crate::StartupTiming::default()
     };
-    println!("started {name} as {serial}");
-    println!("waiting for ADB transport...");
+    progress(Progress::Launched {
+        avd: name,
+        serial: &serial,
+    });
+    progress(Progress::WaitingForTransport);
     let deadline = Instant::now() + Duration::from_secs(120);
     let ready = wait_for_job_transport_with(
         &serial,
@@ -839,7 +886,7 @@ fn wait_for_job_launch(
         ));
     }
 
-    println!("waiting for Android boot...");
+    progress(Progress::WaitingForBoot);
     let deadline = Instant::now() + Duration::from_secs(120);
     let boot = wait_for_job_boot_with(
         &serial,
