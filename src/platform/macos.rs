@@ -187,6 +187,7 @@ const SZOMB: i8 = 5;
 struct KinfoProc([u8; KINFO_PROC_SIZE]);
 
 extern "C" {
+    fn getuid() -> u32;
     fn sysctl(
         name: *mut i32,
         namelen: u32,
@@ -249,7 +250,7 @@ fn kinfo_comm(info: &[u8]) -> &[u8] {
 }
 
 /// kinfo_proc offsets (macOS SDK, arm64): p_starttime 0 (i64 sec, i32 usec at 8), p_stat 36,
-/// p_pid 40, p_comm 243, e_ppid 560.
+/// p_pid 40, p_comm 243, e_pcred.p_ruid 392, e_ppid 560.
 fn parse_kinfo(info: &[u8], len: usize, pid: i32) -> io::Result<NativeStatus> {
     if len == 0 {
         return Ok(NativeStatus::Absent);
@@ -516,15 +517,27 @@ fn processes_named(name: &[u8]) -> io::Result<Vec<u32>> {
                 "unexpected process table size",
             ));
         }
-        return Ok(table[..len / KINFO_PROC_SIZE]
-            .iter()
-            .filter(|info| kinfo_comm(&info.0) == name && info.0[36] as i8 != SZOMB)
-            .map(|info| i32::from_ne_bytes(info.0[40..44].try_into().unwrap()))
-            .filter(|pid| *pid > 0)
-            .map(|pid| pid as u32)
-            .collect());
+        // SAFETY: getuid has no preconditions.
+        let uid = unsafe { getuid() };
+        return Ok(select_named(&table[..len / KINFO_PROC_SIZE], name, uid));
     }
     Err(io::Error::other("process table kept growing"))
+}
+
+/// Live processes of `uid` named `name`. Shutdown helpers run as the stopping user; another
+/// user's process, whose arguments cannot be read, is never counted as one.
+fn select_named(table: &[KinfoProc], name: &[u8], uid: u32) -> Vec<u32> {
+    table
+        .iter()
+        .filter(|info| {
+            kinfo_comm(&info.0) == name
+                && info.0[36] as i8 != SZOMB
+                && u32::from_ne_bytes(info.0[392..396].try_into().unwrap()) == uid
+        })
+        .map(|info| i32::from_ne_bytes(info.0[40..44].try_into().unwrap()))
+        .filter(|pid| *pid > 0)
+        .map(|pid| pid as u32)
+        .collect()
 }
 
 /// Arguments from `KERN_PROCARGS2`.
@@ -873,6 +886,27 @@ mod tests {
             "77"
         ));
         assert!(!is_shutdown_helper(&[], "77"));
+    }
+
+    #[test]
+    fn helper_candidates_are_live_processes_of_the_current_user() {
+        let entry = |pid: i32, comm: &[u8], stat: i8, uid: u32| {
+            let mut info = KinfoProc([0; KINFO_PROC_SIZE]);
+            info.0[40..44].copy_from_slice(&pid.to_ne_bytes());
+            info.0[243..243 + comm.len()].copy_from_slice(comm);
+            info.0[36] = stat as u8;
+            info.0[392..396].copy_from_slice(&uid.to_ne_bytes());
+            info
+        };
+        let table = [
+            entry(10, b"emulator", 2, 501),
+            entry(11, b"emulator", 2, 502),
+            entry(12, b"emulator", SZOMB, 501),
+            entry(13, b"emulator-x", 2, 501),
+            entry(14, b"qemu-system", 2, 501),
+            entry(0, b"emulator", 2, 501),
+        ];
+        assert_eq!(select_named(&table, b"emulator", 501), [10]);
     }
 
     #[test]
