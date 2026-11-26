@@ -106,7 +106,8 @@ On macOS, `VERIFIED_ACTIVE` stores the verified console owner's PID and start ti
 - reservation records naming the AVD,
 - pending reset markers,
 - the per-AVD operation record,
-- the instance limit and its usage.
+- the instance limit and its usage,
+- API level and RAM from the AVD config.
 
 Each instance reports `observed` (stopped, starting, booting, ready, unknown), the active operation, the last operation result, and a derived `lifecycle` (stopped, starting, booting, ready, stopping, resetting, failed, unknown). Missing or conflicting evidence is `unknown`, never `stopped`: process inspection failure, ADB unavailable while a process runs, a transport or a live reservation (`reserved` through `verified-active`) without a process, several transports for one AVD, an unidentified managed process, or an unreadable boot state. `failed` means the last operation failed or was interrupted and the instance is not stopped. Each instance lists start, stop, restart, reset and clear with availability and the reason when unavailable. External AVDs are observed through ADB only and every control is unavailable for them.
 

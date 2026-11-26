@@ -18,6 +18,13 @@ fn evidence() -> Evidence {
             in_use: 0,
             active: Vec::new(),
         }),
+        metadata: BTreeMap::from([(
+            ("managed", "A".to_owned()),
+            crate::avd::InventoryMetadata {
+                api: Some("37.0".into()),
+                ram_mb: Some(4096),
+            },
+        )]),
     }
 }
 
@@ -510,6 +517,9 @@ fn status_json_uses_stable_lowercase_names() {
     assert_eq!(json["schema_version"], 1);
     assert_eq!(json["instances"][0]["avd"], "A");
     assert_eq!(json["instances"][0]["lifecycle"], "ready");
+    assert_eq!(json["instances"][0]["api"], "37.0");
+    assert_eq!(json["instances"][0]["ram_mb"], 4096);
+    assert_eq!(json["instances"][1]["api"], serde_json::Value::Null);
     assert_eq!(json["instances"][0]["operations"][1]["operation"], "stop");
     assert_eq!(json["instances"][1]["lifecycle"], "resetting");
     assert_eq!(json["instances"][1]["active_operation"]["kind"], "recorded");

@@ -65,6 +65,8 @@ pub(crate) struct ReservationView {
 pub(crate) struct Instance {
     pub avd: String,
     pub ownership: &'static str,
+    pub api: Option<String>,
+    pub ram_mb: Option<u32>,
     pub observed: Observed,
     pub lifecycle: Lifecycle,
     /// Why `observed` or `lifecycle` is not simply what the evidence suggests.
@@ -123,6 +125,8 @@ pub(crate) struct Evidence {
     pub pending_resets: Result<Vec<String>, String>,
     pub operations: BTreeMap<String, operation::View>,
     pub limit: Result<LimitStatus, String>,
+    /// AVD config metadata keyed by `(ownership, name)`; absent when unreadable.
+    pub metadata: BTreeMap<(&'static str, String), crate::avd::InventoryMetadata>,
 }
 
 fn adb_addr() -> SocketAddr {
@@ -132,13 +136,27 @@ fn adb_addr() -> SocketAddr {
 /// Reads host state without changing it.
 pub(crate) fn gather(layout: &Layout) -> Evidence {
     let managed = managed::managed_avd_names(layout).map_err(|error| error.to_string());
-    let external = crate::avd::avd_base()
-        .ok()
-        .filter(|base| {
-            base.canonicalize().ok() != layout.avd.canonicalize().ok() || !layout.avd.exists()
-        })
-        .and_then(|base| crate::avd::list_mode_at(&base, false).ok())
+    let external_base = crate::avd::avd_base().ok().filter(|base| {
+        base.canonicalize().ok() != layout.avd.canonicalize().ok() || !layout.avd.exists()
+    });
+    let external = external_base
+        .as_ref()
+        .and_then(|base| crate::avd::list_mode_at(base, false).ok())
         .unwrap_or_default();
+    let mut metadata = BTreeMap::new();
+    for name in managed.iter().flatten() {
+        if let Ok(found) = crate::avd::inventory_metadata_at(&layout.avd, name, true) {
+            metadata.insert(("managed", name.clone()), found);
+        }
+    }
+    for name in &external {
+        if let Some(found) = external_base
+            .as_ref()
+            .and_then(|base| crate::avd::inventory_metadata_at(base, name, false).ok())
+        {
+            metadata.insert(("external", name.clone()), found);
+        }
+    }
     let operations = managed
         .iter()
         .flatten()
@@ -165,6 +183,7 @@ pub(crate) fn gather(layout: &Layout) -> Evidence {
         pending_resets: managed::reset::pending_names(layout).map_err(|error| error.to_string()),
         operations,
         limit,
+        metadata,
     }
 }
 
@@ -369,9 +388,12 @@ fn derive_managed(name: &str, evidence: &Evidence) -> Instance {
     let lifecycle = lifecycle(observed, &view, &mut reasons);
     let limit = evidence.limit.as_ref().ok();
     let operations = availability(name, observed, &view, pending_reset, limit, &evidence.limit);
+    let metadata = evidence.metadata.get(&("managed", name.to_owned()));
     Instance {
         avd: name.to_owned(),
         ownership: "managed",
+        api: metadata.and_then(|metadata| metadata.api.clone()),
+        ram_mb: metadata.and_then(|metadata| metadata.ram_mb),
         observed,
         lifecycle,
         reasons,
@@ -518,9 +540,12 @@ fn derive_external(name: &str, managed: &[String], evidence: &Evidence) -> Insta
     };
     let target = (targets.len() == 1 && !shared).then(|| targets[0]);
     let read_only = Some("external AVDs are read-only".to_owned());
+    let metadata = evidence.metadata.get(&("external", name.to_owned()));
     Instance {
         avd: name.to_owned(),
         ownership: "external",
+        api: metadata.and_then(|metadata| metadata.api.clone()),
+        ram_mb: metadata.and_then(|metadata| metadata.ram_mb),
         observed,
         lifecycle: from_observed(observed),
         reasons,
