@@ -33,7 +33,7 @@ pub(crate) struct Snapshot {
 }
 
 type Shared = Arc<Mutex<Option<Arc<Snapshot>>>>;
-type ProcessListing = (u32, Vec<String>, String);
+type ProcessListing = (u32, Vec<String>, Option<String>);
 
 pub(crate) fn run() -> io::Result<()> {
     let listener = listener(PORT)?;
@@ -89,11 +89,17 @@ fn collect(sampler: &mut Sampler) -> Snapshot {
         let pids = claimed.keys().copied().collect();
         let sampled = sampler.sample(&pids, Instant::now(), crate::platform::process_sample);
         let after = managed::managed_processes(layout)
-            .and_then(|listing| {
+            .map(|listing| {
                 listing
                     .into_iter()
                     .map(|(pid, avds)| {
-                        crate::platform::process_sample(pid).map(|sample| (pid, avds, sample.start))
+                        (
+                            pid,
+                            avds,
+                            crate::platform::process_sample(pid)
+                                .ok()
+                                .map(|sample| sample.start),
+                        )
                     })
                     .collect()
             })
@@ -147,10 +153,11 @@ fn verify_attribution(
                     let start = listing
                         .iter()
                         .find(|(listed, _, _)| *listed == pid)
-                        .map(|(_, _, start)| start.as_str());
+                        .and_then(|(_, _, start)| start.as_deref());
                     match now {
                         Some(avds)
                             if claimed.get(&pid).is_some_and(|c| c.is_subset(&avds))
+                                && sampled_start.is_some()
                                 && sampled_start.as_deref() == start =>
                         {
                             None
@@ -504,6 +511,7 @@ fn page(title_suffix: &str, body: &str) -> String {
 const LIVE_SCRIPT: &str = r#"
 (() => {
   const interval = 3000;
+  const esc = (value) => String(value ?? '').replace(/[&<>\"']/g, (char) => ({'&':'&amp;','<':'&lt;','>':'&gt;','\"':'&quot;',"'":'&#39;'}[char]));
   const card = (name) => document.querySelector(`[data-card="${name}"] .value`);
   const setCard = (name, value) => { const node = card(name); if (node) node.textContent = value; };
   const ago = (seconds) => seconds < 60 ? `${seconds}s ago` : `${Math.floor(seconds / 60)}m ago`;
@@ -516,6 +524,15 @@ const LIVE_SCRIPT: &str = r#"
     const usage = data.fleet_usage || {};
     setCard('Fleet CPU', usage.cpu_percent == null ? 'unavailable' : `${usage.cpu_percent.toFixed(1)}%`);
     setCard('Host memory', usage.resident_bytes == null ? 'unavailable' : `${Math.round(usage.resident_bytes / 1048576)} MiB`);
+    const rows = document.querySelector('[data-live-rows]');
+    if (rows && data.fleet) rows.innerHTML = data.fleet.instances.map((instance) => {
+      const own = instance.ownership === 'managed';
+      const item = (data.instance_usage || []).find((candidate) => candidate.avd === instance.avd);
+      const value = item && item.usage ? item.usage : {};
+      const cpu = !own ? 'not measured' : value.cpu_percent == null ? 'unavailable' : `${value.cpu_percent.toFixed(1)}%`;
+      const memory = !own ? 'not measured' : value.resident_bytes == null ? 'unavailable' : `${Math.round(value.resident_bytes / 1048576)} MiB`;
+      return `<tr class="${own ? '' : 'external'}"><td><div class="avd">${esc(instance.avd)}</div><div class="tags"><span class="pill ${own ? 'neutral' : 'ext'}">${own ? 'managed' : 'external · read-only'}</span><span class="muted small">API ${esc(instance.api || '?')}</span></div></td><td>${esc(instance.serial || '—')}</td><td><span class="pill">${esc(instance.lifecycle)}</span></td><td class="muted">${esc(instance.last_operation ? 'last operation' : '—')}</td><td class="num">${cpu}</td><td class="num">${memory}</td><td class="num">${instance.ram_mb == null ? '—' : `${instance.ram_mb} MB`}</td></tr>`;
+    }).join('');
     const meta = document.querySelector('[data-live-meta]');
     if (meta) meta.textContent = `Observed ${new Date(data.collected_unix * 1000).toISOString().slice(11, 19)} UTC (${ago(Math.floor(data.age_ms / 1000))}) · collection ${data.collection_ms} ms`;
     const error = document.querySelector('[data-live-error]');
@@ -649,7 +666,7 @@ fn render(snapshot: Option<&Snapshot>, now: Instant, now_unix: u64) -> String {
     let table = if rows.is_empty() {
         "<div class=\"empty\">No managed or external AVDs found.</div>".to_owned()
     } else {
-        format!("<div class=\"scroll\"><table><thead><tr><th>AVD</th><th>Target</th><th>Lifecycle</th><th>Operation</th><th class=\"num\">CPU</th><th class=\"num\">Host memory</th><th class=\"num\">Guest RAM</th></tr></thead><tbody>{rows}</tbody></table></div>")
+        format!("<div class=\"scroll\"><table><thead><tr><th>AVD</th><th>Target</th><th>Lifecycle</th><th>Operation</th><th class=\"num\">CPU</th><th class=\"num\">Host memory</th><th class=\"num\">Guest RAM</th></tr></thead><tbody data-live-rows>{rows}</tbody></table></div>")
     };
     page(
         "",
