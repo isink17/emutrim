@@ -31,7 +31,8 @@ flowchart LR
 | Slim | `slim/mod.rs`, `profile.rs`, `state.rs` | Guest profile plan, apply, restore, state codec. |
 | Managed | `managed.rs`, `managed/setup.rs`, `managed/reset.rs`, `managed/fleet.rs`, `managed/operation.rs` | Isolated SDK/AVD under `EMUTRIM_HOME`, setup, `clear`, `clean`, reset-pending markers, instance limit, per-AVD operation records. |
 | Fleet control | `control.rs` | ET-14 fleet status model and typed start/stop/restart/reset/limit API used by the CLI; `fleet [--json]`, `restart`. |
-| Inventory | `commands/devices.rs`, `commands/status.rs` | Read-only device, AVD, reservation and evidence inventory; `dashboard` serves it on `127.0.0.1:8765`. |
+| Inventory | `commands/devices.rs`, `commands/status.rs` | Read-only device, AVD, reservation and evidence inventory; the dashboard serves targets, reservations and test-lab assets at `/inventory`. |
+| Dashboard | `dashboard.rs`, `metrics.rs` | Read-only fleet page and JSON on `127.0.0.1:8765` over `control` status, with per-instance host CPU and resident memory. |
 
 ## Filesystem locations
 
@@ -116,6 +117,20 @@ Operation records: `start --managed`, `stop` of a managed AVD, `restart`, `reset
 `restart` is one `restart` operation: it stops and starts under a single hold of the AVD lock, so no start, stop, reset or clear of that AVD runs in between. Its start goes through the same admission as any start; another AVD may take the freed capacity first, and restart then fails with `limit-reached` leaving the AVD stopped.
 
 Controls (`control::start`, `stop`, `restart`, `reset`, `clear`, `configure_limit`) accept only manifest-listed managed AVDs, return typed results and `ControlError { kind, message }` (`limit-reached` carries the instances in use and the limit), and call the same functions as the CLI (`start_avd`, `stop_avd`, `reset_avd`, `clear::execute`, `fleet::configure`). Progress (launch, transport and boot waits, reset steps) goes to a caller-supplied `lifecycle::Sink`; the CLI passes `print_progress`, so a dashboard can run controls without writing to stdout. No daemon or HTTP mutation endpoint exists.
+
+## Dashboard
+
+`emutrim dashboard` binds `127.0.0.1:8765` only and answers `GET` with a loopback `Host` header: `/` (fleet page), `/api/fleet` (JSON) and `/inventory` (connected targets, reservations and test-lab assets from `devices`). It has no controls and no scripts; the page refreshes itself every 3 s under a `default-src 'none'` CSP, and every displayed value is HTML-escaped.
+
+A collector thread runs `control::gather` and `control::derive` every 2 s, samples the managed Emulator PIDs from that status and stores one snapshot. Requests render the latest snapshot and never wait for ADB, process inspection or a sampling interval; a snapshot older than 10 s is flagged stale.
+
+Metrics (`metrics.rs`, `platform::process_sample`):
+
+- CPU is the change in user plus system CPU time between two readings of the same process over the wall time between them, in percent of one logical core (a process using two cores reads 200%). The first reading of a process, a reading less than 0.2 s after the previous one, and CPU time going backwards give no value.
+- Memory is host resident memory: macOS `proc_pidinfo(PROC_PIDTASKINFO)` resident size, Windows working set. Configured guest RAM is shown separately.
+- Identity: each reading carries the process start time (macOS `kinfo_proc` start, re-read after the task info; Windows creation time). A changed start time for the same PID never yields a CPU value. A reading is attributed to an instance only if a managed process listing taken after the reading still names that PID with the same AVD; otherwise it is reported unavailable.
+- Instance and fleet totals sum each distinct PID once and are unavailable, never a partial sum, when any counted process lacks a value. A stopped instance shows no value rather than zero. Processes without an `-avd` argument (for example `netsimd`, `crashpad_handler`) are not attributed, and external AVDs are not measured.
+- macOS CPU times from `proc_pidinfo` are Mach absolute time units and are converted with `mach_timebase_info`. Other platforms report metrics unavailable.
 
 ## Slim and restore
 
