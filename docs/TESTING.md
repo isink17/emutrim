@@ -107,6 +107,23 @@ Release build of `feature/et15-fleet-dashboard`, dev root `.emutrim-dev`, manage
 
 Screenshots of these runs were taken in light and dark themes at 1440 px and 500 px; they are not committed.
 
+### ET-15 two-managed-instance closure (macOS arm64, 2026-11-27)
+
+The final live dashboard acceptance used the existing managed AVDs `EmuTrim_Mac_B` and
+`EmuTrim_Mac_C` with the shared managed SDK. Both reached `ready` concurrently and were
+observed with authenticated transports and native Emulator process identities (`emulator-5596`
+and `emulator-5598`). A restart of C while B stayed ready produced the transition view
+(`emulator-5600`, `booting`/`observed ready`). The captured evidence is retained locally at:
+
+- `.emutrim-dev/evidence/et15-design-polish/dashboard-live-two-managed.png`
+- `.emutrim-dev/evidence/et15-design-polish/dashboard-transition-c-booting.png`
+
+The first attempts were run as short-lived agent command sessions. Those sessions reaped the
+successful emulator children after the start commands exited, leaving their reservation records
+unavailable for automatic reuse. Re-running under a held parent session kept both processes alive;
+the orphaned pairs were recorded under ET-42 and were not edited or recovered. Final cleanup used
+exact serial ownership-aware stops.
+
 ## Outstanding before release
 
 - Release CI across Windows, macOS and Linux.

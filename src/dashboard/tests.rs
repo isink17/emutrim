@@ -149,8 +149,8 @@ fn attribution_is_kept_only_when_the_later_listing_still_names_the_avd() {
         .map(|pid| (pid, BTreeSet::from(["emutrim_mac_b".to_owned()])))
         .collect();
     let after = Ok(vec![
-        (1, vec!["EmuTrim_Mac_B".to_owned()]),
-        (2, vec!["Other".to_owned()]),
+        (1, vec!["EmuTrim_Mac_B".to_owned()], "start".to_owned()),
+        (2, vec!["Other".to_owned()], "start".to_owned()),
     ]);
     let verified = verify_attribution(sampled.clone(), &claimed, &after);
     assert_eq!(verified[&1].cpu_percent, Some(1.0));
@@ -176,6 +176,40 @@ fn attribution_is_kept_only_when_the_later_listing_still_names_the_avd() {
         .as_deref()
         .unwrap()
         .contains("ps failed"));
+}
+
+#[test]
+fn attribution_rejects_pid_reuse_even_when_the_avd_is_the_same() {
+    let (_, metric) = metric(1, Some(1.0), Some(MIB));
+    let sampled = BTreeMap::from([(1, (Some("old".into()), metric))]);
+    let claimed = BTreeMap::from([(1, BTreeSet::from(["emutrim_mac_b".into()]))]);
+    let after = Ok(vec![(1, vec!["EmuTrim_Mac_B".into()], "new".into())]);
+
+    let verified = verify_attribution(sampled, &claimed, &after);
+    assert_eq!(verified[&1].cpu_percent, None);
+    assert_eq!(verified[&1].resident_bytes, None);
+    assert!(verified[&1]
+        .unavailable
+        .as_deref()
+        .unwrap()
+        .contains("identity changed"));
+}
+
+#[test]
+fn attribution_rejects_missing_post_sample_identity() {
+    let (_, metric) = metric(1, Some(1.0), Some(MIB));
+    let sampled = BTreeMap::from([(1, (Some("old".into()), metric))]);
+    let claimed = BTreeMap::from([(1, BTreeSet::from(["emutrim_mac_b".into()]))]);
+    let after: Result<Vec<ProcessListing>, _> = Err("identity read failed".into());
+
+    let verified = verify_attribution(sampled, &claimed, &after);
+    assert_eq!(verified[&1].cpu_percent, None);
+    assert_eq!(verified[&1].resident_bytes, None);
+    assert!(verified[&1]
+        .unavailable
+        .as_deref()
+        .unwrap()
+        .contains("identity read failed"));
 }
 
 #[test]

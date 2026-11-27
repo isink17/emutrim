@@ -33,6 +33,7 @@ pub(crate) struct Snapshot {
 }
 
 type Shared = Arc<Mutex<Option<Arc<Snapshot>>>>;
+type ProcessListing = (u32, Vec<String>, String);
 
 pub(crate) fn run() -> io::Result<()> {
     let listener = listener(PORT)?;
@@ -87,7 +88,16 @@ fn collect(sampler: &mut Sampler) -> Snapshot {
         let claimed = claimed_pids(fleet);
         let pids = claimed.keys().copied().collect();
         let sampled = sampler.sample(&pids, Instant::now(), crate::platform::process_sample);
-        let after = managed::managed_processes(layout).map_err(|error| error.to_string());
+        let after = managed::managed_processes(layout)
+            .and_then(|listing| {
+                listing
+                    .into_iter()
+                    .map(|(pid, avds)| {
+                        crate::platform::process_sample(pid).map(|sample| (pid, avds, sample.start))
+                    })
+                    .collect()
+            })
+            .map_err(|error| error.to_string());
         processes = verify_attribution(sampled, &claimed, &after);
     }
     Snapshot {
@@ -120,20 +130,37 @@ fn claimed_pids(fleet: &FleetStatus) -> BTreeMap<u32, BTreeSet<String>> {
 fn verify_attribution(
     sampled: BTreeMap<u32, (Option<String>, ProcessMetric)>,
     claimed: &BTreeMap<u32, BTreeSet<String>>,
-    after: &Result<Vec<(u32, Vec<String>)>, String>,
+    after: &Result<Vec<ProcessListing>, String>,
 ) -> BTreeMap<u32, ProcessMetric> {
     sampled
         .into_iter()
-        .map(|(pid, (_, mut metric))| {
+        .map(|(pid, (sampled_start, mut metric))| {
             let reason = match after {
                 Err(error) => Some(format!("process identity not re-verified: {error}")),
                 Ok(listing) => {
                     let now: Option<BTreeSet<String>> = listing
                         .iter()
-                        .find(|(listed, _)| *listed == pid)
-                        .map(|(_, avds)| avds.iter().map(|avd| avd.to_ascii_lowercase()).collect());
+                        .find(|(listed, _, _)| *listed == pid)
+                        .map(|(_, avds, _)| {
+                            avds.iter().map(|avd| avd.to_ascii_lowercase()).collect()
+                        });
+                    let start = listing
+                        .iter()
+                        .find(|(listed, _, _)| *listed == pid)
+                        .map(|(_, _, start)| start.as_str());
                     match now {
-                        Some(avds) if claimed.get(&pid).is_some_and(|c| c.is_subset(&avds)) => None,
+                        Some(avds)
+                            if claimed.get(&pid).is_some_and(|c| c.is_subset(&avds))
+                                && sampled_start.as_deref() == start =>
+                        {
+                            None
+                        }
+                        Some(_) if start.is_none() => {
+                            Some("process identity could not be verified".to_owned())
+                        }
+                        Some(_) if sampled_start.as_deref() != start => {
+                            Some("process identity changed during sampling".to_owned())
+                        }
                         Some(_) => Some("PID now runs a different AVD".to_owned()),
                         None => Some("process exited during sampling".to_owned()),
                     }
