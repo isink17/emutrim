@@ -532,14 +532,14 @@ const LIVE_SCRIPT: &str = r#"
       data.fleet.instances.forEach((instance) => {
       const own = instance.ownership === 'managed';
       const key = `${instance.ownership}|${instance.avd}`;
-      const item = (data.instance_usage || []).find((candidate) => candidate.avd === instance.avd);
+      const item = (data.instance_usage || []).find((candidate) => `${candidate.ownership}|${candidate.avd}` === key);
       const value = item && item.usage ? item.usage : {};
       const cpu = !own ? 'not measured' : value.cpu_percent == null ? 'unavailable' : `${value.cpu_percent.toFixed(1)}%`;
       const memory = !own ? 'not measured' : value.resident_bytes == null ? 'unavailable' : `${Math.round(value.resident_bytes / 1048576)} MiB`;
       const row = existing.get(key) || document.createElement('tr');
       row.dataset.instanceKey = key;
       row.className = own ? '' : 'external';
-      row.innerHTML = `<td><div class="avd">${esc(instance.avd)}</div><div class="tags"><span class="pill ${own ? 'neutral' : 'ext'}">${own ? 'managed' : 'external · read-only'}</span><span class="muted small">API ${esc(instance.api || '?')}</span></div></td><td>${esc(instance.serial || '—')}</td><td><span class="pill">${esc(instance.lifecycle)}</span></td><td class="muted">${esc(instance.last_operation ? 'last operation' : '—')}</td><td class="num">${cpu}</td><td class="num">${memory}</td><td class="num">${instance.ram_mb == null ? '—' : `${instance.ram_mb} MB`}</td>`;
+      if (!row.contains(document.activeElement)) row.innerHTML = `<td><div class="avd">${esc(instance.avd)}</div><div class="tags"><span class="pill ${own ? 'neutral' : 'ext'}">${own ? 'managed' : 'external · read-only'}</span><span class="muted small">API ${esc(instance.api || '?')}</span></div></td><td>${esc(instance.serial || '—')}</td><td><span class="pill">${esc(instance.lifecycle)}</span></td><td class="muted">${esc(instance.last_operation ? 'last operation' : '—')}</td><td class="num">${cpu}</td><td class="num">${memory}</td><td class="num">${instance.ram_mb == null ? '—' : `${instance.ram_mb} MB`}</td>`;
       fragment.append(row);
     });
       rows.replaceChildren(fragment);
@@ -616,10 +616,7 @@ fn render(snapshot: Option<&Snapshot>, now: Instant, now_unix: u64) -> String {
             card(
                 "Concurrency",
                 &format!("{}/{}", limit.in_use, limit.effective),
-                &format!(
-                    "{percent}% of limit · ceiling {}<div class=\"bar\"><i style=\"width:{percent}%\"></i></div>",
-                    limit.ceiling
-                ),
+                &format!("{percent}% of limit · ceiling {}", limit.ceiling),
             )
         }
         None => card(
