@@ -254,6 +254,10 @@ fn render_escapes_untrusted_values_and_has_no_untrusted_controls_or_scripts() {
     assert!(!html.contains("http-equiv=\"refresh\""));
     assert!(LIVE_SCRIPT.contains("fetch('/api/fleet'"));
     assert!(LIVE_SCRIPT.contains("finally(() => window.setTimeout(refresh, interval))"));
+    assert!(LIVE_SCRIPT.contains("const makeRow = () =>"));
+    assert!(LIVE_SCRIPT.contains("const updateRow = (row, instance, usage) =>"));
+    assert!(!LIVE_SCRIPT.contains("row.innerHTML"));
+    assert!(!LIVE_SCRIPT.contains("row.contains(document.activeElement)"));
     assert!(html.contains("data-live-error"));
     assert!(LIVE_SCRIPT.contains("Live update failed; showing the last collected values."));
     assert!(!html.contains("<img"));

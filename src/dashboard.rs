@@ -516,6 +516,48 @@ const LIVE_SCRIPT: &str = r#"
   const card = (name) => document.querySelector(`[data-card="${name}"] .value`);
   const setCard = (name, value) => { const node = card(name); if (node) node.textContent = value; };
   const ago = (seconds) => seconds < 60 ? `${seconds}s ago` : `${Math.floor(seconds / 60)}m ago`;
+  const text = (node, value) => {
+    if (node.childElementCount) return;
+    if (node.textContent !== value) node.textContent = value;
+  };
+  const child = (tag, className) => { const node = document.createElement(tag); if (className) node.className = className; return node; };
+  const rowParts = (row) => {
+    const cells = [...row.children];
+    const avd = cells[0].querySelector('.avd');
+    const tags = cells[0].querySelector('.tags');
+    const pill = cells[2].querySelector('.pill');
+    return {
+      avd, ownership: tags.children[0], api: tags.children[1], serial: cells[1].querySelector('code') || cells[1],
+      state: pill, operation: cells[3], cpu: cells[4], memory: cells[5], ram: cells[6],
+    };
+  };
+  const makeRow = () => {
+    const row = document.createElement('tr');
+    const first = child('td'); first.append(child('div', 'avd'), child('div', 'tags'));
+    const target = child('td');
+    const state = child('td'); state.append(child('span', 'pill'));
+    row.append(first, target, state, child('td'), child('td', 'num'), child('td', 'num'), child('td', 'num'));
+    const tags = first.lastChild;
+    tags.append(child('span'), child('span', 'muted small'));
+    return row;
+  };
+  const updateRow = (row, instance, usage) => {
+    const own = instance.ownership === 'managed';
+    const parts = rowParts(row);
+    const value = usage || {};
+    const cpu = !own ? 'not measured' : value.cpu_percent == null ? 'unavailable' : `${value.cpu_percent.toFixed(1)}%`;
+    const memory = !own ? 'not measured' : value.resident_bytes == null ? 'unavailable' : `${Math.round(value.resident_bytes / 1048576)} MiB`;
+    if (row.className !== (own ? '' : 'external')) row.className = own ? '' : 'external';
+    text(parts.avd, instance.avd);
+    text(parts.ownership, own ? 'managed' : 'external · read-only');
+    if (parts.ownership.className !== `pill ${own ? 'neutral' : 'ext'}`) parts.ownership.className = `pill ${own ? 'neutral' : 'ext'}`;
+    text(parts.api, `API ${instance.api || '?'}`);
+    if (instance.serial) { if (!parts.serial.matches('code')) { const code = child('code'); parts.serial.replaceWith(code); parts.serial = code; } text(parts.serial, instance.serial); }
+    else { if (parts.serial.matches('code')) { const replacement = parts.serial.parentElement; text(replacement, '—'); parts.serial = replacement; } else text(parts.serial, '—'); }
+    text(parts.state, instance.lifecycle);
+    text(parts.operation, instance.last_operation ? 'last operation' : '—');
+    text(parts.cpu, cpu); text(parts.memory, memory); text(parts.ram, instance.ram_mb == null ? '—' : `${instance.ram_mb} MB`);
+  };
   const update = (data) => {
     const counts = data.counts || {};
     setCard('Running', counts.running ?? 'unavailable');
@@ -530,16 +572,11 @@ const LIVE_SCRIPT: &str = r#"
       const existing = new Map([...rows.children].map((row) => [row.dataset.instanceKey, row]));
       const fragment = document.createDocumentFragment();
       data.fleet.instances.forEach((instance) => {
-      const own = instance.ownership === 'managed';
       const key = `${instance.ownership}|${instance.avd}`;
       const item = (data.instance_usage || []).find((candidate) => `${candidate.ownership}|${candidate.avd}` === key);
-      const value = item && item.usage ? item.usage : {};
-      const cpu = !own ? 'not measured' : value.cpu_percent == null ? 'unavailable' : `${value.cpu_percent.toFixed(1)}%`;
-      const memory = !own ? 'not measured' : value.resident_bytes == null ? 'unavailable' : `${Math.round(value.resident_bytes / 1048576)} MiB`;
-      const row = existing.get(key) || document.createElement('tr');
+      const row = existing.get(key) || makeRow();
       row.dataset.instanceKey = key;
-      row.className = own ? '' : 'external';
-      if (!row.contains(document.activeElement)) row.innerHTML = `<td><div class="avd">${esc(instance.avd)}</div><div class="tags"><span class="pill ${own ? 'neutral' : 'ext'}">${own ? 'managed' : 'external · read-only'}</span><span class="muted small">API ${esc(instance.api || '?')}</span></div></td><td>${esc(instance.serial || '—')}</td><td><span class="pill">${esc(instance.lifecycle)}</span></td><td class="muted">${esc(instance.last_operation ? 'last operation' : '—')}</td><td class="num">${cpu}</td><td class="num">${memory}</td><td class="num">${instance.ram_mb == null ? '—' : `${instance.ram_mb} MB`}</td>`;
+      updateRow(row, instance, item && item.usage);
       fragment.append(row);
     });
       rows.replaceChildren(fragment);
