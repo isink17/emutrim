@@ -1,0 +1,692 @@
+//! Read-only loopback fleet dashboard over the ET-14 control status.
+//!
+//! A collector thread derives `control` status and samples host resources every
+//! `COLLECT_INTERVAL`; HTTP requests only render the latest snapshot, so a page never waits
+//! for ADB, process inspection or a CPU sampling interval.
+
+use crate::commands::devices::escape_html as esc;
+use crate::control::{self, FleetStatus, Instance, Lifecycle};
+use crate::managed::operation::{ActiveOperation, LastOperation};
+use crate::managed::{self, Layout};
+use crate::metrics::{self, ProcessMetric, Sampler, Usage};
+use serde::Serialize;
+use std::collections::{BTreeMap, BTreeSet};
+use std::io::{self, Read, Write};
+use std::net::{Ipv4Addr, TcpListener, TcpStream};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+const PORT: u16 = 8765;
+const COLLECT_INTERVAL: Duration = Duration::from_secs(2);
+const STALE_AFTER: Duration = Duration::from_secs(10);
+const REFRESH_SECONDS: u32 = 3;
+
+pub(crate) struct Snapshot {
+    pub collected_at: Instant,
+    pub collected_unix: u64,
+    pub collection_ms: u64,
+    pub fleet: Result<FleetStatus, String>,
+    /// Metrics only for PIDs whose managed AVD attribution held before and after sampling.
+    pub processes: BTreeMap<u32, ProcessMetric>,
+    pub logical_cores: Option<usize>,
+}
+
+type Shared = Arc<Mutex<Option<Arc<Snapshot>>>>;
+
+pub(crate) fn run() -> io::Result<()> {
+    let listener = listener(PORT)?;
+    let shared: Shared = Arc::default();
+    let collector = Arc::clone(&shared);
+    thread::Builder::new()
+        .name("dashboard-collector".into())
+        .spawn(move || {
+            let mut sampler = Sampler::default();
+            loop {
+                let snapshot = collect(&mut sampler);
+                *collector
+                    .lock()
+                    .unwrap_or_else(|poison| poison.into_inner()) = Some(Arc::new(snapshot));
+                thread::sleep(COLLECT_INTERVAL);
+            }
+        })?;
+    println!("EmuTrim dashboard: http://{}", listener.local_addr()?);
+    for stream in listener.incoming().flatten() {
+        let snapshot = shared
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .clone();
+        let _ = respond(
+            stream,
+            snapshot.as_deref(),
+            &crate::commands::devices::inventory,
+        );
+    }
+    Ok(())
+}
+
+fn listener(port: u16) -> io::Result<TcpListener> {
+    TcpListener::bind((Ipv4Addr::LOCALHOST, port))
+}
+
+fn unix_now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_secs())
+}
+
+fn collect(sampler: &mut Sampler) -> Snapshot {
+    let started = Instant::now();
+    let layout = Layout::resolve();
+    let fleet = layout
+        .as_ref()
+        .map(|layout| control::derive(&control::gather(layout)))
+        .map_err(|error| error.to_string());
+    let mut processes = BTreeMap::new();
+    if let (Ok(layout), Ok(fleet)) = (&layout, &fleet) {
+        let claimed = claimed_pids(fleet);
+        let pids = claimed.keys().copied().collect();
+        let sampled = sampler.sample(&pids, Instant::now(), crate::platform::process_sample);
+        let after = managed::managed_processes(layout).map_err(|error| error.to_string());
+        processes = verify_attribution(sampled, &claimed, &after);
+    }
+    Snapshot {
+        collected_at: Instant::now(),
+        collected_unix: unix_now(),
+        collection_ms: started.elapsed().as_millis() as u64,
+        fleet,
+        processes,
+        logical_cores: thread::available_parallelism().ok().map(usize::from),
+    }
+}
+
+/// Managed AVDs each PID was attributed to by the status listing.
+fn claimed_pids(fleet: &FleetStatus) -> BTreeMap<u32, BTreeSet<String>> {
+    let mut claimed: BTreeMap<u32, BTreeSet<String>> = BTreeMap::new();
+    for instance in fleet.instances.iter().filter(|i| i.ownership == "managed") {
+        for pid in &instance.process_pids {
+            claimed
+                .entry(*pid)
+                .or_default()
+                .insert(instance.avd.to_ascii_lowercase());
+        }
+    }
+    claimed
+}
+
+/// A reading counts only when a process listing taken after it still attributes the PID to
+/// the same AVDs. With the listing before sampling this brackets the reading, so a PID reused
+/// by an unrelated process in between is not charged to an instance.
+fn verify_attribution(
+    sampled: BTreeMap<u32, (Option<String>, ProcessMetric)>,
+    claimed: &BTreeMap<u32, BTreeSet<String>>,
+    after: &Result<Vec<(u32, Vec<String>)>, String>,
+) -> BTreeMap<u32, ProcessMetric> {
+    sampled
+        .into_iter()
+        .map(|(pid, (_, mut metric))| {
+            let reason = match after {
+                Err(error) => Some(format!("process identity not re-verified: {error}")),
+                Ok(listing) => {
+                    let now: Option<BTreeSet<String>> = listing
+                        .iter()
+                        .find(|(listed, _)| *listed == pid)
+                        .map(|(_, avds)| avds.iter().map(|avd| avd.to_ascii_lowercase()).collect());
+                    match now {
+                        Some(avds) if claimed.get(&pid).is_some_and(|c| c.is_subset(&avds)) => None,
+                        Some(_) => Some("PID now runs a different AVD".to_owned()),
+                        None => Some("process exited during sampling".to_owned()),
+                    }
+                }
+            };
+            if let Some(reason) = reason {
+                metric.cpu_percent = None;
+                metric.resident_bytes = None;
+                metric.unavailable = Some(reason);
+            }
+            (pid, metric)
+        })
+        .collect()
+}
+
+fn instance_usage(instance: &Instance, processes: &BTreeMap<u32, ProcessMetric>) -> Usage {
+    metrics::usage(&instance.process_pids, processes)
+}
+
+fn fleet_usage(fleet: &FleetStatus, processes: &BTreeMap<u32, ProcessMetric>) -> Usage {
+    metrics::usage(
+        fleet
+            .instances
+            .iter()
+            .filter(|instance| instance.ownership == "managed")
+            .flat_map(|instance| &instance.process_pids),
+        processes,
+    )
+}
+
+#[derive(Default, Debug, PartialEq, Serialize)]
+struct Counts {
+    managed: usize,
+    running: usize,
+    transitioning: usize,
+    stopped: usize,
+    attention: usize,
+    external: usize,
+    external_running: usize,
+}
+
+fn counts(fleet: &FleetStatus) -> Counts {
+    let mut counts = Counts::default();
+    for instance in &fleet.instances {
+        if instance.ownership != "managed" {
+            counts.external += 1;
+            if matches!(instance.lifecycle, Lifecycle::Ready | Lifecycle::Booting) {
+                counts.external_running += 1;
+            }
+            continue;
+        }
+        counts.managed += 1;
+        match instance.lifecycle {
+            Lifecycle::Ready => counts.running += 1,
+            Lifecycle::Stopped => counts.stopped += 1,
+            Lifecycle::Failed | Lifecycle::Unknown => counts.attention += 1,
+            _ => counts.transitioning += 1,
+        }
+    }
+    counts
+}
+
+#[derive(Serialize)]
+struct ApiInstance<'a> {
+    avd: &'a str,
+    ownership: &'a str,
+    usage: Option<Usage>,
+}
+
+#[derive(Serialize)]
+struct Api<'a> {
+    schema_version: u32,
+    collected_unix: u64,
+    age_ms: u64,
+    stale: bool,
+    collection_ms: u64,
+    cpu_unit: &'static str,
+    memory_unit: &'static str,
+    logical_cores: Option<usize>,
+    error: Option<&'a str>,
+    counts: Option<Counts>,
+    fleet_usage: Option<Usage>,
+    instance_usage: Vec<ApiInstance<'a>>,
+    processes: Vec<&'a ProcessMetric>,
+    fleet: Option<&'a FleetStatus>,
+}
+
+fn api_json(snapshot: &Snapshot, now: Instant) -> String {
+    let fleet = snapshot.fleet.as_ref().ok();
+    let age = now.saturating_duration_since(snapshot.collected_at);
+    let api = Api {
+        schema_version: 1,
+        collected_unix: snapshot.collected_unix,
+        age_ms: age.as_millis() as u64,
+        stale: age > STALE_AFTER,
+        collection_ms: snapshot.collection_ms,
+        cpu_unit: "percent of one logical core",
+        memory_unit: "bytes of host resident memory",
+        logical_cores: snapshot.logical_cores,
+        error: snapshot.fleet.as_ref().err().map(String::as_str),
+        counts: fleet.map(counts),
+        fleet_usage: fleet.map(|fleet| fleet_usage(fleet, &snapshot.processes)),
+        instance_usage: fleet
+            .map(|fleet| {
+                fleet
+                    .instances
+                    .iter()
+                    .map(|instance| ApiInstance {
+                        avd: &instance.avd,
+                        ownership: instance.ownership,
+                        usage: (instance.ownership == "managed")
+                            .then(|| instance_usage(instance, &snapshot.processes)),
+                    })
+                    .collect()
+            })
+            .unwrap_or_default(),
+        processes: snapshot.processes.values().collect(),
+        fleet,
+    };
+    serde_json::to_string(&api).unwrap_or_else(|_| "{}".into())
+}
+
+fn bytes(value: u64) -> String {
+    const MIB: f64 = 1024.0 * 1024.0;
+    let mib = value as f64 / MIB;
+    if mib >= 1024.0 {
+        format!("{:.2} GiB", mib / 1024.0)
+    } else {
+        format!("{mib:.0} MiB")
+    }
+}
+
+fn ago(unix: u64, now_unix: u64) -> String {
+    let seconds = now_unix.saturating_sub(unix);
+    match seconds {
+        0..=59 => format!("{seconds}s ago"),
+        60..=3599 => format!("{}m ago", seconds / 60),
+        3600..=86_399 => format!("{}h ago", seconds / 3600),
+        _ => format!("{}d ago", seconds / 86_400),
+    }
+}
+
+fn clock(unix: u64) -> String {
+    let day = unix % 86_400;
+    format!(
+        "{:02}:{:02}:{:02} UTC",
+        day / 3600,
+        day % 3600 / 60,
+        day % 60
+    )
+}
+
+fn kebab<T: Serialize>(value: &T) -> String {
+    serde_json::to_value(value)
+        .ok()
+        .and_then(|value| value.as_str().map(str::to_owned))
+        .unwrap_or_else(|| "unknown".into())
+}
+
+fn tone(lifecycle: Lifecycle) -> &'static str {
+    match lifecycle {
+        Lifecycle::Ready => "good",
+        Lifecycle::Stopped => "neutral",
+        Lifecycle::Failed | Lifecycle::Unknown => "bad",
+        _ => "warn",
+    }
+}
+
+fn pill(tone: &str, text: &str) -> String {
+    format!("<span class=\"pill {tone}\">{}</span>", esc(text))
+}
+
+fn unavailable(reasons: &[String]) -> String {
+    format!(
+        "<span class=\"na\" title=\"{}\">unavailable</span>",
+        esc(&reasons.join("; "))
+    )
+}
+
+fn operation_cell(instance: &Instance, now_unix: u64) -> String {
+    let active = match &instance.active_operation {
+        Some(ActiveOperation::Recorded {
+            operation,
+            pid,
+            started_unix,
+        }) => format!(
+            "<div>{} <span class=\"muted\">running · PID {pid} · {}</span></div>",
+            pill("warn", &kebab(operation)),
+            ago(*started_unix, now_unix)
+        ),
+        Some(ActiveOperation::Unknown) => {
+            format!("<div>{}</div>", pill("warn", "operation lock held"))
+        }
+        None => String::new(),
+    };
+    let last = match &instance.last_operation {
+        Some(LastOperation {
+            operation,
+            result,
+            finished_unix,
+            error,
+        }) => format!(
+            "<div class=\"muted\" title=\"{}\">last {} {}{}</div>",
+            esc(error.as_deref().unwrap_or("")),
+            esc(&kebab(operation)),
+            pill(
+                if *result == "succeeded" {
+                    "good"
+                } else {
+                    "bad"
+                },
+                result
+            ),
+            finished_unix
+                .map(|finished| format!(" {}", ago(finished, now_unix)))
+                .unwrap_or_default()
+        ),
+        None => String::new(),
+    };
+    if active.is_empty() && last.is_empty() {
+        "<span class=\"muted\">—</span>".into()
+    } else {
+        format!("{active}{last}")
+    }
+}
+
+fn resource_cells(instance: &Instance, processes: &BTreeMap<u32, ProcessMetric>) -> String {
+    if instance.ownership != "managed" {
+        let note = "<span class=\"muted\" title=\"External AVDs run outside the managed SDK; their processes are not inspected.\">not measured</span>";
+        return format!("<td class=\"num\">{note}</td><td class=\"num\">{note}</td>");
+    }
+    if instance.process_pids.is_empty() {
+        return "<td class=\"num muted\">—</td><td class=\"num muted\">—</td>".into();
+    }
+    let usage = instance_usage(instance, processes);
+    let cpu = usage.cpu_percent.map_or_else(
+        || unavailable(&usage.unavailable),
+        |cpu| format!("{cpu:.1}%"),
+    );
+    let memory = usage
+        .resident_bytes
+        .map_or_else(|| unavailable(&usage.unavailable), bytes);
+    let pids = instance
+        .process_pids
+        .iter()
+        .map(u32::to_string)
+        .collect::<Vec<_>>()
+        .join(", ");
+    format!(
+        "<td class=\"num\">{cpu}</td><td class=\"num\">{memory}<div class=\"muted small\">PID {}</div></td>",
+        esc(&pids)
+    )
+}
+
+fn instance_row(
+    instance: &Instance,
+    processes: &BTreeMap<u32, ProcessMetric>,
+    now_unix: u64,
+) -> String {
+    let external = instance.ownership != "managed";
+    let ownership = if external {
+        pill("ext", "external · read-only")
+    } else {
+        pill("neutral", "managed")
+    };
+    let target = match (&instance.serial, instance.console_port) {
+        (Some(serial), Some(port)) => format!(
+            "<code>{}</code><div class=\"muted small\">console {port}</div>",
+            esc(serial)
+        ),
+        (Some(serial), None) => format!("<code>{}</code>", esc(serial)),
+        _ => "<span class=\"muted\">—</span>".into(),
+    };
+    let mut state = pill(tone(instance.lifecycle), &kebab(&instance.lifecycle));
+    if kebab(&instance.observed) != kebab(&instance.lifecycle) {
+        state.push_str(&format!(
+            " <span class=\"muted small\">observed {}</span>",
+            esc(&kebab(&instance.observed))
+        ));
+    }
+    if instance.pending_reset {
+        state.push_str(&format!(" {}", pill("warn", "reset pending")));
+    }
+    let reasons = if instance.reasons.is_empty() || external && instance.reasons.len() == 1 {
+        String::new()
+    } else {
+        format!(
+            "<ul class=\"reasons\">{}</ul>",
+            instance
+                .reasons
+                .iter()
+                .filter(|reason| reason.as_str() != "external AVDs are read-only")
+                .map(|reason| format!("<li>{}</li>", esc(reason)))
+                .collect::<String>()
+        )
+    };
+    format!(
+        "<tr class=\"{}\"><td><div class=\"avd\">{}</div><div class=\"tags\">{ownership}<span class=\"muted small\">API {}</span></div></td><td>{target}</td><td>{state}{reasons}</td><td>{}</td>{}<td class=\"num\">{}</td></tr>",
+        if external { "external" } else { "" },
+        esc(&instance.avd),
+        instance.api.as_deref().map(esc).unwrap_or_else(|| "?".into()),
+        operation_cell(instance, now_unix),
+        resource_cells(instance, processes),
+        instance
+            .ram_mb
+            .map_or_else(|| "<span class=\"muted\">—</span>".into(), |ram| format!("{ram} MB")),
+    )
+}
+
+fn card(label: &str, value: &str, note: &str) -> String {
+    format!(
+        "<div class=\"card\"><div class=\"label\">{}</div><div class=\"value\">{value}</div><div class=\"note\">{note}</div></div>",
+        esc(label)
+    )
+}
+
+const STYLE: &str = r#"
+:root{--bg:#f5f6f8;--surface:#fff;--raised:#f0f2f5;--border:#dde1e6;--text:#141a21;--muted:#5b6673;--accent:#2563c9;--good:#16794a;--good-bg:#e3f5eb;--warn:#8a5a00;--warn-bg:#fdf1d6;--bad:#b42323;--bad-bg:#fbe7e7;--ext:#6941c6;--ext-bg:#efe9fb;--mono:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace}
+@media(prefers-color-scheme:dark){:root{--bg:#0f1318;--surface:#171c23;--raised:#1e252e;--border:#2c3540;--text:#e6ebf0;--muted:#97a3b0;--accent:#7cb0ff;--good:#6fd49d;--good-bg:#173326;--warn:#f0c463;--warn-bg:#3a2f15;--bad:#ff8f8f;--bad-bg:#3d1d1d;--ext:#c3a8ff;--ext-bg:#2a2140}}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--text);font:14px/1.45 system-ui,-apple-system,"Segoe UI",sans-serif}
+a{color:var(--accent)}main{max-width:1400px;margin:auto;padding:20px clamp(12px,3vw,32px) 40px}
+header{display:flex;justify-content:space-between;align-items:flex-end;gap:12px;flex-wrap:wrap;margin-bottom:16px}
+h1{font-size:1.35rem;margin:0}.brand{font:600 .75rem var(--mono);letter-spacing:.08em;color:var(--accent);text-transform:uppercase}
+.meta{color:var(--muted);font-size:.8rem;text-align:right}.meta code{font-size:.78rem}
+.cards{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:10px;margin-bottom:16px}
+.card{background:var(--surface);border:1px solid var(--border);border-radius:10px;padding:10px 12px}
+.label{color:var(--muted);font-size:.75rem;text-transform:uppercase;letter-spacing:.04em}.value{font:600 1.4rem var(--mono);margin:2px 0;font-variant-numeric:tabular-nums}.note{color:var(--muted);font-size:.75rem}
+.bar{height:4px;background:var(--raised);border-radius:2px;margin-top:6px;overflow:hidden}.bar>i{display:block;height:100%;background:var(--accent)}
+.callout{border-radius:8px;padding:8px 12px;margin:0 0 12px;border:1px solid var(--border)}.callout.bad{background:var(--bad-bg);color:var(--bad)}.callout.warn{background:var(--warn-bg);color:var(--warn)}
+section{background:var(--surface);border:1px solid var(--border);border-radius:10px;overflow:hidden}
+.scroll{overflow-x:auto}table{width:100%;border-collapse:collapse;min-width:900px}
+th{font-size:.72rem;text-transform:uppercase;letter-spacing:.04em;color:var(--muted);text-align:left;background:var(--raised);padding:8px 10px}
+td{padding:9px 10px;border-top:1px solid var(--border);vertical-align:top}.num{text-align:right;font-family:var(--mono);font-variant-numeric:tabular-nums;white-space:nowrap}
+th.num{text-align:right}code{font:.85em var(--mono)}.avd{font-weight:600;font-family:var(--mono)}
+.tags{display:flex;gap:6px;align-items:center;margin-top:3px;flex-wrap:wrap}
+tr.external td{background:color-mix(in srgb,var(--ext-bg) 45%,transparent)}tr.external td:first-child{box-shadow:inset 3px 0 var(--ext)}
+.pill{display:inline-block;border-radius:999px;padding:1px 8px;font-size:.74rem;font-weight:600;white-space:nowrap}
+.pill.good{background:var(--good-bg);color:var(--good)}.pill.warn{background:var(--warn-bg);color:var(--warn)}.pill.bad{background:var(--bad-bg);color:var(--bad)}.pill.neutral{background:var(--raised);color:var(--muted)}.pill.ext{background:var(--ext-bg);color:var(--ext)}
+.muted{color:var(--muted)}.small{font-size:.75rem}.na{color:var(--warn);border-bottom:1px dotted currentColor;cursor:help;font-size:.8rem}
+.reasons{margin:4px 0 0;padding-left:16px;color:var(--muted);font-size:.75rem}.empty{padding:24px;text-align:center;color:var(--muted)}
+footer{color:var(--muted);font-size:.75rem;margin-top:12px}
+td code{white-space:nowrap}
+@media(max-width:640px){header{align-items:flex-start;flex-direction:column}.meta{text-align:left}.cards{grid-template-columns:repeat(2,minmax(0,1fr))}.value{font-size:1.15rem}}
+"#;
+
+fn page(title_suffix: &str, body: &str) -> String {
+    format!(
+        "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width, initial-scale=1\"><meta name=\"color-scheme\" content=\"light dark\"><meta http-equiv=\"refresh\" content=\"{REFRESH_SECONDS}\"><title>EmuTrim Fleet{title_suffix}</title><style>{STYLE}</style></head><body><main>{body}</main></body></html>"
+    )
+}
+
+fn render(snapshot: Option<&Snapshot>, now: Instant, now_unix: u64) -> String {
+    let Some(snapshot) = snapshot else {
+        return page(
+            "",
+            "<header><div><div class=\"brand\">EmuTrim</div><h1>Fleet</h1></div></header><p class=\"callout warn\">Collecting the first observation…</p>",
+        );
+    };
+    let age = now.saturating_duration_since(snapshot.collected_at);
+    let mut notices = String::new();
+    if age > STALE_AFTER {
+        notices.push_str(&format!(
+            "<p class=\"callout warn\"><strong>Stale observation.</strong> Collected {}s ago; collection may be stuck. Values below may no longer be current.</p>",
+            age.as_secs()
+        ));
+    }
+    let header = format!(
+        "<header><div><div class=\"brand\">EmuTrim</div><h1>Fleet</h1></div><div class=\"meta\">Read-only · loopback · <a href=\"/inventory\">Inventory</a> · <a href=\"/api/fleet\">JSON</a><br>Observed {} ({}s ago) · collection {} ms</div></header>",
+        clock(snapshot.collected_unix),
+        age.as_secs(),
+        snapshot.collection_ms
+    );
+    let fleet = match &snapshot.fleet {
+        Ok(fleet) => fleet,
+        Err(error) => {
+            return page(
+                " · error",
+                &format!(
+                    "{header}{notices}<p class=\"callout bad\"><strong>Fleet status unavailable.</strong> {}</p>",
+                    esc(error)
+                ),
+            )
+        }
+    };
+    for error in &fleet.errors {
+        notices.push_str(&format!(
+            "<p class=\"callout bad\"><strong>Incomplete observation.</strong> {}</p>",
+            esc(error)
+        ));
+    }
+    if !fleet.adb_available {
+        notices.push_str("<p class=\"callout bad\"><strong>ADB unavailable.</strong> Instance states that need ADB are reported unknown.</p>");
+    }
+    let counts = counts(fleet);
+    let usage = fleet_usage(fleet, &snapshot.processes);
+    let limit = match &fleet.limit {
+        Some(limit) => {
+            let percent = (limit.in_use * 100)
+                .checked_div(limit.effective)
+                .unwrap_or(0)
+                .min(100);
+            card(
+                "Concurrency",
+                &format!("{}/{}", limit.in_use, limit.effective),
+                &format!(
+                    "{percent}% of limit · ceiling {}<div class=\"bar\"><i style=\"width:{percent}%\"></i></div>",
+                    limit.ceiling
+                ),
+            )
+        }
+        None => card(
+            "Concurrency",
+            &unavailable(&["instance limit unreadable".into()]),
+            "see errors",
+        ),
+    };
+    let cores = snapshot
+        .logical_cores
+        .map(|cores| format!("100% = one core · host {cores} cores"))
+        .unwrap_or_else(|| "100% = one core".into());
+    let cpu = usage.cpu_percent.map_or_else(
+        || unavailable(&usage.unavailable),
+        |cpu| format!("{cpu:.1}%"),
+    );
+    let memory = usage
+        .resident_bytes
+        .map_or_else(|| unavailable(&usage.unavailable), bytes);
+    let cards = [
+        card(
+            "Running",
+            &counts.running.to_string(),
+            &format!("of {} managed", counts.managed),
+        ),
+        card(
+            "Transitioning",
+            &counts.transitioning.to_string(),
+            "starting · booting · stopping · resetting",
+        ),
+        card(
+            "Stopped",
+            &counts.stopped.to_string(),
+            &format!("{} need attention", counts.attention),
+        ),
+        card(
+            "External",
+            &counts.external.to_string(),
+            &format!("{} running · read-only", counts.external_running),
+        ),
+        limit,
+        card("Fleet CPU", &cpu, &esc(&cores)),
+        card(
+            "Host memory",
+            &memory,
+            &format!("resident · {} managed processes", usage.processes),
+        ),
+    ]
+    .concat();
+    let rows = fleet
+        .instances
+        .iter()
+        .map(|instance| instance_row(instance, &snapshot.processes, now_unix))
+        .collect::<String>();
+    let table = if rows.is_empty() {
+        "<div class=\"empty\">No managed or external AVDs found.</div>".to_owned()
+    } else {
+        format!("<div class=\"scroll\"><table><thead><tr><th>AVD</th><th>Target</th><th>Lifecycle</th><th>Operation</th><th class=\"num\">CPU</th><th class=\"num\">Host memory</th><th class=\"num\">Guest RAM</th></tr></thead><tbody>{rows}</tbody></table></div>")
+    };
+    page(
+        "",
+        &format!(
+            "{header}{notices}<div class=\"cards\">{cards}</div><section>{table}</section><footer>CPU: share of one logical core over the last sampling interval ({}s); host memory: resident memory of the managed Emulator processes, not configured guest RAM. Shared helpers without an AVD (for example netsimd) are not attributed. Page refreshes every {REFRESH_SECONDS}s.</footer>",
+            COLLECT_INTERVAL.as_secs()
+        ),
+    )
+}
+
+fn respond(
+    mut stream: TcpStream,
+    snapshot: Option<&Snapshot>,
+    inventory: &dyn Fn() -> crate::commands::devices::Inventory,
+) -> io::Result<()> {
+    stream.set_read_timeout(Some(Duration::from_secs(2)))?;
+    let mut request = Vec::with_capacity(128);
+    let mut byte = [0u8; 1];
+    let mut complete = false;
+    while request.len() < 2048 {
+        if stream.read(&mut byte)? == 0 {
+            break;
+        }
+        request.push(byte[0]);
+        if request.ends_with(b"\r\n\r\n") {
+            complete = true;
+            break;
+        }
+    }
+    let text = std::str::from_utf8(&request).unwrap_or("");
+    let line = text.lines().next().unwrap_or("");
+    let host = text
+        .lines()
+        .skip(1)
+        .find_map(|line| {
+            let (name, value) = line.split_once(':')?;
+            name.eq_ignore_ascii_case("host").then(|| value.trim())
+        })
+        .unwrap_or("");
+    let mut parts = line.split_whitespace();
+    let method = parts.next().unwrap_or("");
+    let path = parts.next().unwrap_or("");
+    let version = parts.next().unwrap_or("");
+    let plain = "text/plain; charset=utf-8";
+    let (status, content_type, body) = if !complete || !matches!(version, "HTTP/1.0" | "HTTP/1.1") {
+        ("400 Bad Request", plain, "Bad request".to_owned())
+    } else if method != "GET" {
+        (
+            "405 Method Not Allowed",
+            plain,
+            "Method not allowed".to_owned(),
+        )
+    } else if !matches!(
+        host,
+        "127.0.0.1" | "127.0.0.1:8765" | "localhost" | "localhost:8765"
+    ) {
+        ("403 Forbidden", plain, "Forbidden".to_owned())
+    } else {
+        match path {
+            "/" => (
+                "200 OK",
+                "text/html; charset=utf-8",
+                render(snapshot, Instant::now(), unix_now()),
+            ),
+            "/api/fleet" => match snapshot {
+                Some(snapshot) => (
+                    "200 OK",
+                    "application/json",
+                    api_json(snapshot, Instant::now()),
+                ),
+                None => (
+                    "503 Service Unavailable",
+                    "application/json",
+                    "{\"error\":\"collecting the first observation\"}".to_owned(),
+                ),
+            },
+            "/inventory" => (
+                "200 OK",
+                "text/html; charset=utf-8",
+                crate::commands::devices::render_inventory(&inventory()),
+            ),
+            _ => ("404 Not Found", plain, "Not found".to_owned()),
+        }
+    };
+    write!(stream, "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nContent-Security-Policy: default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'\r\n\r\n{body}", body.len())
+}
+
+#[cfg(test)]
+#[path = "dashboard/tests.rs"]
+mod tests;

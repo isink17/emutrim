@@ -1,0 +1,380 @@
+use super::*;
+use crate::control::{LimitStatus, Observed};
+use crate::managed::operation::Operation;
+use std::net::IpAddr;
+
+fn instance(avd: &str, ownership: &'static str, lifecycle: Lifecycle, pids: &[u32]) -> Instance {
+    let observed = match lifecycle {
+        Lifecycle::Ready => Observed::Ready,
+        Lifecycle::Stopped => Observed::Stopped,
+        Lifecycle::Booting => Observed::Booting,
+        Lifecycle::Starting => Observed::Starting,
+        _ => Observed::Unknown,
+    };
+    Instance {
+        avd: avd.into(),
+        ownership,
+        api: Some("35".into()),
+        ram_mb: Some(2048),
+        observed,
+        lifecycle,
+        reasons: if ownership == "external" {
+            vec!["external AVDs are read-only".into()]
+        } else {
+            vec![]
+        },
+        serial: (!pids.is_empty()).then(|| "emulator-5588".into()),
+        console_port: (!pids.is_empty()).then_some(5588),
+        adb_state: None,
+        boot_completed: None,
+        process_pids: pids.to_vec(),
+        reservations: vec![],
+        pending_reset: false,
+        active_operation: None,
+        last_operation: None,
+        operations: vec![],
+    }
+}
+
+fn fleet(instances: Vec<Instance>) -> FleetStatus {
+    FleetStatus {
+        schema_version: 1,
+        adb_available: true,
+        limit: Some(LimitStatus {
+            effective: 4,
+            configured: 4,
+            command: None,
+            ceiling: 10,
+            in_use: 1,
+            active: vec!["B".into()],
+        }),
+        instances,
+        errors: vec![],
+    }
+}
+
+fn metric(pid: u32, cpu: Option<f64>, resident: Option<u64>) -> (u32, ProcessMetric) {
+    (
+        pid,
+        ProcessMetric {
+            pid,
+            cpu_percent: cpu,
+            resident_bytes: resident,
+            unavailable: (cpu.is_none() || resident.is_none())
+                .then(|| "CPU needs a second sample".into()),
+        },
+    )
+}
+
+fn snapshot(fleet: Result<FleetStatus, String>, processes: &[(u32, ProcessMetric)]) -> Snapshot {
+    Snapshot {
+        collected_at: Instant::now(),
+        collected_unix: 1_700_000_000,
+        collection_ms: 120,
+        fleet,
+        processes: processes.iter().cloned().collect(),
+        logical_cores: Some(10),
+    }
+}
+
+const MIB: u64 = 1024 * 1024;
+
+#[test]
+fn listener_is_ipv4_loopback_only() {
+    let listener = listener(0).unwrap();
+    assert_eq!(
+        listener.local_addr().unwrap().ip(),
+        IpAddr::V4(Ipv4Addr::LOCALHOST)
+    );
+}
+
+#[test]
+fn counts_split_managed_lifecycles_and_external_instances() {
+    let fleet = fleet(vec![
+        instance("A", "managed", Lifecycle::Ready, &[1]),
+        instance("B", "managed", Lifecycle::Booting, &[2]),
+        instance("C", "managed", Lifecycle::Stopping, &[3]),
+        instance("D", "managed", Lifecycle::Stopped, &[]),
+        instance("E", "managed", Lifecycle::Unknown, &[]),
+        instance("F", "external", Lifecycle::Ready, &[]),
+        instance("G", "external", Lifecycle::Stopped, &[]),
+    ]);
+    assert_eq!(
+        counts(&fleet),
+        Counts {
+            managed: 5,
+            running: 1,
+            transitioning: 2,
+            stopped: 1,
+            attention: 1,
+            external: 2,
+            external_running: 1,
+        }
+    );
+}
+
+#[test]
+fn fleet_usage_counts_a_pid_shared_by_two_instances_once_and_skips_external() {
+    let mut external = instance("X", "external", Lifecycle::Ready, &[]);
+    external.process_pids = vec![9];
+    let fleet = fleet(vec![
+        instance("A", "managed", Lifecycle::Ready, &[1, 2]),
+        instance("B", "managed", Lifecycle::Ready, &[2, 3]),
+        external,
+    ]);
+    let processes: BTreeMap<_, _> = [
+        metric(1, Some(10.0), Some(100 * MIB)),
+        metric(2, Some(5.0), Some(50 * MIB)),
+        metric(3, Some(1.0), Some(10 * MIB)),
+        metric(9, Some(99.0), Some(999 * MIB)),
+    ]
+    .into();
+    let usage = fleet_usage(&fleet, &processes);
+    assert_eq!(usage.processes, 3);
+    assert_eq!(usage.cpu_percent, Some(16.0));
+    assert_eq!(usage.resident_bytes, Some(160 * MIB));
+}
+
+#[test]
+fn attribution_is_kept_only_when_the_later_listing_still_names_the_avd() {
+    let sampled: BTreeMap<_, _> = [1, 2, 3]
+        .into_iter()
+        .map(|pid| {
+            let (pid, metric) = metric(pid, Some(1.0), Some(MIB));
+            (pid, (Some("start".to_owned()), metric))
+        })
+        .collect();
+    let claimed: BTreeMap<_, _> = [1, 2, 3]
+        .into_iter()
+        .map(|pid| (pid, BTreeSet::from(["emutrim_mac_b".to_owned()])))
+        .collect();
+    let after = Ok(vec![
+        (1, vec!["EmuTrim_Mac_B".to_owned()]),
+        (2, vec!["Other".to_owned()]),
+    ]);
+    let verified = verify_attribution(sampled.clone(), &claimed, &after);
+    assert_eq!(verified[&1].cpu_percent, Some(1.0));
+    assert_eq!(verified[&2].cpu_percent, None);
+    assert_eq!(verified[&2].resident_bytes, None);
+    assert!(verified[&2]
+        .unavailable
+        .as_deref()
+        .unwrap()
+        .contains("different AVD"));
+    assert!(verified[&3]
+        .unavailable
+        .as_deref()
+        .unwrap()
+        .contains("exited"));
+
+    let failed = verify_attribution(sampled, &claimed, &Err("ps failed".into()));
+    assert!(failed
+        .values()
+        .all(|metric| metric.resident_bytes.is_none()));
+    assert!(failed[&1]
+        .unavailable
+        .as_deref()
+        .unwrap()
+        .contains("ps failed"));
+}
+
+#[test]
+fn byte_units_are_binary_and_explicit() {
+    assert_eq!(bytes(512 * MIB), "512 MiB");
+    assert_eq!(bytes(1536 * MIB), "1.50 GiB");
+    assert_eq!(clock(1_700_000_000), "22:13:20 UTC");
+    assert_eq!(ago(100, 100), "0s ago");
+    assert_eq!(ago(0, 7200), "2h ago");
+}
+
+#[test]
+fn render_escapes_untrusted_values_and_has_no_controls_or_scripts() {
+    let mut hostile = instance("<img src=x>&", "managed", Lifecycle::Failed, &[]);
+    hostile.reasons = vec!["<script>alert(1)</script>".into()];
+    hostile.api = Some("\"35\"".into());
+    hostile.last_operation = Some(LastOperation {
+        operation: Operation::Start,
+        result: "failed",
+        finished_unix: Some(1_699_999_990),
+        error: Some("\"><b>boom".into()),
+    });
+    let mut fleet = fleet(vec![hostile]);
+    fleet.errors = vec!["ADB: <bad>".into()];
+    let html = render(
+        Some(&snapshot(Ok(fleet), &[])),
+        Instant::now(),
+        1_700_000_000,
+    );
+    assert!(html.contains("&lt;img src=x&gt;&amp;"));
+    assert!(html.contains("&lt;script&gt;alert(1)&lt;/script&gt;"));
+    assert!(html.contains("ADB: &lt;bad&gt;"));
+    assert!(html.contains("&quot;&gt;&lt;b&gt;boom"));
+    assert!(!html.contains("<script"));
+    assert!(!html.contains("<img"));
+    assert!(!html.contains("<form") && !html.contains("<button"));
+    assert!(html.contains("last start <span class=\"pill bad\">failed</span> 10s ago"));
+}
+
+#[test]
+fn running_instance_shows_metrics_stopped_shows_dash_and_missing_values_are_unavailable() {
+    let fleet = fleet(vec![
+        instance("Running", "managed", Lifecycle::Ready, &[11, 12]),
+        instance("Warming", "managed", Lifecycle::Booting, &[21]),
+        instance("Idle", "managed", Lifecycle::Stopped, &[]),
+    ]);
+    let processes = [
+        metric(11, Some(40.0), Some(1024 * MIB)),
+        metric(12, Some(2.5), Some(512 * MIB)),
+        metric(21, None, Some(300 * MIB)),
+    ];
+    let snapshot = snapshot(Ok(fleet), &processes);
+    let html = render(Some(&snapshot), Instant::now(), 1_700_000_000);
+    let row = |name: &str| {
+        let start = html.find(&format!("class=\"avd\">{name}<")).unwrap();
+        html[start..html[start..].find("</tr>").unwrap() + start].to_owned()
+    };
+    assert!(row("Running").contains("42.5%"));
+    assert!(row("Running").contains("1.50 GiB"));
+    assert!(row("Running").contains("2048 MB"));
+    assert!(row("Warming").contains("title=\"PID 21: CPU needs a second sample\">unavailable"));
+    assert!(row("Warming").contains("300 MiB"));
+    assert!(row("Idle").contains("<td class=\"num muted\">—</td>"));
+    assert!(!row("Idle").contains("0.0%"));
+    // One instance lacks CPU, so the fleet total is unavailable rather than a partial 42.5%.
+    let cpu_card = &html[html.find("Fleet CPU").unwrap()..];
+    assert!(cpu_card[..200].contains("unavailable"));
+    assert!(html.contains("1/4"));
+    assert!(html.contains("100% = one core · host 10 cores"));
+}
+
+#[test]
+fn external_instances_are_marked_read_only_and_not_measured() {
+    let fleet = fleet(vec![instance(
+        "Pixel_External",
+        "external",
+        Lifecycle::Ready,
+        &[],
+    )]);
+    let html = render(
+        Some(&snapshot(Ok(fleet), &[])),
+        Instant::now(),
+        1_700_000_000,
+    );
+    assert!(html.contains("<tr class=\"external\">"));
+    assert!(html.contains("external · read-only"));
+    assert!(html.contains(">not measured<"));
+    assert!(!html.contains("<li>external AVDs are read-only</li>"));
+}
+
+#[test]
+fn stale_errors_and_missing_snapshot_are_visible() {
+    let mut old = snapshot(Ok(fleet(vec![])), &[]);
+    old.collected_at = Instant::now() - Duration::from_secs(30);
+    let html = render(Some(&old), Instant::now(), 1_700_000_000);
+    assert!(html.contains("Stale observation."));
+    assert!(html.contains("No managed or external AVDs found."));
+
+    let fresh = render(Some(&snapshot(Ok(fleet(vec![])), &[])), Instant::now(), 0);
+    assert!(!fresh.contains("Stale observation."));
+
+    let mut no_adb = fleet(vec![]);
+    no_adb.adb_available = false;
+    no_adb.limit = None;
+    let html = render(Some(&snapshot(Ok(no_adb), &[])), Instant::now(), 0);
+    assert!(html.contains("ADB unavailable."));
+    assert!(html.contains("instance limit unreadable"));
+
+    let failed = render(
+        Some(&snapshot(Err("managed root <unreadable>".into()), &[])),
+        Instant::now(),
+        0,
+    );
+    assert!(failed.contains("Fleet status unavailable."));
+    assert!(failed.contains("managed root &lt;unreadable&gt;"));
+
+    assert!(render(None, Instant::now(), 0).contains("Collecting the first observation"));
+}
+
+#[test]
+fn api_reports_unavailable_values_as_null_not_zero() {
+    let fleet = fleet(vec![
+        instance("A", "managed", Lifecycle::Booting, &[1]),
+        instance("Idle", "managed", Lifecycle::Stopped, &[]),
+        instance("Ext", "external", Lifecycle::Ready, &[]),
+    ]);
+    let snapshot = snapshot(Ok(fleet), &[metric(1, None, Some(MIB))]);
+    let json: serde_json::Value =
+        serde_json::from_str(&api_json(&snapshot, Instant::now())).unwrap();
+    assert_eq!(json["cpu_unit"], "percent of one logical core");
+    assert_eq!(json["stale"], false);
+    assert_eq!(json["fleet_usage"]["cpu_percent"], serde_json::Value::Null);
+    assert_eq!(json["fleet_usage"]["resident_bytes"], MIB);
+    assert_eq!(
+        json["instance_usage"][0]["usage"]["cpu_percent"],
+        serde_json::Value::Null
+    );
+    assert_eq!(json["instance_usage"][1]["usage"]["processes"], 0);
+    assert_eq!(json["instance_usage"][2]["usage"], serde_json::Value::Null);
+    assert_eq!(json["counts"]["transitioning"], 1);
+    assert_eq!(json["fleet"]["instances"][0]["avd"], "A");
+}
+
+fn response_for(request: &str, snapshot: Option<Snapshot>) -> String {
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = thread::spawn(move || {
+        let empty = || crate::commands::devices::Inventory {
+            targets: vec![],
+            avds: vec![],
+            testlab_root: Some("/tmp/lab".into()),
+            testlab_exists: false,
+            testlab_evidence_exists: false,
+            testlab_managed_avd_count: 0,
+            testlab_avds: vec![],
+            managed_setup_status: None,
+            test_assets: vec![],
+            evidence_entries: vec![],
+            evidence_error: None,
+            adb_available: false,
+            reservations: vec![],
+            reservation_error: None,
+        };
+        respond(listener.accept().unwrap().0, snapshot.as_ref(), &empty).unwrap()
+    });
+    let mut stream = TcpStream::connect(addr).unwrap();
+    stream.write_all(request.as_bytes()).unwrap();
+    let mut response = String::new();
+    stream.read_to_string(&mut response).unwrap();
+    server.join().unwrap();
+    response
+}
+
+#[test]
+fn server_routes_only_loopback_get_requests() {
+    let get = |path: &str, host: &str| {
+        response_for(
+            &format!("GET {path} HTTP/1.1\r\nHost: {host}\r\n\r\n"),
+            Some(snapshot(Ok(fleet(vec![])), &[])),
+        )
+    };
+    assert!(get("/", "localhost").contains("200 OK"));
+    assert!(get("/", "127.0.0.1:8765").contains("Content-Security-Policy: default-src 'none'"));
+    let api = get("/api/fleet", "localhost");
+    assert!(api.contains("200 OK") && api.contains("application/json"));
+    let inventory = get("/inventory", "localhost");
+    assert!(inventory.contains("200 OK") && inventory.contains("Port Reservations"));
+    assert!(get("/other", "localhost").contains("404 Not Found"));
+    assert!(get("/", "attacker.example").contains("403 Forbidden"));
+    assert!(
+        response_for("POST / HTTP/1.1\r\nHost: localhost\r\n\r\n", None)
+            .contains("405 Method Not Allowed")
+    );
+    assert!(
+        response_for("GET /api/fleet HTTP/1.1\r\nHost: localhost\r\n\r\n", None)
+            .contains("503 Service Unavailable")
+    );
+    assert!(
+        response_for("GET / HTTP/1.1\r\nHost: localhost\r\n\r\n", None)
+            .contains("Collecting the first observation")
+    );
+}

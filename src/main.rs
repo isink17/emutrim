@@ -3,8 +3,10 @@ mod avd;
 mod cli;
 mod commands;
 mod control;
+mod dashboard;
 mod lifecycle;
 mod managed;
+mod metrics;
 mod output;
 mod platform;
 mod reservation;
@@ -85,7 +87,7 @@ fn run() -> io::Result<()> {
         }
         "tune-avd" => tune(args),
         "devices" => commands::devices::run(args),
-        "dashboard" if args.is_empty() => commands::devices::dashboard(),
+        "dashboard" if args.is_empty() => dashboard::run(),
         "dashboard" => Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             "usage: dashboard",

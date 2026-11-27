@@ -1,3 +1,4 @@
+use super::ProcessSample;
 use std::collections::HashSet;
 use std::io;
 use std::path::PathBuf;
@@ -637,6 +638,92 @@ pub fn tcp_listener_image(_port: u16) -> io::Result<Option<(u32, PathBuf)>> {
     ))
 }
 
+#[repr(C)]
+#[derive(Default)]
+struct ProcTaskInfo {
+    virtual_size: u64,
+    resident_size: u64,
+    total_user: u64,
+    total_system: u64,
+    threads_user: u64,
+    threads_system: u64,
+    counters: [i32; 12],
+}
+
+#[repr(C)]
+#[derive(Default)]
+struct MachTimebase {
+    numer: u32,
+    denom: u32,
+}
+
+extern "C" {
+    fn proc_pidinfo(
+        pid: i32,
+        flavor: i32,
+        arg: u64,
+        buffer: *mut std::ffi::c_void,
+        size: i32,
+    ) -> i32;
+    fn mach_timebase_info(info: *mut MachTimebase) -> i32;
+}
+
+const PROC_PIDTASKINFO: i32 = 4;
+
+fn running_start(pid: u32) -> io::Result<String> {
+    match native_status(pid)? {
+        NativeStatus::Running(start) => Ok(start),
+        NativeStatus::Zombie(_) | NativeStatus::Absent => Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            format!("process {pid} absent"),
+        )),
+    }
+}
+
+/// CPU times from `proc_pidinfo` are Mach absolute time units, not nanoseconds, on Apple
+/// Silicon; they are converted with the host timebase.
+pub fn process_sample(pid: u32) -> io::Result<ProcessSample> {
+    let start = running_start(pid)?;
+    let mut info = ProcTaskInfo::default();
+    let size = size_of::<ProcTaskInfo>() as i32;
+    let read = unsafe {
+        proc_pidinfo(
+            pid as i32,
+            PROC_PIDTASKINFO,
+            0,
+            (&mut info as *mut ProcTaskInfo).cast(),
+            size,
+        )
+    };
+    if read != size {
+        let error = io::Error::last_os_error();
+        return Err(if running_start(pid).is_err() {
+            io::Error::new(io::ErrorKind::NotFound, format!("process {pid} exited"))
+        } else {
+            io::Error::new(
+                error.kind(),
+                format!("process {pid} task info unreadable: {error}"),
+            )
+        });
+    }
+    if running_start(pid)? != start {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            format!("process {pid} was replaced during sampling"),
+        ));
+    }
+    let mut timebase = MachTimebase::default();
+    if unsafe { mach_timebase_info(&mut timebase) } != 0 || timebase.denom == 0 {
+        return Err(io::Error::other("mach timebase unavailable"));
+    }
+    let ticks = info.total_user as f64 + info.total_system as f64;
+    Ok(ProcessSample {
+        start,
+        cpu_seconds: ticks * f64::from(timebase.numer) / f64::from(timebase.denom) / 1e9,
+        resident_bytes: info.resident_size,
+    })
+}
+
 pub fn process_stats(_pid: u32) -> io::Result<super::ProcessStats> {
     Err(io::Error::new(
         io::ErrorKind::Unsupported,
@@ -647,6 +734,37 @@ pub fn process_stats(_pid: u32) -> io::Result<super::ProcessStats> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn process_sample_reads_identity_cpu_and_resident_memory() {
+        assert_eq!(std::mem::size_of::<ProcTaskInfo>(), 96);
+        let pid = std::process::id();
+        let first = process_sample(pid).unwrap();
+        assert_eq!(first.start, ProcessWatch::open(pid).unwrap().start_time());
+        assert!(
+            first.resident_bytes > 1024 * 1024,
+            "{}",
+            first.resident_bytes
+        );
+        let busy = Instant::now();
+        let mut spin = 0u64;
+        while busy.elapsed() < Duration::from_millis(200) {
+            spin = std::hint::black_box(spin.wrapping_add(1));
+        }
+        let second = process_sample(pid).unwrap();
+        let used = second.cpu_seconds - first.cpu_seconds;
+        assert!((0.1..2.0).contains(&used), "{used}");
+
+        let mut child = Command::new("/bin/sleep").arg("30").spawn().unwrap();
+        let sample = process_sample(child.id()).unwrap();
+        assert_ne!(sample.start, first.start);
+        child.kill().unwrap();
+        child.wait().unwrap();
+        assert_eq!(
+            process_sample(child.id()).unwrap_err().kind(),
+            io::ErrorKind::NotFound
+        );
+    }
 
     #[test]
     fn lsof_pid_parser_is_strict_and_deduplicates_same_owner() {

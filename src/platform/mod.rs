@@ -35,6 +35,17 @@ mod tests {
     }
 }
 
+/// One reading of a process for dashboard metrics. `start` identifies the process instance
+/// (start time), so a reused PID is never attributed to an earlier process.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ProcessSample {
+    pub start: String,
+    /// User plus system CPU time consumed since the process started, across all threads.
+    pub cpu_seconds: f64,
+    /// Host physical memory resident for the process (macOS resident size, Windows working set).
+    pub resident_bytes: u64,
+}
+
 #[derive(Clone, Copy, Debug, Default)]
 pub struct ProcessStats {
     pub pid: u32,
