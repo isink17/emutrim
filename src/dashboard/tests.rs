@@ -247,6 +247,8 @@ fn render_escapes_untrusted_values_and_has_no_untrusted_controls_or_scripts() {
     assert!(!html.contains("http-equiv=\"refresh\""));
     assert!(html.contains("fetch('/api/fleet'"));
     assert!(html.contains("finally(() => window.setTimeout(refresh, interval))"));
+    assert!(html.contains("data-live-error"));
+    assert!(html.contains("Live update failed; showing the last collected values."));
     assert!(!html.contains("<img"));
     assert!(!html.contains("<form") && !html.contains("<button"));
     assert!(html.contains("last start <span class=\"pill bad\">failed</span> 10s ago"));

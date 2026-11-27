@@ -486,6 +486,7 @@ main{max-width:1440px;margin:auto;padding:24px clamp(16px,3vw,40px) 44px}header{
 h1{font-size:1.5rem;letter-spacing:-.02em;margin:0}.brand{font:600 .72rem var(--mono);letter-spacing:.1em;color:var(--accent);text-transform:uppercase;margin-bottom:3px}.meta{color:var(--muted);font-size:.78rem;text-align:right}.meta code{font-size:.78rem}
 .cards{display:grid;grid-template-columns:repeat(7,minmax(0,1fr));gap:8px;margin-bottom:16px}.card{background:var(--surface);border:1px solid var(--border);border-radius:5px;padding:9px 10px;min-width:0}.label{color:var(--muted);font-size:.7rem;text-transform:uppercase;letter-spacing:.06em;font-weight:600}.value{font:600 1.35rem var(--mono);margin:3px 0;font-variant-numeric:tabular-nums;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}.note{color:var(--muted);font-size:.72rem;line-height:1.35}.bar{height:3px;background:var(--raised);margin-top:7px;overflow:hidden}.bar>i{display:block;height:100%;background:var(--accent)}
 .callout{border-radius:4px;padding:8px 11px;margin:0 0 12px;border:1px solid var(--border)}.callout.bad{background:var(--bad-bg);color:var(--bad)}.callout.warn{background:var(--warn-bg);color:var(--warn)}section{background:var(--surface);border:1px solid var(--border);border-radius:5px;overflow:hidden}
+.live-error[hidden]{display:none}
 .scroll{overflow-x:auto}table{width:100%;border-collapse:collapse;min-width:900px}th{font-size:.69rem;text-transform:uppercase;letter-spacing:.06em;color:var(--muted);text-align:left;background:var(--raised);padding:8px 11px}td{padding:10px 11px;border-top:1px solid var(--border);vertical-align:top}.num{text-align:right;font-family:var(--mono);font-variant-numeric:tabular-nums;white-space:nowrap}th.num{text-align:right}code{font:.85em var(--mono)}.avd{font-weight:600;font-family:var(--mono)}
 .tags{display:flex;gap:6px;align-items:center;margin-top:4px;flex-wrap:wrap}.external td{background:color-mix(in srgb,var(--ext-bg) 48%,transparent)}tr.external td:first-child{box-shadow:inset 3px 0 var(--ext)}
 .pill{display:inline-block;border:1px solid currentColor;border-radius:3px;padding:1px 5px;font-size:.7rem;font-weight:600;white-space:nowrap}.pill.good{background:var(--good-bg);color:var(--good)}.pill.warn{background:var(--warn-bg);color:var(--warn)}.pill.bad{background:var(--bad-bg);color:var(--bad)}.pill.neutral{background:var(--raised);color:var(--muted)}.pill.ext{background:var(--ext-bg);color:var(--ext)}
@@ -517,12 +518,18 @@ const LIVE_SCRIPT: &str = r#"
     setCard('Host memory', usage.resident_bytes == null ? 'unavailable' : `${Math.round(usage.resident_bytes / 1048576)} MiB`);
     const meta = document.querySelector('[data-live-meta]');
     if (meta) meta.textContent = `Observed ${new Date(data.collected_unix * 1000).toISOString().slice(11, 19)} UTC (${ago(Math.floor(data.age_ms / 1000))}) · collection ${data.collection_ms} ms`;
+    const error = document.querySelector('[data-live-error]');
+    if (error) { error.hidden = !data.stale; error.textContent = data.stale ? 'The latest collection is stale; values may no longer be current.' : ''; }
     document.body.classList.toggle('stale', Boolean(data.stale));
   };
   const refresh = () => fetch('/api/fleet', { cache: 'no-store' })
     .then((response) => response.ok ? response.json() : Promise.reject(new Error('collection unavailable')))
     .then(update)
-    .catch(() => document.body.classList.add('stale'))
+    .catch(() => {
+      const error = document.querySelector('[data-live-error]');
+      if (error) { error.hidden = false; error.textContent = 'Live update failed; showing the last collected values.'; }
+      document.body.classList.add('stale');
+    })
     .finally(() => window.setTimeout(refresh, interval));
   refresh();
 })();
@@ -647,7 +654,7 @@ fn render(snapshot: Option<&Snapshot>, now: Instant, now_unix: u64) -> String {
     page(
         "",
         &format!(
-            "{header}{notices}<div class=\"cards\">{cards}</div><section>{table}</section><footer>CPU: share of one logical core over the last sampling interval ({}s); host memory: resident memory of the managed Emulator processes, not configured guest RAM. Shared helpers without an AVD (for example netsimd) are not attributed. Page refreshes every {REFRESH_SECONDS}s.</footer>",
+            "{header}<p class=\"callout warn live-error\" data-live-error hidden></p>{notices}<div class=\"cards\">{cards}</div><section>{table}</section><footer>CPU: share of one logical core over the last sampling interval ({}s); host memory: resident memory of the managed Emulator processes, not configured guest RAM. Shared helpers without an AVD (for example netsimd) are not attributed. Live values poll every {REFRESH_SECONDS}s.</footer>",
             COLLECT_INTERVAL.as_secs()
         ),
     )
