@@ -94,6 +94,36 @@ To reproduce: wrap each `lsof`/`ps` invocation, `sysctl` probe, ADB query and co
 
 All stops and resets succeeded. Afterwards `restart` reported `ready` on 5588 with reservation `verified-active` and `restart succeeded`; every start reused retired pair 5588 and each stop left no live reservation.
 
+### Fleet dashboard (ET-15, macOS arm64, 2026-11-27)
+
+Release build of `feature/et15-fleet-dashboard`, dev root `.emutrim-dev`, managed AVD `EmuTrim_Mac_B` (API 37, 4096 MB guest RAM) plus two external AVDs; `/api/fleet` polled while lifecycle commands ran.
+
+- No emulator: B `stopped`, externals `stopped` and marked read-only, fleet 0/10, fleet CPU 0.0% and memory 0 MiB with 0 processes; B's CPU and memory cells show no value rather than zero.
+- `start EmuTrim_Mac_B --managed --headless` (Quick Boot, 7.2 s): `starting` (process, no transport) → `booting` (start operation still recorded, observed ready) → `ready` on `emulator-5588`. The first reading of the new process had memory but no CPU ("CPU needs a second sample").
+- Running: one attributed process (`qemu-system-aarch64-headless`); resident memory matched `ps` RSS (533 069 824 B vs 521 232 KiB a moment later) and was 0.5–1.05 GiB against 4096 MB guest RAM. Over 31.2 s the mean of 15 dashboard CPU readings was 99.0% (14.0–285.5%) against 102.4% from the change in `ps` cumulative CPU time.
+- `stop EmuTrim_Mac_B` (exit 0): `ready` → `stopping` (observed `starting` once the transport left) → CPU unavailable while the process exited → `stopped`, last stop `succeeded`.
+- Latency with B running (200 requests each): `/` mean 1.43 ms, p95 3.62 ms, max 17.3 ms; `/api/fleet` mean 1.52 ms, p95 3.22 ms, max 20.4 ms; `/inventory` (synchronous inventory) mean 108 ms. Background collection took 107–193 ms (p50 134 ms) per 2 s cycle.
+- Overhead with B running, 62 s under `/usr/bin/time -l`: 0.88 s user + 2.42 s sys including reaped helpers (5.3% of one core), maximum resident set 9.3 MB; the dashboard process alone used 0.40% of one core by `ps`. Most of the cost is the two `ps -axww` listings and the console `lsof` per cycle.
+
+Screenshots of these runs were taken in light and dark themes at 1440 px and 500 px; they are not committed.
+
+### ET-15 two-managed-instance closure (macOS arm64, 2026-11-27)
+
+The final live dashboard acceptance used the existing managed AVDs `EmuTrim_Mac_B` and
+`EmuTrim_Mac_C` with the shared managed SDK. Both reached `ready` concurrently and were
+observed with authenticated transports and native Emulator process identities (`emulator-5596`
+and `emulator-5598`). A restart of C while B stayed ready produced the transition view
+(`emulator-5600`, `booting`/`observed ready`). The captured evidence is retained locally at:
+
+- `.emutrim-dev/evidence/et15-design-polish/dashboard-live-two-managed.png`
+- `.emutrim-dev/evidence/et15-design-polish/dashboard-transition-c-booting.png`
+
+The first attempts were run as short-lived agent command sessions. Those sessions reaped the
+successful emulator children after the start commands exited, leaving their reservation records
+unavailable for automatic reuse. Re-running under a held parent session kept both processes alive;
+the orphaned pairs were recorded under ET-42 and were not edited or recovered. Final cleanup used
+exact serial ownership-aware stops.
+
 ## Outstanding before release
 
 - Release CI across Windows, macOS and Linux.

@@ -103,7 +103,7 @@ emutrim devices --json
 emutrim dashboard
 ```
 
-`devices` reports connected ADB targets, installed AVDs, and available test-lab evidence inventory. It does not start ADB. `dashboard` serves a read-only Device Manager at `http://127.0.0.1:8765` on localhost. It presents connected targets, AVDs, reservation/quarantine inventory, and Test Lab inventory; it does not control emulator lifecycle.
+`devices` reports connected ADB targets, installed AVDs, and available test-lab evidence inventory. It does not start ADB. `dashboard` serves a read-only fleet dashboard at `http://127.0.0.1:8765` on localhost: managed and external AVDs with lifecycle state, operations, concurrency, and host CPU and resident memory per managed instance (`/api/fleet` returns the same as JSON). `/inventory` lists connected targets, reservation/quarantine inventory, and Test Lab inventory. It does not control emulator lifecycle.
 
 ## Reversible test profile
 
@@ -129,7 +129,7 @@ Use `slim` options to tailor the profile: repeat `--keep=PACKAGE` to preserve pa
 | Command | Behavior |
 | --- | --- |
 | `devices [--json]` | Read-only inventory of connected targets, installed AVDs, and test-lab evidence; does not start ADB. |
-| `dashboard` | Serve the read-only local Device Manager at `http://127.0.0.1:8765`. |
+| `dashboard` | Serve the read-only local fleet dashboard at `http://127.0.0.1:8765`. |
 | `doctor [AVD] [--serial=SERIAL] [--managed] [--json]` | Diagnose SDK, emulator, ADB, AVD, image/config/RAM, optional target, and saved state. |
 | `status <SERIAL> [--json]` | Inspect one exact transport, identity, boot state, AVD, saved state, and ownership. |
 | `list-avds [--managed] [--json]` | List installed AVDs in the selected environment. |

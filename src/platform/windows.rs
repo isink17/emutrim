@@ -1,4 +1,4 @@
-use super::ProcessStats;
+use super::{ProcessSample, ProcessStats};
 use std::collections::HashMap;
 use std::ffi::c_void;
 use std::fs::{self, File, OpenOptions};
@@ -25,6 +25,7 @@ const TCP_TABLE_OWNER_PID_LISTENER: u32 = 3;
 const MIB_TCP_STATE_LISTEN: u32 = 2;
 const ERROR_INSUFFICIENT_BUFFER: u32 = 122;
 const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
+const STILL_ACTIVE: u32 = 259;
 const SYNCHRONIZE: u32 = 0x0010_0000;
 const WAIT_OBJECT_0: u32 = 0;
 const WAIT_TIMEOUT: u32 = 258;
@@ -2112,6 +2113,43 @@ fn filetime_ticks(value: &FileTime) -> u64 {
 
 fn cpu_seconds(kernel_ticks: u64, user_ticks: u64) -> f64 {
     (kernel_ticks + user_ticks) as f64 / 10_000_000.0
+}
+
+pub fn process_sample(pid: u32) -> io::Result<ProcessSample> {
+    let Some(process) = open_process(pid, PROCESS_QUERY_LIMITED_INFORMATION)? else {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            format!("process {pid} absent"),
+        ));
+    };
+    let mut code = 0;
+    if unsafe { GetExitCodeProcess(process.0, &mut code) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if code != STILL_ACTIVE {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            format!("process {pid} exited"),
+        ));
+    }
+    let mut creation: FileTime = unsafe { zeroed() };
+    let mut exit: FileTime = unsafe { zeroed() };
+    let mut kernel: FileTime = unsafe { zeroed() };
+    let mut user: FileTime = unsafe { zeroed() };
+    if unsafe { GetProcessTimes(process.0, &mut creation, &mut exit, &mut kernel, &mut user) } == 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    let mut memory: ProcessMemoryCountersEx = unsafe { zeroed() };
+    memory.cb = size_of::<ProcessMemoryCountersEx>() as u32;
+    if unsafe { GetProcessMemoryInfo(process.0, &mut memory, memory.cb) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(ProcessSample {
+        start: format!("win-creation:{}", filetime_ticks(&creation)),
+        cpu_seconds: cpu_seconds(filetime_ticks(&kernel), filetime_ticks(&user)),
+        resident_bytes: memory.working_set_size as u64,
+    })
 }
 
 pub fn process_stats(pid: u32) -> io::Result<ProcessStats> {

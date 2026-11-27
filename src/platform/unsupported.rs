@@ -1,4 +1,4 @@
-use super::ProcessStats;
+use super::{ProcessSample, ProcessStats};
 use std::io;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
@@ -64,5 +64,12 @@ pub fn process_stats(_pid: u32) -> io::Result<ProcessStats> {
     Err(io::Error::new(
         io::ErrorKind::Unsupported,
         "native process stats are currently supported on Windows only",
+    ))
+}
+
+pub fn process_sample(_pid: u32) -> io::Result<ProcessSample> {
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "process metrics are not implemented on this platform",
     ))
 }

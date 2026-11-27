@@ -22,7 +22,7 @@ pub fn command_help(command: &str, args: &[String]) -> Option<&'static str> {
     }
     Some(match command {
         "devices" => "Usage: emutrim devices [--json]\n\nRead-only inventory of connected ADB targets, installed AVDs, and the EmuTrim test-lab root. Does not start the ADB server.",
-        "dashboard" => "Usage: emutrim dashboard\n\nServe the read-only Device Manager on 127.0.0.1:8765.",
+        "dashboard" => "Usage: emutrim dashboard\n\nServe the read-only fleet dashboard on 127.0.0.1:8765 (/ fleet, /api/fleet JSON, /inventory targets, reservations and test lab).",
         "start" => "Usage: emutrim start <AVD> [--managed] [--ram=N] [--reservation-port=N] [--reservation-sha256=HEX] [--no-slim] [--cold-boot] [--timings] [--headless]\n\n--headless adds -no-window. --ram=N sets RAM in MB; omitted uses AVD's configured RAM. --reservation-port selects one exact console/ADB pair and fails closed when unavailable. --reservation-sha256 additionally requires the exact Windows RETIRED record hash and AVD identity under the namespace lock; it requires --reservation-port. --no-slim skips slimming after boot. --cold-boot bypasses Quick Boot for this launch. --timings reports startup phases.",
         "status" => "Usage: emutrim status <SERIAL> [--json]\n\nSERIAL is required. Reports transport, emulator/physical/unknown identity, available boot and saved state, AVD name, and managed/external/unknown ownership. Physical devices are read-only.",
         "stop" => "Usage: emutrim stop <SERIAL|AVD>\n\nSERIAL targets exact emulator. AVD name requires one exact authenticated console match. Physical devices are refused; shutdown does not require boot completion. Existing stopped AVD reports already stopped; ambiguous identity refuses.",
