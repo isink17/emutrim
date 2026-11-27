@@ -472,7 +472,8 @@ fn instance_row(
 
 fn card(label: &str, value: &str, note: &str) -> String {
     format!(
-        "<div class=\"card\"><div class=\"label\">{}</div><div class=\"value\">{value}</div><div class=\"note\">{note}</div></div>",
+        "<div class=\"card\" data-card=\"{}\"><div class=\"label\">{}</div><div class=\"value\">{value}</div><div class=\"note\">{note}</div></div>",
+        esc(label),
         esc(label)
     )
 }
@@ -495,9 +496,37 @@ h1{font-size:1.5rem;letter-spacing:-.02em;margin:0}.brand{font:600 .72rem var(--
 
 fn page(title_suffix: &str, body: &str) -> String {
     format!(
-        "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width, initial-scale=1\"><meta name=\"color-scheme\" content=\"light dark\"><meta http-equiv=\"refresh\" content=\"{REFRESH_SECONDS}\"><title>EmuTrim Fleet{title_suffix}</title><style>{STYLE}</style></head><body><main>{body}</main></body></html>"
+        "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width, initial-scale=1\"><meta name=\"color-scheme\" content=\"light dark\"><title>EmuTrim Fleet{title_suffix}</title><style>{STYLE}</style></head><body><main>{body}</main><script nonce=\"emutrim-live\">{LIVE_SCRIPT}</script></body></html>"
     )
 }
+
+const LIVE_SCRIPT: &str = r#"
+(() => {
+  const interval = 3000;
+  const card = (name) => document.querySelector(`[data-card="${name}"] .value`);
+  const setCard = (name, value) => { const node = card(name); if (node) node.textContent = value; };
+  const ago = (seconds) => seconds < 60 ? `${seconds}s ago` : `${Math.floor(seconds / 60)}m ago`;
+  const update = (data) => {
+    const counts = data.counts || {};
+    setCard('Running', counts.running ?? 'unavailable');
+    setCard('Transitioning', counts.transitioning ?? 'unavailable');
+    setCard('Stopped', counts.stopped ?? 'unavailable');
+    setCard('External', counts.external ?? 'unavailable');
+    const usage = data.fleet_usage || {};
+    setCard('Fleet CPU', usage.cpu_percent == null ? 'unavailable' : `${usage.cpu_percent.toFixed(1)}%`);
+    setCard('Host memory', usage.resident_bytes == null ? 'unavailable' : `${Math.round(usage.resident_bytes / 1048576)} MiB`);
+    const meta = document.querySelector('[data-live-meta]');
+    if (meta) meta.textContent = `Observed ${new Date(data.collected_unix * 1000).toISOString().slice(11, 19)} UTC (${ago(Math.floor(data.age_ms / 1000))}) · collection ${data.collection_ms} ms`;
+    document.body.classList.toggle('stale', Boolean(data.stale));
+  };
+  const refresh = () => fetch('/api/fleet', { cache: 'no-store' })
+    .then((response) => response.ok ? response.json() : Promise.reject(new Error('collection unavailable')))
+    .then(update)
+    .catch(() => document.body.classList.add('stale'))
+    .finally(() => window.setTimeout(refresh, interval));
+  refresh();
+})();
+"#;
 
 fn render(snapshot: Option<&Snapshot>, now: Instant, now_unix: u64) -> String {
     let Some(snapshot) = snapshot else {
@@ -515,7 +544,7 @@ fn render(snapshot: Option<&Snapshot>, now: Instant, now_unix: u64) -> String {
         ));
     }
     let header = format!(
-        "<header><div><div class=\"brand\">EmuTrim</div><h1>Fleet</h1></div><div class=\"meta\">Read-only · loopback · <a href=\"/inventory\">Inventory</a> · <a href=\"/api/fleet\">JSON</a><br>Observed {} ({}s ago) · collection {} ms</div></header>",
+        "<header><div><div class=\"brand\">EmuTrim</div><h1>Fleet</h1></div><div class=\"meta\">Read-only · loopback · <a href=\"/inventory\">Inventory</a> · <a href=\"/api/fleet\">JSON</a><br><span data-live-meta>Observed {} ({}s ago) · collection {} ms</span></div></header>",
         clock(snapshot.collected_unix),
         age.as_secs(),
         snapshot.collection_ms
@@ -698,7 +727,7 @@ fn respond(
             _ => ("404 Not Found", plain, "Not found".to_owned()),
         }
     };
-    write!(stream, "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nContent-Security-Policy: default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'\r\n\r\n{body}", body.len())
+    write!(stream, "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nContent-Security-Policy: default-src 'none'; style-src 'unsafe-inline'; script-src 'nonce-emutrim-live'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'\r\n\r\n{body}", body.len())
 }
 
 #[cfg(test)]

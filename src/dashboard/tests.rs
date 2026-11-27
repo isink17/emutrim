@@ -222,7 +222,7 @@ fn byte_units_are_binary_and_explicit() {
 }
 
 #[test]
-fn render_escapes_untrusted_values_and_has_no_controls_or_scripts() {
+fn render_escapes_untrusted_values_and_has_no_untrusted_controls_or_scripts() {
     let mut hostile = instance("<img src=x>&", "managed", Lifecycle::Failed, &[]);
     hostile.reasons = vec!["<script>alert(1)</script>".into()];
     hostile.api = Some("\"35\"".into());
@@ -243,7 +243,10 @@ fn render_escapes_untrusted_values_and_has_no_controls_or_scripts() {
     assert!(html.contains("&lt;script&gt;alert(1)&lt;/script&gt;"));
     assert!(html.contains("ADB: &lt;bad&gt;"));
     assert!(html.contains("&quot;&gt;&lt;b&gt;boom"));
-    assert!(!html.contains("<script"));
+    assert!(html.contains("<script nonce=\"emutrim-live\">"));
+    assert!(!html.contains("http-equiv=\"refresh\""));
+    assert!(html.contains("fetch('/api/fleet'"));
+    assert!(html.contains("finally(() => window.setTimeout(refresh, interval))"));
     assert!(!html.contains("<img"));
     assert!(!html.contains("<form") && !html.contains("<button"));
     assert!(html.contains("last start <span class=\"pill bad\">failed</span> 10s ago"));
