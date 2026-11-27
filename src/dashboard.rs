@@ -465,7 +465,8 @@ fn instance_row(
         )
     };
     format!(
-        "<tr class=\"{}\"><td><div class=\"avd\">{}</div><div class=\"tags\">{ownership}<span class=\"muted small\">API {}</span></div></td><td>{target}</td><td>{state}{reasons}</td><td>{}</td>{}<td class=\"num\">{}</td></tr>",
+        "<tr data-instance-key=\"{}\" class=\"{}\"><td><div class=\"avd\">{}</div><div class=\"tags\">{ownership}<span class=\"muted small\">API {}</span></div></td><td>{target}</td><td>{state}{reasons}</td><td>{}</td>{}<td class=\"num\">{}</td></tr>",
+        esc(&format!("{}|{}", instance.ownership, instance.avd)),
         if external { "external" } else { "" },
         esc(&instance.avd),
         instance.api.as_deref().map(esc).unwrap_or_else(|| "?".into()),
@@ -504,7 +505,7 @@ h1{font-size:1.5rem;letter-spacing:-.02em;margin:0}.brand{font:600 .72rem var(--
 
 fn page(title_suffix: &str, body: &str) -> String {
     format!(
-        "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width, initial-scale=1\"><meta name=\"color-scheme\" content=\"light dark\"><title>EmuTrim Fleet{title_suffix}</title><style>{STYLE}</style></head><body><main>{body}</main><script nonce=\"emutrim-live\">{LIVE_SCRIPT}</script></body></html>"
+        "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width, initial-scale=1\"><meta name=\"color-scheme\" content=\"light dark\"><title>EmuTrim Fleet{title_suffix}</title><link rel=\"stylesheet\" href=\"/dashboard.css\"></head><body><main>{body}</main><script src=\"/dashboard.js\" defer></script></body></html>"
     )
 }
 
@@ -525,14 +526,24 @@ const LIVE_SCRIPT: &str = r#"
     setCard('Fleet CPU', usage.cpu_percent == null ? 'unavailable' : `${usage.cpu_percent.toFixed(1)}%`);
     setCard('Host memory', usage.resident_bytes == null ? 'unavailable' : `${Math.round(usage.resident_bytes / 1048576)} MiB`);
     const rows = document.querySelector('[data-live-rows]');
-    if (rows && data.fleet) rows.innerHTML = data.fleet.instances.map((instance) => {
+    if (rows && data.fleet) {
+      const existing = new Map([...rows.children].map((row) => [row.dataset.instanceKey, row]));
+      const fragment = document.createDocumentFragment();
+      data.fleet.instances.forEach((instance) => {
       const own = instance.ownership === 'managed';
+      const key = `${instance.ownership}|${instance.avd}`;
       const item = (data.instance_usage || []).find((candidate) => candidate.avd === instance.avd);
       const value = item && item.usage ? item.usage : {};
       const cpu = !own ? 'not measured' : value.cpu_percent == null ? 'unavailable' : `${value.cpu_percent.toFixed(1)}%`;
       const memory = !own ? 'not measured' : value.resident_bytes == null ? 'unavailable' : `${Math.round(value.resident_bytes / 1048576)} MiB`;
-      return `<tr class="${own ? '' : 'external'}"><td><div class="avd">${esc(instance.avd)}</div><div class="tags"><span class="pill ${own ? 'neutral' : 'ext'}">${own ? 'managed' : 'external · read-only'}</span><span class="muted small">API ${esc(instance.api || '?')}</span></div></td><td>${esc(instance.serial || '—')}</td><td><span class="pill">${esc(instance.lifecycle)}</span></td><td class="muted">${esc(instance.last_operation ? 'last operation' : '—')}</td><td class="num">${cpu}</td><td class="num">${memory}</td><td class="num">${instance.ram_mb == null ? '—' : `${instance.ram_mb} MB`}</td></tr>`;
-    }).join('');
+      const row = existing.get(key) || document.createElement('tr');
+      row.dataset.instanceKey = key;
+      row.className = own ? '' : 'external';
+      row.innerHTML = `<td><div class="avd">${esc(instance.avd)}</div><div class="tags"><span class="pill ${own ? 'neutral' : 'ext'}">${own ? 'managed' : 'external · read-only'}</span><span class="muted small">API ${esc(instance.api || '?')}</span></div></td><td>${esc(instance.serial || '—')}</td><td><span class="pill">${esc(instance.lifecycle)}</span></td><td class="muted">${esc(instance.last_operation ? 'last operation' : '—')}</td><td class="num">${cpu}</td><td class="num">${memory}</td><td class="num">${instance.ram_mb == null ? '—' : `${instance.ram_mb} MB`}</td>`;
+      fragment.append(row);
+    });
+      rows.replaceChildren(fragment);
+    }
     const meta = document.querySelector('[data-live-meta]');
     if (meta) meta.textContent = `Observed ${new Date(data.collected_unix * 1000).toISOString().slice(11, 19)} UTC (${ago(Math.floor(data.age_ms / 1000))}) · collection ${data.collection_ms} ms`;
     const error = document.querySelector('[data-live-error]');
@@ -731,6 +742,12 @@ fn respond(
                 "text/html; charset=utf-8",
                 render(snapshot, Instant::now(), unix_now()),
             ),
+            "/dashboard.css" => ("200 OK", "text/css; charset=utf-8", STYLE.to_owned()),
+            "/dashboard.js" => (
+                "200 OK",
+                "application/javascript; charset=utf-8",
+                LIVE_SCRIPT.to_owned(),
+            ),
             "/api/fleet" => match snapshot {
                 Some(snapshot) => (
                     "200 OK",
@@ -751,7 +768,7 @@ fn respond(
             _ => ("404 Not Found", plain, "Not found".to_owned()),
         }
     };
-    write!(stream, "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nContent-Security-Policy: default-src 'none'; style-src 'unsafe-inline'; script-src 'nonce-emutrim-live'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'\r\n\r\n{body}", body.len())
+    write!(stream, "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nContent-Security-Policy: default-src 'none'; style-src 'self'; script-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'\r\n\r\n{body}", body.len())
 }
 
 #[cfg(test)]

@@ -248,12 +248,14 @@ fn render_escapes_untrusted_values_and_has_no_untrusted_controls_or_scripts() {
     assert!(html.contains("&lt;script&gt;alert(1)&lt;/script&gt;"));
     assert!(html.contains("ADB: &lt;bad&gt;"));
     assert!(html.contains("&quot;&gt;&lt;b&gt;boom"));
-    assert!(html.contains("<script nonce=\"emutrim-live\">"));
+    assert!(html.contains("<script src=\"/dashboard.js\" defer></script>"));
+    assert!(html.contains("<link rel=\"stylesheet\" href=\"/dashboard.css\">"));
+    assert!(!html.contains("nonce="));
     assert!(!html.contains("http-equiv=\"refresh\""));
-    assert!(html.contains("fetch('/api/fleet'"));
-    assert!(html.contains("finally(() => window.setTimeout(refresh, interval))"));
+    assert!(LIVE_SCRIPT.contains("fetch('/api/fleet'"));
+    assert!(LIVE_SCRIPT.contains("finally(() => window.setTimeout(refresh, interval))"));
     assert!(html.contains("data-live-error"));
-    assert!(html.contains("Live update failed; showing the last collected values."));
+    assert!(LIVE_SCRIPT.contains("Live update failed; showing the last collected values."));
     assert!(!html.contains("<img"));
     assert!(!html.contains("<form") && !html.contains("<button"));
     assert!(html.contains("last start <span class=\"pill bad\">failed</span> 10s ago"));
@@ -304,7 +306,7 @@ fn external_instances_are_marked_read_only_and_not_measured() {
         Instant::now(),
         1_700_000_000,
     );
-    assert!(html.contains("<tr class=\"external\">"));
+    assert!(html.contains("class=\"external\""));
     assert!(html.contains("external · read-only"));
     assert!(html.contains(">not measured<"));
     assert!(!html.contains("<li>external AVDs are read-only</li>"));
@@ -402,7 +404,13 @@ fn server_routes_only_loopback_get_requests() {
         )
     };
     assert!(get("/", "localhost").contains("200 OK"));
-    assert!(get("/", "127.0.0.1:8765").contains("Content-Security-Policy: default-src 'none'"));
+    let page = get("/", "127.0.0.1:8765");
+    assert!(page.contains(
+        "Content-Security-Policy: default-src 'none'; style-src 'self'; script-src 'self'"
+    ));
+    assert!(!page.contains("unsafe-inline") && !page.contains("unsafe-eval"));
+    assert!(get("/dashboard.js", "localhost").contains("200 OK"));
+    assert!(get("/dashboard.css", "localhost").contains("200 OK"));
     let api = get("/api/fleet", "localhost");
     assert!(api.contains("200 OK") && api.contains("application/json"));
     let inventory = get("/inventory", "localhost");
