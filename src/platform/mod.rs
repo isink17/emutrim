@@ -33,7 +33,12 @@ pub(crate) fn diagnostic_process_alive(pid: u32, identity: &str) -> io::Result<O
 
 #[cfg(not(any(windows, target_os = "macos")))]
 pub(crate) fn diagnostic_process_alive(_pid: u32, _identity: &str) -> io::Result<Option<bool>> {
-    Ok(None)
+    unsupported::diagnostic_process_alive(_pid, _identity)
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
+pub(crate) fn diagnostic_process_start_identity(pid: u32) -> io::Result<Option<String>> {
+    unsupported::diagnostic_process_start_identity(pid)
 }
 
 pub const fn supports_verified_integrated_start() -> bool {

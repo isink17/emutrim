@@ -795,7 +795,16 @@ fn wait_for_launch<P: LaunchProcess>(
         }
         #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
         {
-            None
+            #[cfg(any(target_os = "linux", target_os = "android"))]
+            {
+                platform::diagnostic_process_start_identity(launch_pid)
+                    .ok()
+                    .flatten()
+            }
+            #[cfg(not(any(target_os = "linux", target_os = "android")))]
+            {
+                None
+            }
         }
     };
     if let Some(attempt) = diagnostics {
@@ -1105,7 +1114,18 @@ fn wait_for_job_launch(
             .diagnostic_tail()
             .or_else(|| diagnostics.and_then(|attempt| attempt.output_tail().ok()));
         with_job_diagnostic_tail(error, tail, child.diagnostic_read_error())
-    })?;
+    });
+    let boot = match boot {
+        Ok(boot) => boot,
+        Err(error) => {
+            if let Ok(Some(code)) = child.try_wait() {
+                if let Some(attempt) = diagnostics {
+                    attempt.child_exit(crate::launch_diagnostics::ChildExitStatus::Code(code));
+                }
+            }
+            return Err(error);
+        }
+    };
     match boot {
         crate::BootWait::Ready => {}
         crate::BootWait::TimedOut => {

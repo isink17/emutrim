@@ -442,7 +442,7 @@ fn read_tail(path: &Path, limit: u64) -> io::Result<Vec<u8>> {
 
 #[cfg(windows)]
 fn clean_tail(bytes: Vec<u8>) -> String {
-    String::from_utf8_lossy(&bytes)
+    sanitize_text(&String::from_utf8_lossy(&bytes))
         .chars()
         .map(|ch| {
             if ch == '\n' || ch == '\r' || ch == '\t' {
@@ -653,7 +653,38 @@ fn sanitize_text(text: &str) -> String {
             clean = clean.replace(&path.to_string_lossy().to_string(), "<LOCAL_PATH>");
         }
     }
-    clean.replace('\0', "�")
+    clean
+        .lines()
+        .map(|line| {
+            if [
+                "ssh-rsa",
+                "ssh-ed25519",
+                "AAAAB3NzaC1yc2E",
+                "BEGIN PRIVATE KEY",
+            ]
+            .iter()
+            .any(|marker| line.contains(marker))
+            {
+                return "<REDACTED_KEY_LINE>".to_owned();
+            }
+            let mut line = line.to_owned();
+            for marker in ["token", "password", "secret", "credential", "authorization"] {
+                let lower = line.to_ascii_lowercase();
+                if let Some(start) = lower.find(marker) {
+                    if let Some(separator) = line[start..].find(['=', ':']) {
+                        let value_start = start + separator + 1;
+                        let value_end = line[value_start..]
+                            .find(char::is_whitespace)
+                            .map(|end| value_start + end)
+                            .unwrap_or(line.len());
+                        line.replace_range(value_start..value_end, "<REDACTED>");
+                    }
+                }
+            }
+            line.replace('\0', "�")
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 fn now_ms() -> u128 {
