@@ -4,7 +4,7 @@ This describes the code on `release/v1.0` as of 2026-11-23. Paths are under `src
 
 ## Shape
 
-One binary crate with blocking, event-driven I/O. The only dependencies are `serde` and `serde_json`. No async runtime. Platform code is chosen at compile time with `cfg`.
+One binary crate with blocking, event-driven I/O. Dependencies are `serde`, `serde_json`, and `getrandom`; `getrandom` is narrowly required for the dashboard's 32-byte OS-backed CSRF token and uses the platform CSPRNG on supported targets. If token generation fails, dashboard startup and mutation authorization fail closed. No async runtime. Platform code is chosen at compile time with `cfg`.
 
 ```mermaid
 flowchart LR

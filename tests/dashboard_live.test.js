@@ -85,6 +85,7 @@ test('expired result releases pending state and stale result cannot settle a new
   assert.equal(h.row.dataset.pending, '1');
   assert.equal(h.row.dataset.operationId, 'new');
   h.row.dataset.operationId = 'old';
+  h.button.disabled = true;
   h.tick();
   h.resolveFleet();
   await flush(); await flush();
@@ -98,4 +99,5 @@ test('expired result releases pending state and stale result cannot settle a new
   await flush(); await flush();
   assert.equal(h.row.dataset.pending, undefined);
   assert.equal(h.row.dataset.operationId, undefined);
+  assert.equal(h.button.disabled, true);
 });

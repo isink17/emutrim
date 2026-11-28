@@ -2,13 +2,19 @@
 
 Date: 2026-11-28
 
-This document is part of the clean candidate commit. Exact HEAD, base, binary
-hash, and worktree status are recorded in the release evidence archive.
+This document records historical runtime acceptance separately from final-candidate
+validation. Exact revisions and command exit statuses are recorded in the release
+evidence archive.
 
 Base: `033970baa054f76a9d535c1b4135406028106e8c`
 Target: `release/v1.0`
 
-## Current candidate evidence
+## Historical disposable macOS runtime evidence
+
+The following B/C browser acceptance was executed against the earlier runtime
+acceptance revision recorded in the prior evidence package, not rerun for the
+final frontend-only closure commits. It is retained as provenance, not claimed
+as fresh final-candidate runtime evidence.
 
 The clean release binary was built from the final committed candidate with the
 disposable managed SDK and AVDs `EmuTrim_Mac_B` and `EmuTrim_Mac_C`.
@@ -31,15 +37,18 @@ reservation files were manually edited.
 ## Validation
 
 - `cargo fmt --check`: passed
-- `cargo test`: 428 passed (423 unit + 5 CLI)
+- `cargo test`: 424 unit + 5 CLI passed on final candidate `c9d5264ff5ad5d1b293adba93d6640559b42402d`
 - native Clippy with `-D warnings`: passed
 - release build: passed
 - Windows cross-target Clippy: passed
 - Android `aarch64-linux-android` check: passed with two pre-existing dead-code warnings
 - `git diff --check`: passed
 
-Test inventory against the exact release baseline remains 419 unit + 5 CLI;
-new focused dashboard tests are included in the final candidate inventory.
+Final candidate inventory: 424 unit + 5 CLI. The Node behavioral harness is a
+separate 2-test suite and executes the embedded production `LIVE_SCRIPT`.
+
+Final candidate source/runtime revisions are distinct: the historical B/C
+runtime observations above are not newly executed at `c9d5264ff5ad5d1b293adba93d6640559b42402d`.
 
 Qualification: `LOCAL_MAC_VALIDATED` plus owner-authorized disposable macOS
 dashboard runtime evidence. Windows native runtime and release CI remain

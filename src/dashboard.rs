@@ -771,7 +771,7 @@ const LIVE_SCRIPT: &str = r#"
     else { if (parts.serial.matches('code')) { const replacement = parts.serial.parentElement; text(replacement, '—'); parts.serial = replacement; } else text(parts.serial, '—'); }
     text(parts.state, instance.lifecycle);
     const status = row.querySelector('[data-control-status]');
-    if (!instance.active_operation && row.dataset.pending && !row.dataset.operationId) {
+    if (!instance.active_operation && row.dataset.operationUnavailable) {
       status.textContent = 'operation result unavailable';
     }
     const controls = row.querySelector('[data-controls]');
@@ -797,6 +797,9 @@ const LIVE_SCRIPT: &str = r#"
     }
     if (row.dataset.pending) {
       status.textContent = 'operation in progress…';
+    }
+    if (row.dataset.operationUnavailable && !row.dataset.pending) {
+      status.textContent = 'operation result unavailable';
     }
     parts.operation.textContent = instance.active_operation
       ? 'operation in progress…'
@@ -851,9 +854,9 @@ const LIVE_SCRIPT: &str = r#"
         if (result.state === 'unavailable') {
           delete row.dataset.pending;
           delete row.dataset.operationId;
-          row.querySelectorAll('button').forEach((control) => { control.disabled = false; });
+          row.dataset.operationUnavailable = '1';
           const status = row.querySelector('[data-control-status]');
-          if (status) status.textContent = 'operation result unavailable; fleet reconciled';
+          if (status) status.textContent = 'operation result unavailable';
           refresh();
           return;
         }
@@ -896,6 +899,7 @@ const LIVE_SCRIPT: &str = r#"
     const destructive = operation === 'reset';
     if (destructive && !window.confirm(`Reset ${button.dataset.avd}? This wipes guest data and cannot be undone.`)) return;
     row.dataset.pending = '1';
+    delete row.dataset.operationUnavailable;
     row.querySelectorAll('button').forEach((control) => { control.disabled = true; });
     const status = row.querySelector('[data-control-status]');
     status.textContent = `${operation} requested…`;
