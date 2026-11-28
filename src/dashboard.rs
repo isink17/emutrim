@@ -207,10 +207,7 @@ type ProcessListing = (u32, Vec<String>, Option<String>);
 
 pub(crate) fn run() -> io::Result<()> {
     if csrf_token().is_none() {
-        return Err(io::Error::new(
-            io::ErrorKind::Other,
-            "secure dashboard token unavailable",
-        ));
+        return Err(io::Error::other("secure dashboard token unavailable"));
     }
     let listener = listener(PORT)?;
     let shared: Shared = Arc::default();
@@ -1136,11 +1133,6 @@ fn respond(
     let origin = text.lines().skip(1).find_map(|line| {
         let (name, value) = line.split_once(':')?;
         name.eq_ignore_ascii_case("origin").then(|| value.trim())
-    });
-    let csrf = text.lines().skip(1).find_map(|line| {
-        let (name, value) = line.split_once(':')?;
-        name.eq_ignore_ascii_case("x-csrf-token")
-            .then(|| value.trim())
     });
     let valid_host = matches!(
         host,
