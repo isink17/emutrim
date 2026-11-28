@@ -27,6 +27,7 @@ pub(crate) struct VerifiedEmulator {
     pub serial: String,
     pub port: u16,
     pub launch_pid: u32,
+    pub process_start_identity: Option<String>,
     pub timing: crate::StartupTiming,
 }
 
@@ -245,40 +246,89 @@ fn run_reserved_launch(
             continue;
         }
         let serial = format!("emulator-{port}");
-        let command = prepared.command(port);
+        let attempt = if prepared.managed() {
+            Some(crate::launch_diagnostics::Attempt::begin(
+                &crate::managed::Layout::resolve()?,
+                name,
+            )?)
+        } else {
+            None
+        };
         #[cfg(windows)]
         {
+            let command = prepared.command(port, attempt.as_ref())?;
+            let args = command.args();
             let job = platform::PersistentJob::create_unique()?;
-            return run_reserved_job_transaction(
+            let result = run_reserved_job_transaction(
                 &mut reservation,
                 &job,
                 || command.spawn_in_job(&job, timings),
                 |child| wait_for_job_launch(child, name, serial, port, &job, timings, progress),
             );
+            if let Some(attempt) = &attempt {
+                attempt.finish(&crate::launch_diagnostics::LaunchRecord {
+                    avd: name,
+                    result: if result.is_ok() { "ready" } else { "failed" },
+                    pid: result.as_ref().ok().map(|v| v.launch_pid),
+                    start_identity: result
+                        .as_ref()
+                        .ok()
+                        .and_then(|v| v.process_start_identity.as_deref()),
+                    ports: Some((port, port + 1)),
+                    args: &args,
+                    exit: result
+                        .as_ref()
+                        .err()
+                        .and_then(crate::launch_diagnostics::observed_exit_code),
+                })?;
+            }
+            return result;
         }
         #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-        return run_reserved_transaction(
-            &mut reservation,
-            || command.spawn(),
-            |child| {
-                let verified = wait_for_launch(
-                    child,
-                    name,
-                    serial,
-                    port,
-                    true,
-                    platform::belongs_to_launch,
-                    timings,
-                    progress,
-                )?;
-                let owner = platform::launch_console_owner(port, verified.launch_pid)?;
-                let owner = crate::reservation_schema::MacosProcessIdentity {
-                    pid: owner.pid(),
-                    start_time: owner.start_time().into(),
-                };
-                Ok((verified, owner))
-            },
-        );
+        {
+            let command = prepared.command(port, attempt.as_ref())?;
+            let args = command.args();
+            let result = run_reserved_transaction(
+                &mut reservation,
+                || command.spawn(),
+                |child| {
+                    let verified = wait_for_launch(
+                        child,
+                        name,
+                        serial,
+                        port,
+                        true,
+                        platform::belongs_to_launch,
+                        timings,
+                        progress,
+                    )?;
+                    let owner = platform::launch_console_owner(port, verified.launch_pid)?;
+                    let owner = crate::reservation_schema::MacosProcessIdentity {
+                        pid: owner.pid(),
+                        start_time: owner.start_time().into(),
+                    };
+                    Ok((verified, owner))
+                },
+            );
+            if let Some(attempt) = &attempt {
+                attempt.finish(&crate::launch_diagnostics::LaunchRecord {
+                    avd: name,
+                    result: if result.is_ok() { "ready" } else { "failed" },
+                    pid: result.as_ref().ok().map(|v| v.launch_pid),
+                    start_identity: result
+                        .as_ref()
+                        .ok()
+                        .and_then(|v| v.process_start_identity.as_deref()),
+                    ports: Some((port, port + 1)),
+                    args: &args,
+                    exit: result
+                        .as_ref()
+                        .err()
+                        .and_then(crate::launch_diagnostics::observed_exit_code),
+                })?;
+            }
+            return result;
+        }
     }
     Err(skipped.exhausted(requested_port.is_some(), candidates.len()))
 }
@@ -577,6 +627,7 @@ impl OwnedLaunch for Child {
 trait LaunchProcess {
     fn id(&self) -> u32;
     fn is_running(&mut self) -> io::Result<bool>;
+    fn exit_code(&mut self) -> io::Result<Option<u32>>;
 }
 
 #[cfg(any(
@@ -589,6 +640,12 @@ impl LaunchProcess for Child {
     }
     fn is_running(&mut self) -> io::Result<bool> {
         Ok(self.try_wait()?.is_none())
+    }
+    fn exit_code(&mut self) -> io::Result<Option<u32>> {
+        Ok(self
+            .try_wait()?
+            .and_then(|status| status.code())
+            .and_then(|code| u32::try_from(code).ok()))
     }
 }
 
@@ -720,7 +777,19 @@ fn wait_for_launch<P: LaunchProcess>(
         },
         |remaining| thread::sleep(remaining.min(Duration::from_millis(500))),
         &mut timing,
-    )?;
+    );
+    let ready = match ready {
+        Ok(ready) => ready,
+        Err(error) => {
+            return Err(match child.exit_code()? {
+                Some(code) => io::Error::new(
+                    error.kind(),
+                    format!("{error} (exit code 0x{code:08x} / {code})"),
+                ),
+                None => error,
+            })
+        }
+    };
     if timing.console.is_none() {
         if timings {
             eprintln!("startup timing: {}", timing.format());
@@ -783,6 +852,12 @@ fn wait_for_launch<P: LaunchProcess>(
             ));
         }
         crate::BootWait::ProcessExited => {
+            if let Some(code) = child.exit_code()? {
+                return Err(io::Error::new(
+                    io::ErrorKind::NotFound,
+                    format!("emulator process exited before Android boot completed on {serial} (exit code 0x{code:08x} / {code})"),
+                ));
+            }
             return Err(io::Error::new(
                 io::ErrorKind::NotFound,
                 format!("emulator process exited before Android boot completed on {serial}"),
@@ -794,6 +869,20 @@ fn wait_for_launch<P: LaunchProcess>(
         serial,
         port,
         launch_pid,
+        process_start_identity: {
+            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+            {
+                Some(
+                    platform::ProcessWatch::open(launch_pid)?
+                        .start_time()
+                        .to_owned(),
+                )
+            }
+            #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+            {
+                None
+            }
+        },
         timing,
     })
 }
@@ -933,6 +1022,7 @@ fn wait_for_job_launch(
         serial,
         port,
         launch_pid,
+        process_start_identity: Some(child.creation_ticks().to_string()),
         timing,
     })
 }

@@ -307,6 +307,7 @@ mod tests {
                 serial: "emulator-5554".into(),
                 port: 5554,
                 launch_pid: 42,
+                process_start_identity: None,
                 timing: crate::StartupTiming::default(),
             })
         }

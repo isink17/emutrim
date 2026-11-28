@@ -586,7 +586,15 @@ pub(crate) fn prepare_start_mode(
 }
 
 impl PreparedLaunch {
-    pub(crate) fn command(self, port: u16) -> PreparedCommand {
+    pub(crate) fn managed(&self) -> bool {
+        self.managed_layout.is_some()
+    }
+
+    pub(crate) fn command(
+        self,
+        port: u16,
+        logs: Option<&crate::launch_diagnostics::Attempt>,
+    ) -> io::Result<PreparedCommand> {
         let mut command = Command::new(&self.emulator);
         let datadir = self
             .managed_layout
@@ -610,30 +618,59 @@ impl PreparedLaunch {
                 .env("ANDROID_EMULATOR_HOME", layout.tmp.join("emulator-home"))
                 .env("TMPDIR", &layout.tmp);
         }
-        command.stdout(Stdio::null()).stderr(Stdio::null());
-        PreparedCommand(command)
+        #[cfg(windows)]
+        let output = logs.map(|logs| (logs.stdout_path(), logs.stderr_path()));
+        #[cfg(not(windows))]
+        if let Some(logs) = logs {
+            command
+                .stdout(Stdio::from(logs.stdout()?))
+                .stderr(Stdio::from(logs.stderr()?));
+        } else {
+            command.stdout(Stdio::null()).stderr(Stdio::null());
+        }
+        #[cfg(windows)]
+        if logs.is_none() {
+            command.stdout(Stdio::null()).stderr(Stdio::null());
+        }
+        Ok(PreparedCommand(
+            command,
+            #[cfg(windows)]
+            output,
+        ))
     }
 
     #[cfg(not(any(windows, all(target_os = "macos", target_arch = "aarch64"))))]
     pub(crate) fn spawn(self, port: u16) -> io::Result<Child> {
-        self.command(port).spawn()
+        self.command(port, None)?.spawn()
     }
 }
 
-pub(crate) struct PreparedCommand(Command);
+pub(crate) struct PreparedCommand(Command, #[cfg(windows)] Option<(PathBuf, PathBuf)>);
 
 impl PreparedCommand {
+    pub(crate) fn args(&self) -> Vec<String> {
+        self.0
+            .get_args()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect()
+    }
+
     #[cfg(windows)]
     pub(crate) fn spawn_in_job(
         self,
         job: &crate::platform::PersistentJob,
         capture_output: bool,
     ) -> io::Result<crate::platform::OwnedProcess> {
-        crate::platform::spawn_in_job(self.0, job, capture_output)
+        crate::platform::spawn_in_job(self.0, job, capture_output, self.1.as_ref())
     }
 
     #[cfg(not(windows))]
     pub(crate) fn spawn(mut self) -> io::Result<Child> {
+        #[cfg(unix)]
+        if self.0.get_envs().any(|(key, _)| key == "ANDROID_HOME") {
+            use std::os::unix::process::CommandExt;
+            self.0.process_group(0);
+        }
         self.0.spawn()
     }
 }
@@ -847,7 +884,7 @@ mod tests {
             managed_layout: None,
             lowram_eligible: true,
         };
-        let command = prepared.command(5554);
+        let command = prepared.command(5554, None).unwrap();
         let args: Vec<_> = command
             .0
             .get_args()
@@ -890,7 +927,7 @@ mod tests {
             managed_layout: Some(layout.clone()),
             lowram_eligible: false,
         };
-        let command = prepared.command(5682);
+        let command = prepared.command(5682, None).unwrap();
         let env: BTreeMap<_, _> = command
             .0
             .get_envs()

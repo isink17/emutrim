@@ -815,6 +815,7 @@ pub(crate) fn spawn_in_job(
     command: Command,
     job: &PersistentJob,
     capture_output: bool,
+    output_paths: Option<&(std::path::PathBuf, std::path::PathBuf)>,
 ) -> io::Result<OwnedProcess> {
     let executable = wide(command.get_program())?;
     let mut command_line = Vec::new();
@@ -844,7 +845,22 @@ pub(crate) fn spawn_in_job(
         standard_input
     };
     let mut inherited = vec![inherit_helper_handle(standard_input)?];
-    let (diagnostics, stdout, stderr) = if capture_output {
+    let (diagnostics, stdout, stderr) = if let Some((stdout_path, stderr_path)) = output_paths {
+        let stdout_file = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(stdout_path)?;
+        let stderr_file = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(stderr_path)?;
+        let stdout = inherit_helper_handle(stdout_file.as_raw_handle().cast())?;
+        let stderr = inherit_helper_handle(stderr_file.as_raw_handle().cast())?;
+        let stdout_handle = stdout.0;
+        let stderr_handle = stderr.0;
+        inherited.extend([stdout, stderr]);
+        (None, stdout_handle, stderr_handle)
+    } else if capture_output {
         let (reader, writer) = create_diagnostic_pipe()?;
         let tail = Arc::new(Mutex::new(DiagnosticTail::new()));
         let thread_tail = Arc::clone(&tail);
@@ -2761,7 +2777,7 @@ mod tests {
                 "--nocapture",
             ])
             .env("ET22_DIAGNOSTIC_CHILD", "1");
-        let child = spawn_in_job(command, &job, false).unwrap();
+        let child = spawn_in_job(command, &job, false, None).unwrap();
         assert!(job.contains_process(child.pid).unwrap());
         assert_eq!(wait_for_owned_process(&child), 7);
         assert_eq!(child.active_job_processes().unwrap(), 0);
@@ -2778,7 +2794,7 @@ mod tests {
                 "--nocapture",
             ])
             .env("ET22_DIAGNOSTIC_CHILD", "1");
-        let child = spawn_in_job(command, &job, true).unwrap();
+        let child = spawn_in_job(command, &job, true, None).unwrap();
         assert!(job.contains_open_process(&child.process).unwrap());
         let exit_code = wait_for_owned_process(&child);
         let deadline = Instant::now() + Duration::from_secs(5);
@@ -2842,7 +2858,7 @@ mod tests {
             ])
             .env("ET22_UNICODE_CHILD", "1")
             .env("ET22_UNICODE_VALUE", "Żółć 東京");
-        let child = spawn_in_job(command, &job, false).unwrap();
+        let child = spawn_in_job(command, &job, false, None).unwrap();
         assert!(job.contains_process(child.pid).unwrap());
         assert_eq!(wait_for_owned_process(&child), 0);
         assert_eq!(child.active_job_processes().unwrap(), 0);
@@ -2895,7 +2911,7 @@ mod tests {
                     "--nocapture",
                 ])
                 .env("ET22_DIAGNOSTIC_CHILD", "1");
-            let child = spawn_in_job(command, &job, false).unwrap();
+            let child = spawn_in_job(command, &job, false, None).unwrap();
             assert!(job.contains_process(child.pid).unwrap());
             assert_eq!(wait_for_owned_process(&child), 7);
             assert_eq!(child.active_job_processes().unwrap(), 0);
@@ -2913,7 +2929,7 @@ mod tests {
         let command = Command::new(
             std::env::temp_dir().join("emutrim-et22-missing-synthetic-executable.exe"),
         );
-        let error = match spawn_in_job(command, &job, false) {
+        let error = match spawn_in_job(command, &job, false, None) {
             Ok(_) => panic!("invalid executable unexpectedly launched"),
             Err(error) => error,
         };
@@ -2934,7 +2950,7 @@ mod tests {
                 "--nocapture",
             ])
             .env("ET22_DIAGNOSTIC_CHILD", "1");
-        let child = spawn_in_job(command, &job, false).unwrap();
+        let child = spawn_in_job(command, &job, false, None).unwrap();
         assert!(job.contains_open_process(&child.process).unwrap());
         assert_eq!(wait_for_owned_process(&child), 7);
         assert_eq!(child.diagnostic_tail(), None);
@@ -2951,7 +2967,7 @@ mod tests {
                 "--nocapture",
             ])
             .env("ET22_DIAGNOSTIC_SLEEP_CHILD", "1");
-        let child = spawn_in_job(command, &job, true).unwrap();
+        let child = spawn_in_job(command, &job, true, None).unwrap();
         assert!(job.contains_open_process(&child.process).unwrap());
         child.terminate_job().unwrap();
         let _ = wait_for_owned_process(&child);
@@ -3003,7 +3019,7 @@ mod tests {
                 "ET22_JOB_SLEEP_MS",
                 std::env::var("ET22_JOB_SLEEP_MS").unwrap(),
             );
-        let member = spawn_in_job(command, &job, false).unwrap();
+        let member = spawn_in_job(command, &job, false, None).unwrap();
         println!("JOB_GENERATION={}", job.generation());
         println!("MEMBER_PID={}", member.id());
         // Closing the creating handle and this helper process must not lose Job identity.

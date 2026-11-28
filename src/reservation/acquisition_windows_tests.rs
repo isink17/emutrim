@@ -563,7 +563,7 @@ fn authorized_acquisition_rejects_nonquiescent_prior_job_without_write() {
         ])
         .env("ET22_JOB_DESCENDANT", "1")
         .env("ET22_JOB_SLEEP_MS", "30000");
-    let child = spawn_in_job(command, &job, false).unwrap();
+    let child = spawn_in_job(command, &job, false, None).unwrap();
     assert!(job.active_process_count().unwrap() > 0);
     let record = Record {
         schema_version: 1,
@@ -768,7 +768,7 @@ fn active_synthetic_job_member_prevents_retirement() {
             "--nocapture",
         ])
         .env("ET22_DIAGNOSTIC_SLEEP_CHILD", "1");
-    let member = spawn_in_job(command, &job, false).unwrap();
+    let member = spawn_in_job(command, &job, false, None).unwrap();
     let mut retirement = fixture
         .open()
         .open_verified_active_for_retirement(port)
