@@ -13,7 +13,7 @@ use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, Read, Write};
 use std::net::{Ipv4Addr, TcpListener, TcpStream};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{mpsc, Arc, Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -151,12 +151,87 @@ pub(crate) struct Snapshot {
 
 type Shared = Arc<Mutex<Option<Arc<Snapshot>>>>;
 type Operations = Arc<Mutex<OperationManager>>;
+type JobSender = mpsc::SyncSender<OperationJob>;
+
+struct OperationJob {
+    id: String,
+    avd: String,
+    operation: String,
+    manager: Operations,
+}
+
+fn execute_operation(job: OperationJob) {
+    job.manager
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner())
+        .update(&job.id, OperationState::Running, None);
+    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        match job.operation.as_str() {
+            "start" => control::start(
+                &crate::StartArgs {
+                    name: job.avd.clone(),
+                    headless: true,
+                    ..Default::default()
+                },
+                &crate::lifecycle::print_progress,
+            )
+            .map(|_| ()),
+            "stop" => control::stop(&job.avd).map(|_| ()),
+            "restart" => control::restart(
+                &crate::StartArgs {
+                    name: job.avd.clone(),
+                    headless: true,
+                    ..Default::default()
+                },
+                &crate::lifecycle::print_progress,
+            )
+            .map(|_| ()),
+            "reset" => control::reset(&job.avd, None, &crate::lifecycle::print_progress),
+            _ => unreachable!(),
+        }
+    }));
+    let result = match outcome {
+        Ok(Ok(())) => (OperationState::Succeeded, None),
+        Ok(Err(error)) => (OperationState::Failed, Some(safe_error(&error.message))),
+        Err(_) => (
+            OperationState::Failed,
+            Some("operation worker panicked".into()),
+        ),
+    };
+    job.manager
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner())
+        .finish(&job.id, result.0, result.1);
+}
 type ProcessListing = (u32, Vec<String>, Option<String>);
 
 pub(crate) fn run() -> io::Result<()> {
+    if csrf_token().is_none() {
+        return Err(io::Error::new(
+            io::ErrorKind::Other,
+            "secure dashboard token unavailable",
+        ));
+    }
     let listener = listener(PORT)?;
     let shared: Shared = Arc::default();
     let operations: Operations = Arc::default();
+    let (job_sender, job_receiver) = mpsc::sync_channel(MAX_DASHBOARD_WORKERS);
+    let job_receiver = Arc::new(Mutex::new(job_receiver));
+    for index in 0..MAX_DASHBOARD_WORKERS {
+        let receiver = Arc::clone(&job_receiver);
+        thread::Builder::new()
+            .name(format!("dashboard-operation-{index}"))
+            .spawn(move || loop {
+                let job = receiver
+                    .lock()
+                    .unwrap_or_else(|poison| poison.into_inner())
+                    .recv();
+                match job {
+                    Ok(job) => execute_operation(job),
+                    Err(_) => break,
+                }
+            })?;
+    }
     let collector = Arc::clone(&shared);
     thread::Builder::new()
         .name("dashboard-collector".into())
@@ -181,6 +256,7 @@ pub(crate) fn run() -> io::Result<()> {
             snapshot.as_deref(),
             &crate::commands::devices::inventory,
             &operations,
+            &job_sender,
         );
     }
     Ok(())
@@ -761,16 +837,18 @@ const LIVE_SCRIPT: &str = r#"
   let refreshInFlight = false;
   let refreshQueued = false;
   let refreshSequence = 0;
-  const settlePending = () => Promise.all([...document.querySelectorAll('tr[data-pending][data-operation-id]')].map((row) =>
-    fetch(`/api/operations/${encodeURIComponent(row.dataset.operationId)}`, {cache: 'no-store'})
+  const settlePending = () => Promise.all([...document.querySelectorAll('tr[data-pending][data-operation-id]')].map((row) => {
+    const operationId = row.dataset.operationId;
+    return fetch(`/api/operations/${encodeURIComponent(operationId)}`, {cache: 'no-store'})
       .then((response) => response.ok ? response.json() : null)
       .then((result) => {
-        if (!result || !['succeeded', 'failed'].includes(result.state)) return;
+        if (row.dataset.operationId !== operationId || !result || !['succeeded', 'failed'].includes(result.state)) return;
         delete row.dataset.pending;
         delete row.dataset.operationId;
         const status = row.querySelector('[data-control-status]');
         if (status) status.textContent = result.state === 'succeeded' ? 'operation succeeded' : (result.error || 'operation failed');
-      }).catch(() => {})));
+      }).catch(() => {});
+  }));
   const refresh = () => {
     if (refreshInFlight) { refreshQueued = true; return; }
     refreshInFlight = true;
@@ -942,13 +1020,16 @@ fn respond(
     snapshot: Option<&Snapshot>,
     inventory: &dyn Fn() -> crate::commands::devices::Inventory,
     operations: &Operations,
+    jobs: &JobSender,
 ) -> io::Result<()> {
+    let deadline = Instant::now() + Duration::from_secs(2);
     stream.set_read_timeout(Some(Duration::from_secs(2)))?;
     stream.set_write_timeout(Some(Duration::from_secs(2)))?;
     let mut request = Vec::with_capacity(128);
     let mut byte = [0u8; 1];
     let mut complete = false;
     while request.len() < 2048 {
+        stream.set_read_timeout(Some(deadline.saturating_duration_since(Instant::now())))?;
         if stream.read(&mut byte)? == 0 {
             break;
         }
@@ -1006,6 +1087,7 @@ fn respond(
     });
     let request_mutation =
         request_path.starts_with("/api/instances/") && request_path.ends_with("/operations");
+    let csrf_valid = csrf_token().is_some_and(|token| request_csrf == Some(token));
     let body_authorized = matches!(
         request_host,
         "127.0.0.1" | "127.0.0.1:8765" | "localhost" | "localhost:8765"
@@ -1013,7 +1095,7 @@ fn respond(
         || !request_mutation
         || ((request_origin == Some("http://127.0.0.1:8765")
             || request_origin == Some("http://localhost:8765"))
-            && request_csrf == csrf_token()));
+            && csrf_valid));
     let header_end = request
         .windows(4)
         .position(|window| window == b"\r\n\r\n")
@@ -1026,6 +1108,7 @@ fn respond(
         Vec::new()
     };
     while header_valid && body.len() < content_length && body.len() < 16 * 1024 {
+        stream.set_read_timeout(Some(deadline.saturating_duration_since(Instant::now())))?;
         let remaining = (content_length - body.len()).min(16 * 1024 - body.len());
         let mut chunk = vec![0; remaining];
         let read = stream.read(&mut chunk)?;
@@ -1069,7 +1152,7 @@ fn respond(
             || !mutation_path
             || ((origin == Some("http://127.0.0.1:8765")
                 || origin == Some("http://localhost:8765"))
-                && csrf == csrf_token()));
+                && csrf_valid));
     let (status, content_type, body) = if !complete || !matches!(version, "HTTP/1.0" | "HTTP/1.1") {
         ("400 Bad Request", plain, "Bad request".to_owned())
     } else if framing_error {
@@ -1246,77 +1329,28 @@ fn respond(
                                 match admission {
                                     Err(error) => return_json("409 Conflict", error),
                                     Ok(id) => {
-                                        let manager = Arc::clone(operations);
-                                        let worker_name = name.clone();
-                                        let worker_operation = operation.clone();
-                                        let worker_id = id.clone();
-                                        let spawned = thread::Builder::new()
-                                            .name("dashboard-operation".into())
-                                            .spawn(move || {
-                                                manager
-                                                    .lock()
-                                                    .unwrap_or_else(|poison| poison.into_inner())
-                                                    .update(
-                                                        &worker_id,
-                                                        OperationState::Running,
-                                                        None,
-                                                    );
-                                                let outcome = std::panic::catch_unwind(
-                                                    std::panic::AssertUnwindSafe(|| {
-                                                        match worker_operation.as_str() {
-                                                            "start" => control::start(
-                                                                &crate::StartArgs {
-                                                                    name: worker_name.clone(),
-                                                                    headless: true,
-                                                                    ..Default::default()
-                                                                },
-                                                                &crate::lifecycle::print_progress,
-                                                            )
-                                                            .map(|_| ()),
-                                                            "stop" => control::stop(&worker_name)
-                                                                .map(|_| ()),
-                                                            "restart" => control::restart(
-                                                                &crate::StartArgs {
-                                                                    name: worker_name.clone(),
-                                                                    headless: true,
-                                                                    ..Default::default()
-                                                                },
-                                                                &crate::lifecycle::print_progress,
-                                                            )
-                                                            .map(|_| ()),
-                                                            "reset" => control::reset(
-                                                                &worker_name,
-                                                                None,
-                                                                &crate::lifecycle::print_progress,
-                                                            ),
-                                                            _ => unreachable!(),
-                                                        }
-                                                    }),
-                                                );
-                                                let result = match outcome {
-                                                    Ok(Ok(())) => (OperationState::Succeeded, None),
-                                                    Ok(Err(error)) => (
-                                                        OperationState::Failed,
-                                                        Some(safe_error(&error.message)),
-                                                    ),
-                                                    Err(_) => (
-                                                        OperationState::Failed,
-                                                        Some("operation worker panicked".into()),
-                                                    ),
-                                                };
-                                                manager
-                                                    .lock()
-                                                    .unwrap_or_else(|poison| poison.into_inner())
-                                                    .finish(&worker_id, result.0, result.1);
-                                            });
-                                        if let Err(error) = spawned {
+                                        let job = OperationJob {
+                                            id: id.clone(),
+                                            avd: name,
+                                            operation,
+                                            manager: Arc::clone(operations),
+                                        };
+                                        if let Err(error) = jobs.try_send(job) {
                                             operations
                                                 .lock()
                                                 .unwrap_or_else(|poison| poison.into_inner())
                                                 .finish(
                                                     &id,
                                                     OperationState::Failed,
-                                                    Some(error.to_string()),
+                                                    Some(match error {
+                                                        mpsc::TrySendError::Full(_) => {
+                                                            "dashboard operation capacity reached"
+                                                                .into()
+                                                        }
+                                                        mpsc::TrySendError::Disconnected(_) => {
+                                                            "operation workers unavailable".into()
+                                                        }
+                                                    }),
                                                 );
                                             return_json(
                                                 "503 Service Unavailable",

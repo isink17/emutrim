@@ -2,6 +2,8 @@ use super::*;
 use crate::control::{LimitStatus, Observed};
 use crate::managed::operation::Operation;
 use std::net::{IpAddr, Shutdown};
+use std::sync::{Arc, Barrier};
+use std::thread;
 
 fn instance(avd: &str, ownership: &'static str, lifecycle: Lifecycle, pids: &[u32]) -> Instance {
     let observed = match lifecycle {
@@ -390,11 +392,13 @@ fn response_for(request: &str, snapshot: Option<Snapshot>) -> String {
             reservations: vec![],
             reservation_error: None,
         };
+        let (jobs, _receiver) = std::sync::mpsc::sync_channel(1);
         respond(
             listener.accept().unwrap().0,
             snapshot.as_ref(),
             &empty,
             &Arc::default(),
+            &jobs,
         )
         .unwrap()
     });
@@ -469,6 +473,28 @@ fn operation_admission_excludes_same_avd_and_allows_independent_avds() {
     assert!(manager.admit("C".into()).is_ok());
     manager.finish(&first, OperationState::Succeeded, None);
     assert!(manager.admit("B".into()).is_ok());
+}
+
+#[test]
+fn concurrent_admission_has_one_winner_for_one_avd() {
+    let manager = Arc::new(std::sync::Mutex::new(OperationManager::default()));
+    let barrier = Arc::new(Barrier::new(3));
+    let mut workers = Vec::new();
+    for _ in 0..2 {
+        let manager = Arc::clone(&manager);
+        let barrier = Arc::clone(&barrier);
+        workers.push(thread::spawn(move || {
+            barrier.wait();
+            manager.lock().unwrap().admit("B".into()).is_ok()
+        }));
+    }
+    barrier.wait();
+    let wins = workers
+        .into_iter()
+        .filter_map(|worker| worker.join().ok())
+        .filter(|won| *won)
+        .count();
+    assert_eq!(wins, 1);
 }
 
 #[test]
