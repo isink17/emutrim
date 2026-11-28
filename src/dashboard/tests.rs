@@ -450,6 +450,11 @@ fn server_routes_only_loopback_get_requests() {
         None
     )
     .contains("403 Forbidden"));
+    assert!(response_for(
+        "POST /api/instances/A/operations HTTP/1.1\r\nHost: localhost\r\nOrigin: http://127.0.0.1:8765\r\nContent-Length: 0\r\n\r\n",
+        None
+    )
+    .contains("403 Forbidden"));
     let reset_response = response_for(
         &format!("POST /api/instances/A/operations HTTP/1.1\r\nHost: localhost\r\nOrigin: http://localhost:8765\r\nX-CSRF-Token: {}\r\nContent-Type: application/json\r\nContent-Length: 21\r\n\r\n{{\"operation\":\"reset\"}}", csrf_token().unwrap()),
         None
@@ -510,6 +515,20 @@ fn operation_admission_is_bounded_and_releases_on_failure() {
     let id = manager.active.get("A").cloned().unwrap();
     manager.finish(&id, OperationState::Failed, Some("worker failed".into()));
     assert!(manager.admit("E".into()).is_ok());
+}
+
+#[test]
+fn operation_history_evicts_oldest_by_creation_order_not_id_text() {
+    let mut manager = OperationManager {
+        next_id: 9,
+        ..Default::default()
+    };
+    for index in 0..=MAX_OPERATION_HISTORY {
+        let id = manager.admit(format!("A{index}")).unwrap();
+        manager.finish(&id, OperationState::Succeeded, None);
+    }
+    assert_eq!(manager.results.len(), MAX_OPERATION_HISTORY);
+    assert!(!manager.results.keys().any(|id| id.ends_with("-9")));
 }
 
 #[test]

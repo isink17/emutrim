@@ -48,6 +48,7 @@ struct OperationResult {
     avd: String,
     state: OperationState,
     error: Option<String>,
+    order: u64,
 }
 
 #[derive(Default)]
@@ -75,6 +76,7 @@ impl OperationManager {
                 avd,
                 state: OperationState::Accepted,
                 error: None,
+                order: self.next_id,
             },
         );
         self.workers += 1;
@@ -102,9 +104,10 @@ impl OperationManager {
         while self.results.len() > MAX_OPERATION_HISTORY {
             if let Some(id) = self
                 .results
-                .keys()
-                .find(|id| !self.active.values().any(|active| active == *id))
-                .cloned()
+                .iter()
+                .filter(|(id, _)| !self.active.values().any(|active| active == *id))
+                .min_by_key(|(_, result)| result.order)
+                .map(|(id, _)| id.clone())
             {
                 self.results.remove(&id);
             } else {
@@ -833,20 +836,40 @@ const LIVE_SCRIPT: &str = r#"
   };
   let refreshInFlight = false;
   let refreshQueued = false;
+  let refreshTimer = null;
   let refreshSequence = 0;
   const settlePending = () => Promise.all([...document.querySelectorAll('tr[data-pending][data-operation-id]')].map((row) => {
     const operationId = row.dataset.operationId;
     return fetch(`/api/operations/${encodeURIComponent(operationId)}`, {cache: 'no-store'})
-      .then((response) => response.ok ? response.json() : null)
+      .then((response) => {
+        if (response.status === 404) return {state: 'unavailable'};
+        if (!response.ok) throw new Error('operation result unavailable');
+        return response.json();
+      })
       .then((result) => {
-        if (row.dataset.operationId !== operationId || !result || !['succeeded', 'failed'].includes(result.state)) return;
+        if (row.dataset.operationId !== operationId || !result) return;
+        if (result.state === 'unavailable') {
+          delete row.dataset.pending;
+          delete row.dataset.operationId;
+          row.querySelectorAll('button').forEach((control) => { control.disabled = false; });
+          const status = row.querySelector('[data-control-status]');
+          if (status) status.textContent = 'operation result unavailable; fleet reconciled';
+          refresh();
+          return;
+        }
+        if (!['succeeded', 'failed'].includes(result.state)) return;
         delete row.dataset.pending;
         delete row.dataset.operationId;
         const status = row.querySelector('[data-control-status]');
         if (status) status.textContent = result.state === 'succeeded' ? 'operation succeeded' : (result.error || 'operation failed');
       }).catch(() => {});
   }));
+  const scheduleRefresh = () => {
+    if (refreshTimer !== null) window.clearTimeout(refreshTimer);
+    refreshTimer = window.setTimeout(() => { refreshTimer = null; refresh(); }, interval);
+  };
   const refresh = () => {
+    if (refreshTimer !== null) { window.clearTimeout(refreshTimer); refreshTimer = null; }
     if (refreshInFlight) { refreshQueued = true; return; }
     refreshInFlight = true;
     const sequence = ++refreshSequence;
@@ -861,7 +884,7 @@ const LIVE_SCRIPT: &str = r#"
     .finally(() => {
       refreshInFlight = false;
       if (refreshQueued) { refreshQueued = false; refresh(); }
-      else window.setTimeout(refresh, interval);
+      else scheduleRefresh();
     });
   };
   refresh();
@@ -1038,6 +1061,8 @@ fn respond(
     }
     let header_text = std::str::from_utf8(&request).unwrap_or("");
     let mut content_lengths = Vec::new();
+    let mut hosts = Vec::new();
+    let mut origins = Vec::new();
     let mut malformed_content_length = false;
     let mut transfer_encoding = false;
     let mut content_type = None;
@@ -1052,31 +1077,27 @@ fn respond(
                 transfer_encoding = true;
             } else if name.eq_ignore_ascii_case("content-type") {
                 content_type = Some(value.trim());
+            } else if name.eq_ignore_ascii_case("host") {
+                hosts.push(value.trim());
+            } else if name.eq_ignore_ascii_case("origin") {
+                origins.push(value.trim());
             }
         }
     }
     let framing_error = content_lengths.len() > 1
         && content_lengths.windows(2).any(|pair| pair[0] != pair[1])
         || transfer_encoding
-        || malformed_content_length;
+        || malformed_content_length
+        || hosts.len() != 1
+        || origins.len() > 1;
     let content_length = content_lengths.first().copied().unwrap_or(0);
     let body_too_large = content_length > 16 * 1024;
     let request_line = header_text.lines().next().unwrap_or("");
     let mut request_parts = request_line.split_whitespace();
     let request_method = request_parts.next().unwrap_or("");
     let request_path = request_parts.next().unwrap_or("");
-    let request_host = header_text
-        .lines()
-        .skip(1)
-        .find_map(|line| {
-            let (name, value) = line.split_once(':')?;
-            name.eq_ignore_ascii_case("host").then(|| value.trim())
-        })
-        .unwrap_or("");
-    let request_origin = header_text.lines().skip(1).find_map(|line| {
-        let (name, value) = line.split_once(':')?;
-        name.eq_ignore_ascii_case("origin").then(|| value.trim())
-    });
+    let request_host = hosts.first().copied().unwrap_or("");
+    let request_origin = origins.first().copied().unwrap_or("");
     let request_csrf = header_text.lines().skip(1).find_map(|line| {
         let (name, value) = line.split_once(':')?;
         name.eq_ignore_ascii_case("x-csrf-token")
@@ -1090,9 +1111,11 @@ fn respond(
         "127.0.0.1" | "127.0.0.1:8765" | "localhost" | "localhost:8765"
     ) && (request_method == "GET"
         || !request_mutation
-        || ((request_origin == Some("http://127.0.0.1:8765")
-            || request_origin == Some("http://localhost:8765"))
-            && csrf_valid));
+        || ((request_origin == "http://127.0.0.1:8765"
+            && matches!(request_host, "127.0.0.1" | "127.0.0.1:8765"))
+            || (request_origin == "http://localhost:8765"
+                && matches!(request_host, "localhost" | "localhost:8765")))
+            && csrf_valid);
     let header_end = request
         .windows(4)
         .position(|window| window == b"\r\n\r\n")
@@ -1130,10 +1153,7 @@ fn respond(
     let path = parts.next().unwrap_or("");
     let version = parts.next().unwrap_or("");
     let plain = "text/plain; charset=utf-8";
-    let origin = text.lines().skip(1).find_map(|line| {
-        let (name, value) = line.split_once(':')?;
-        name.eq_ignore_ascii_case("origin").then(|| value.trim())
-    });
+    let origin = origins.first().copied().unwrap_or("");
     let valid_host = matches!(
         host,
         "127.0.0.1" | "127.0.0.1:8765" | "localhost" | "localhost:8765"
@@ -1142,8 +1162,10 @@ fn respond(
     let secure_headers = valid_host
         && (method == "GET"
             || !mutation_path
-            || ((origin == Some("http://127.0.0.1:8765")
-                || origin == Some("http://localhost:8765"))
+            || (((origin == "http://127.0.0.1:8765"
+                && matches!(host, "127.0.0.1" | "127.0.0.1:8765"))
+                || (origin == "http://localhost:8765"
+                    && matches!(host, "localhost" | "localhost:8765")))
                 && csrf_valid));
     let (status, content_type, body) = if !complete || !matches!(version, "HTTP/1.0" | "HTTP/1.1") {
         ("400 Bad Request", plain, "Bad request".to_owned())
