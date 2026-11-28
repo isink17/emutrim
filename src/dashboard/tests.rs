@@ -149,8 +149,13 @@ fn attribution_is_kept_only_when_the_later_listing_still_names_the_avd() {
         .map(|pid| (pid, BTreeSet::from(["emutrim_mac_b".to_owned()])))
         .collect();
     let after = Ok(vec![
-        (1, vec!["EmuTrim_Mac_B".to_owned()], "start".to_owned()),
-        (2, vec!["Other".to_owned()], "start".to_owned()),
+        (
+            1,
+            vec!["EmuTrim_Mac_B".to_owned()],
+            Some("start".to_owned()),
+        ),
+        (2, vec!["Other".to_owned()], Some("start".to_owned())),
+        (3, vec!["EmuTrim_Mac_B".to_owned()], None),
     ]);
     let verified = verify_attribution(sampled.clone(), &claimed, &after);
     assert_eq!(verified[&1].cpu_percent, Some(1.0));
@@ -165,7 +170,7 @@ fn attribution_is_kept_only_when_the_later_listing_still_names_the_avd() {
         .unavailable
         .as_deref()
         .unwrap()
-        .contains("exited"));
+        .contains("could not be verified"));
 
     let failed = verify_attribution(sampled, &claimed, &Err("ps failed".into()));
     assert!(failed
@@ -183,7 +188,7 @@ fn attribution_rejects_pid_reuse_even_when_the_avd_is_the_same() {
     let (_, metric) = metric(1, Some(1.0), Some(MIB));
     let sampled = BTreeMap::from([(1, (Some("old".into()), metric))]);
     let claimed = BTreeMap::from([(1, BTreeSet::from(["emutrim_mac_b".into()]))]);
-    let after = Ok(vec![(1, vec!["EmuTrim_Mac_B".into()], "new".into())]);
+    let after = Ok(vec![(1, vec!["EmuTrim_Mac_B".into()], Some("new".into()))]);
 
     let verified = verify_attribution(sampled, &claimed, &after);
     assert_eq!(verified[&1].cpu_percent, None);
@@ -222,7 +227,7 @@ fn byte_units_are_binary_and_explicit() {
 }
 
 #[test]
-fn render_escapes_untrusted_values_and_has_no_controls_or_scripts() {
+fn render_escapes_untrusted_values_and_has_no_untrusted_controls_or_scripts() {
     let mut hostile = instance("<img src=x>&", "managed", Lifecycle::Failed, &[]);
     hostile.reasons = vec!["<script>alert(1)</script>".into()];
     hostile.api = Some("\"35\"".into());
@@ -243,7 +248,18 @@ fn render_escapes_untrusted_values_and_has_no_controls_or_scripts() {
     assert!(html.contains("&lt;script&gt;alert(1)&lt;/script&gt;"));
     assert!(html.contains("ADB: &lt;bad&gt;"));
     assert!(html.contains("&quot;&gt;&lt;b&gt;boom"));
-    assert!(!html.contains("<script"));
+    assert!(html.contains("<script src=\"/dashboard.js\" defer></script>"));
+    assert!(html.contains("<link rel=\"stylesheet\" href=\"/dashboard.css\">"));
+    assert!(!html.contains("nonce="));
+    assert!(!html.contains("http-equiv=\"refresh\""));
+    assert!(LIVE_SCRIPT.contains("fetch('/api/fleet'"));
+    assert!(LIVE_SCRIPT.contains("finally(() => window.setTimeout(refresh, interval))"));
+    assert!(LIVE_SCRIPT.contains("const makeRow = () =>"));
+    assert!(LIVE_SCRIPT.contains("const updateRow = (row, instance, usage) =>"));
+    assert!(!LIVE_SCRIPT.contains("row.innerHTML"));
+    assert!(!LIVE_SCRIPT.contains("row.contains(document.activeElement)"));
+    assert!(html.contains("data-live-error"));
+    assert!(LIVE_SCRIPT.contains("Live update failed; showing the last collected values."));
     assert!(!html.contains("<img"));
     assert!(!html.contains("<form") && !html.contains("<button"));
     assert!(html.contains("last start <span class=\"pill bad\">failed</span> 10s ago"));
@@ -294,7 +310,7 @@ fn external_instances_are_marked_read_only_and_not_measured() {
         Instant::now(),
         1_700_000_000,
     );
-    assert!(html.contains("<tr class=\"external\">"));
+    assert!(html.contains("class=\"external\""));
     assert!(html.contains("external · read-only"));
     assert!(html.contains(">not measured<"));
     assert!(!html.contains("<li>external AVDs are read-only</li>"));
@@ -392,7 +408,13 @@ fn server_routes_only_loopback_get_requests() {
         )
     };
     assert!(get("/", "localhost").contains("200 OK"));
-    assert!(get("/", "127.0.0.1:8765").contains("Content-Security-Policy: default-src 'none'"));
+    let page = get("/", "127.0.0.1:8765");
+    assert!(page.contains(
+        "Content-Security-Policy: default-src 'none'; style-src 'self'; script-src 'self'"
+    ));
+    assert!(!page.contains("unsafe-inline") && !page.contains("unsafe-eval"));
+    assert!(get("/dashboard.js", "localhost").contains("200 OK"));
+    assert!(get("/dashboard.css", "localhost").contains("200 OK"));
     let api = get("/api/fleet", "localhost");
     assert!(api.contains("200 OK") && api.contains("application/json"));
     let inventory = get("/inventory", "localhost");

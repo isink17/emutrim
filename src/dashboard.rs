@@ -33,7 +33,7 @@ pub(crate) struct Snapshot {
 }
 
 type Shared = Arc<Mutex<Option<Arc<Snapshot>>>>;
-type ProcessListing = (u32, Vec<String>, String);
+type ProcessListing = (u32, Vec<String>, Option<String>);
 
 pub(crate) fn run() -> io::Result<()> {
     let listener = listener(PORT)?;
@@ -89,11 +89,17 @@ fn collect(sampler: &mut Sampler) -> Snapshot {
         let pids = claimed.keys().copied().collect();
         let sampled = sampler.sample(&pids, Instant::now(), crate::platform::process_sample);
         let after = managed::managed_processes(layout)
-            .and_then(|listing| {
+            .map(|listing| {
                 listing
                     .into_iter()
                     .map(|(pid, avds)| {
-                        crate::platform::process_sample(pid).map(|sample| (pid, avds, sample.start))
+                        (
+                            pid,
+                            avds,
+                            crate::platform::process_sample(pid)
+                                .ok()
+                                .map(|sample| sample.start),
+                        )
                     })
                     .collect()
             })
@@ -147,10 +153,11 @@ fn verify_attribution(
                     let start = listing
                         .iter()
                         .find(|(listed, _, _)| *listed == pid)
-                        .map(|(_, _, start)| start.as_str());
+                        .and_then(|(_, _, start)| start.as_deref());
                     match now {
                         Some(avds)
                             if claimed.get(&pid).is_some_and(|c| c.is_subset(&avds))
+                                && sampled_start.is_some()
                                 && sampled_start.as_deref() == start =>
                         {
                             None
@@ -458,7 +465,8 @@ fn instance_row(
         )
     };
     format!(
-        "<tr class=\"{}\"><td><div class=\"avd\">{}</div><div class=\"tags\">{ownership}<span class=\"muted small\">API {}</span></div></td><td>{target}</td><td>{state}{reasons}</td><td>{}</td>{}<td class=\"num\">{}</td></tr>",
+        "<tr data-instance-key=\"{}\" class=\"{}\"><td><div class=\"avd\">{}</div><div class=\"tags\">{ownership}<span class=\"muted small\">API {}</span></div></td><td>{target}</td><td>{state}{reasons}</td><td>{}</td>{}<td class=\"num\">{}</td></tr>",
+        esc(&format!("{}|{}", instance.ownership, instance.avd)),
         if external { "external" } else { "" },
         esc(&instance.avd),
         instance.api.as_deref().map(esc).unwrap_or_else(|| "?".into()),
@@ -472,7 +480,8 @@ fn instance_row(
 
 fn card(label: &str, value: &str, note: &str) -> String {
     format!(
-        "<div class=\"card\"><div class=\"label\">{}</div><div class=\"value\">{value}</div><div class=\"note\">{note}</div></div>",
+        "<div class=\"card\" data-card=\"{}\"><div class=\"label\">{}</div><div class=\"value\">{value}</div><div class=\"note\">{note}</div></div>",
+        esc(label),
         esc(label)
     )
 }
@@ -485,6 +494,7 @@ main{max-width:1440px;margin:auto;padding:24px clamp(16px,3vw,40px) 44px}header{
 h1{font-size:1.5rem;letter-spacing:-.02em;margin:0}.brand{font:600 .72rem var(--mono);letter-spacing:.1em;color:var(--accent);text-transform:uppercase;margin-bottom:3px}.meta{color:var(--muted);font-size:.78rem;text-align:right}.meta code{font-size:.78rem}
 .cards{display:grid;grid-template-columns:repeat(7,minmax(0,1fr));gap:8px;margin-bottom:16px}.card{background:var(--surface);border:1px solid var(--border);border-radius:5px;padding:9px 10px;min-width:0}.label{color:var(--muted);font-size:.7rem;text-transform:uppercase;letter-spacing:.06em;font-weight:600}.value{font:600 1.35rem var(--mono);margin:3px 0;font-variant-numeric:tabular-nums;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}.note{color:var(--muted);font-size:.72rem;line-height:1.35}.bar{height:3px;background:var(--raised);margin-top:7px;overflow:hidden}.bar>i{display:block;height:100%;background:var(--accent)}
 .callout{border-radius:4px;padding:8px 11px;margin:0 0 12px;border:1px solid var(--border)}.callout.bad{background:var(--bad-bg);color:var(--bad)}.callout.warn{background:var(--warn-bg);color:var(--warn)}section{background:var(--surface);border:1px solid var(--border);border-radius:5px;overflow:hidden}
+.live-error[hidden]{display:none}
 .scroll{overflow-x:auto}table{width:100%;border-collapse:collapse;min-width:900px}th{font-size:.69rem;text-transform:uppercase;letter-spacing:.06em;color:var(--muted);text-align:left;background:var(--raised);padding:8px 11px}td{padding:10px 11px;border-top:1px solid var(--border);vertical-align:top}.num{text-align:right;font-family:var(--mono);font-variant-numeric:tabular-nums;white-space:nowrap}th.num{text-align:right}code{font:.85em var(--mono)}.avd{font-weight:600;font-family:var(--mono)}
 .tags{display:flex;gap:6px;align-items:center;margin-top:4px;flex-wrap:wrap}.external td{background:color-mix(in srgb,var(--ext-bg) 48%,transparent)}tr.external td:first-child{box-shadow:inset 3px 0 var(--ext)}
 .pill{display:inline-block;border:1px solid currentColor;border-radius:3px;padding:1px 5px;font-size:.7rem;font-weight:600;white-space:nowrap}.pill.good{background:var(--good-bg);color:var(--good)}.pill.warn{background:var(--warn-bg);color:var(--warn)}.pill.bad{background:var(--bad-bg);color:var(--bad)}.pill.neutral{background:var(--raised);color:var(--muted)}.pill.ext{background:var(--ext-bg);color:var(--ext)}
@@ -495,9 +505,100 @@ h1{font-size:1.5rem;letter-spacing:-.02em;margin:0}.brand{font:600 .72rem var(--
 
 fn page(title_suffix: &str, body: &str) -> String {
     format!(
-        "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width, initial-scale=1\"><meta name=\"color-scheme\" content=\"light dark\"><meta http-equiv=\"refresh\" content=\"{REFRESH_SECONDS}\"><title>EmuTrim Fleet{title_suffix}</title><style>{STYLE}</style></head><body><main>{body}</main></body></html>"
+        "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width, initial-scale=1\"><meta name=\"color-scheme\" content=\"light dark\"><title>EmuTrim Fleet{title_suffix}</title><link rel=\"stylesheet\" href=\"/dashboard.css\"></head><body><main>{body}</main><script src=\"/dashboard.js\" defer></script></body></html>"
     )
 }
+
+const LIVE_SCRIPT: &str = r#"
+(() => {
+  const interval = 3000;
+  const esc = (value) => String(value ?? '').replace(/[&<>\"']/g, (char) => ({'&':'&amp;','<':'&lt;','>':'&gt;','\"':'&quot;',"'":'&#39;'}[char]));
+  const card = (name) => document.querySelector(`[data-card="${name}"] .value`);
+  const setCard = (name, value) => { const node = card(name); if (node) node.textContent = value; };
+  const ago = (seconds) => seconds < 60 ? `${seconds}s ago` : `${Math.floor(seconds / 60)}m ago`;
+  const text = (node, value) => {
+    if (node.childElementCount) return;
+    if (node.textContent !== value) node.textContent = value;
+  };
+  const child = (tag, className) => { const node = document.createElement(tag); if (className) node.className = className; return node; };
+  const rowParts = (row) => {
+    const cells = [...row.children];
+    const avd = cells[0].querySelector('.avd');
+    const tags = cells[0].querySelector('.tags');
+    const pill = cells[2].querySelector('.pill');
+    return {
+      avd, ownership: tags.children[0], api: tags.children[1], serial: cells[1].querySelector('code') || cells[1],
+      state: pill, operation: cells[3], cpu: cells[4], memory: cells[5], ram: cells[6],
+    };
+  };
+  const makeRow = () => {
+    const row = document.createElement('tr');
+    const first = child('td'); first.append(child('div', 'avd'), child('div', 'tags'));
+    const target = child('td');
+    const state = child('td'); state.append(child('span', 'pill'));
+    row.append(first, target, state, child('td'), child('td', 'num'), child('td', 'num'), child('td', 'num'));
+    const tags = first.lastChild;
+    tags.append(child('span'), child('span', 'muted small'));
+    return row;
+  };
+  const updateRow = (row, instance, usage) => {
+    const own = instance.ownership === 'managed';
+    const parts = rowParts(row);
+    const value = usage || {};
+    const cpu = !own ? 'not measured' : value.cpu_percent == null ? 'unavailable' : `${value.cpu_percent.toFixed(1)}%`;
+    const memory = !own ? 'not measured' : value.resident_bytes == null ? 'unavailable' : `${Math.round(value.resident_bytes / 1048576)} MiB`;
+    if (row.className !== (own ? '' : 'external')) row.className = own ? '' : 'external';
+    text(parts.avd, instance.avd);
+    text(parts.ownership, own ? 'managed' : 'external · read-only');
+    if (parts.ownership.className !== `pill ${own ? 'neutral' : 'ext'}`) parts.ownership.className = `pill ${own ? 'neutral' : 'ext'}`;
+    text(parts.api, `API ${instance.api || '?'}`);
+    if (instance.serial) { if (!parts.serial.matches('code')) { const code = child('code'); parts.serial.replaceWith(code); parts.serial = code; } text(parts.serial, instance.serial); }
+    else { if (parts.serial.matches('code')) { const replacement = parts.serial.parentElement; text(replacement, '—'); parts.serial = replacement; } else text(parts.serial, '—'); }
+    text(parts.state, instance.lifecycle);
+    text(parts.operation, instance.last_operation ? 'last operation' : '—');
+    text(parts.cpu, cpu); text(parts.memory, memory); text(parts.ram, instance.ram_mb == null ? '—' : `${instance.ram_mb} MB`);
+  };
+  const update = (data) => {
+    const counts = data.counts || {};
+    setCard('Running', counts.running ?? 'unavailable');
+    setCard('Transitioning', counts.transitioning ?? 'unavailable');
+    setCard('Stopped', counts.stopped ?? 'unavailable');
+    setCard('External', counts.external ?? 'unavailable');
+    const usage = data.fleet_usage || {};
+    setCard('Fleet CPU', usage.cpu_percent == null ? 'unavailable' : `${usage.cpu_percent.toFixed(1)}%`);
+    setCard('Host memory', usage.resident_bytes == null ? 'unavailable' : `${Math.round(usage.resident_bytes / 1048576)} MiB`);
+    const rows = document.querySelector('[data-live-rows]');
+    if (rows && data.fleet) {
+      const existing = new Map([...rows.children].map((row) => [row.dataset.instanceKey, row]));
+      const fragment = document.createDocumentFragment();
+      data.fleet.instances.forEach((instance) => {
+      const key = `${instance.ownership}|${instance.avd}`;
+      const item = (data.instance_usage || []).find((candidate) => `${candidate.ownership}|${candidate.avd}` === key);
+      const row = existing.get(key) || makeRow();
+      row.dataset.instanceKey = key;
+      updateRow(row, instance, item && item.usage);
+      fragment.append(row);
+    });
+      rows.replaceChildren(fragment);
+    }
+    const meta = document.querySelector('[data-live-meta]');
+    if (meta) meta.textContent = `Observed ${new Date(data.collected_unix * 1000).toISOString().slice(11, 19)} UTC (${ago(Math.floor(data.age_ms / 1000))}) · collection ${data.collection_ms} ms`;
+    const error = document.querySelector('[data-live-error]');
+    if (error) { error.hidden = !data.stale; error.textContent = data.stale ? 'The latest collection is stale; values may no longer be current.' : ''; }
+    document.body.classList.toggle('stale', Boolean(data.stale));
+  };
+  const refresh = () => fetch('/api/fleet', { cache: 'no-store' })
+    .then((response) => response.ok ? response.json() : Promise.reject(new Error('collection unavailable')))
+    .then(update)
+    .catch(() => {
+      const error = document.querySelector('[data-live-error]');
+      if (error) { error.hidden = false; error.textContent = 'Live update failed; showing the last collected values.'; }
+      document.body.classList.add('stale');
+    })
+    .finally(() => window.setTimeout(refresh, interval));
+  refresh();
+})();
+"#;
 
 fn render(snapshot: Option<&Snapshot>, now: Instant, now_unix: u64) -> String {
     let Some(snapshot) = snapshot else {
@@ -515,7 +616,7 @@ fn render(snapshot: Option<&Snapshot>, now: Instant, now_unix: u64) -> String {
         ));
     }
     let header = format!(
-        "<header><div><div class=\"brand\">EmuTrim</div><h1>Fleet</h1></div><div class=\"meta\">Read-only · loopback · <a href=\"/inventory\">Inventory</a> · <a href=\"/api/fleet\">JSON</a><br>Observed {} ({}s ago) · collection {} ms</div></header>",
+        "<header><div><div class=\"brand\">EmuTrim</div><h1>Fleet</h1></div><div class=\"meta\">Read-only · loopback · <a href=\"/inventory\">Inventory</a> · <a href=\"/api/fleet\">JSON</a><br><span data-live-meta>Observed {} ({}s ago) · collection {} ms</span></div></header>",
         clock(snapshot.collected_unix),
         age.as_secs(),
         snapshot.collection_ms
@@ -552,10 +653,7 @@ fn render(snapshot: Option<&Snapshot>, now: Instant, now_unix: u64) -> String {
             card(
                 "Concurrency",
                 &format!("{}/{}", limit.in_use, limit.effective),
-                &format!(
-                    "{percent}% of limit · ceiling {}<div class=\"bar\"><i style=\"width:{percent}%\"></i></div>",
-                    limit.ceiling
-                ),
+                &format!("{percent}% of limit · ceiling {}", limit.ceiling),
             )
         }
         None => card(
@@ -613,12 +711,12 @@ fn render(snapshot: Option<&Snapshot>, now: Instant, now_unix: u64) -> String {
     let table = if rows.is_empty() {
         "<div class=\"empty\">No managed or external AVDs found.</div>".to_owned()
     } else {
-        format!("<div class=\"scroll\"><table><thead><tr><th>AVD</th><th>Target</th><th>Lifecycle</th><th>Operation</th><th class=\"num\">CPU</th><th class=\"num\">Host memory</th><th class=\"num\">Guest RAM</th></tr></thead><tbody>{rows}</tbody></table></div>")
+        format!("<div class=\"scroll\"><table><thead><tr><th>AVD</th><th>Target</th><th>Lifecycle</th><th>Operation</th><th class=\"num\">CPU</th><th class=\"num\">Host memory</th><th class=\"num\">Guest RAM</th></tr></thead><tbody data-live-rows>{rows}</tbody></table></div>")
     };
     page(
         "",
         &format!(
-            "{header}{notices}<div class=\"cards\">{cards}</div><section>{table}</section><footer>CPU: share of one logical core over the last sampling interval ({}s); host memory: resident memory of the managed Emulator processes, not configured guest RAM. Shared helpers without an AVD (for example netsimd) are not attributed. Page refreshes every {REFRESH_SECONDS}s.</footer>",
+            "{header}<p class=\"callout warn live-error\" data-live-error hidden></p>{notices}<div class=\"cards\">{cards}</div><section>{table}</section><footer>CPU: share of one logical core over the last sampling interval ({}s); host memory: resident memory of the managed Emulator processes, not configured guest RAM. Shared helpers without an AVD (for example netsimd) are not attributed. Live values poll every {REFRESH_SECONDS}s.</footer>",
             COLLECT_INTERVAL.as_secs()
         ),
     )
@@ -678,6 +776,12 @@ fn respond(
                 "text/html; charset=utf-8",
                 render(snapshot, Instant::now(), unix_now()),
             ),
+            "/dashboard.css" => ("200 OK", "text/css; charset=utf-8", STYLE.to_owned()),
+            "/dashboard.js" => (
+                "200 OK",
+                "application/javascript; charset=utf-8",
+                LIVE_SCRIPT.to_owned(),
+            ),
             "/api/fleet" => match snapshot {
                 Some(snapshot) => (
                     "200 OK",
@@ -698,7 +802,7 @@ fn respond(
             _ => ("404 Not Found", plain, "Not found".to_owned()),
         }
     };
-    write!(stream, "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nContent-Security-Policy: default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'\r\n\r\n{body}", body.len())
+    write!(stream, "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nContent-Security-Policy: default-src 'none'; style-src 'self'; script-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'\r\n\r\n{body}", body.len())
 }
 
 #[cfg(test)]
