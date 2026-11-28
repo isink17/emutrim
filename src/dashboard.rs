@@ -1063,6 +1063,7 @@ fn respond(
     let mut content_lengths = Vec::new();
     let mut hosts = Vec::new();
     let mut origins = Vec::new();
+    let mut csrf_tokens = Vec::new();
     let mut malformed_content_length = false;
     let mut transfer_encoding = false;
     let mut content_type = None;
@@ -1081,6 +1082,8 @@ fn respond(
                 hosts.push(value.trim());
             } else if name.eq_ignore_ascii_case("origin") {
                 origins.push(value.trim());
+            } else if name.eq_ignore_ascii_case("x-csrf-token") {
+                csrf_tokens.push(value.trim());
             }
         }
     }
@@ -1089,7 +1092,8 @@ fn respond(
         || transfer_encoding
         || malformed_content_length
         || hosts.len() != 1
-        || origins.len() > 1;
+        || origins.len() > 1
+        || csrf_tokens.len() > 1;
     let content_length = content_lengths.first().copied().unwrap_or(0);
     let body_too_large = content_length > 16 * 1024;
     let request_line = header_text.lines().next().unwrap_or("");
@@ -1098,11 +1102,7 @@ fn respond(
     let request_path = request_parts.next().unwrap_or("");
     let request_host = hosts.first().copied().unwrap_or("");
     let request_origin = origins.first().copied().unwrap_or("");
-    let request_csrf = header_text.lines().skip(1).find_map(|line| {
-        let (name, value) = line.split_once(':')?;
-        name.eq_ignore_ascii_case("x-csrf-token")
-            .then(|| value.trim())
-    });
+    let request_csrf = csrf_tokens.first().copied();
     let request_mutation =
         request_path.starts_with("/api/instances/") && request_path.ends_with("/operations");
     let csrf_valid = csrf_token().is_some_and(|token| request_csrf == Some(token));

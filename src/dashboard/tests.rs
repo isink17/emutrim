@@ -544,6 +544,12 @@ fn request_framing_and_csrf_are_bounded_and_strict() {
         None
     )
     .contains("403 Forbidden"));
+    let token = csrf_token().unwrap();
+    assert!(response_for(
+        &format!("POST /api/instances/A/operations HTTP/1.1\r\nHost: localhost\r\nOrigin: http://localhost:8765\r\nX-CSRF-Token: {token}\r\nX-CSRF-Token: {token}\r\nContent-Length: 0\r\n\r\n"),
+        None
+    )
+    .contains("400 Bad Request"));
     let truncated = format!(
         "POST /api/instances/A/operations HTTP/1.1\r\nHost: localhost\r\nOrigin: http://localhost:8765\r\nX-CSRF-Token: {}\r\nContent-Type: application/json\r\nContent-Length: 10\r\n\r\n{{}}",
         csrf_token().unwrap()
