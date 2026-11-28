@@ -7,8 +7,8 @@ validation. Exact revisions and command exit statuses are recorded in the releas
 evidence archive.
 
 Base: `033970baa054f76a9d535c1b4135406028106e8c`
-Target: `release/v1.0`
-Final candidate source: `d3793b8d326315a4068a2fbb190e6d6df5516f1c`
+Target feature branch: `feature/et-16-dashboard-controls`
+Release base branch: `release/v1.0`
 
 ## Historical disposable macOS runtime evidence
 
@@ -39,7 +39,7 @@ reservation files were manually edited.
 ## Validation
 
 - `cargo fmt --check`: passed
-- `cargo test`: 424 unit + 5 CLI passed on final candidate `d3793b8d326315a4068a2fbb190e6d6df5516f1c`
+- `cargo test`: 424 unit + 5 CLI passed; exact final SHA and prospective tree are recorded in the post-commit evidence archive.
 - native Clippy with `-D warnings`: passed
 - release build: passed
 - Windows cross-target Clippy: passed
@@ -50,7 +50,7 @@ Final candidate inventory: 424 unit + 5 CLI. The Node behavioral harness is a
 separate 2-test suite and executes the embedded production `LIVE_SCRIPT`.
 
 Final candidate source/runtime revisions are distinct: the historical B/C
-runtime observations above are not newly executed at `d3793b8d326315a4068a2fbb190e6d6df5516f1c`.
+runtime observations above are not newly executed for the final candidate.
 
 Qualification: `LOCAL_MAC_VALIDATED` plus owner-authorized disposable macOS
 dashboard runtime evidence. Windows native runtime and release CI remain
