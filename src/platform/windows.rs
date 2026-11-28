@@ -846,20 +846,28 @@ pub(crate) fn spawn_in_job(
     };
     let mut inherited = vec![inherit_helper_handle(standard_input)?];
     let (diagnostics, stdout, stderr) = if let Some((stdout_path, stderr_path)) = output_paths {
-        let stdout_file = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(stdout_path)?;
-        let stderr_file = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(stderr_path)?;
-        let stdout = inherit_helper_handle(stdout_file.as_raw_handle().cast())?;
-        let stderr = inherit_helper_handle(stderr_file.as_raw_handle().cast())?;
-        let stdout_handle = stdout.0;
-        let stderr_handle = stderr.0;
-        inherited.extend([stdout, stderr]);
-        (None, stdout_handle, stderr_handle)
+        match (
+            open_diagnostic_output(stdout_path),
+            open_diagnostic_output(stderr_path),
+        ) {
+            (Ok(stdout_file), Ok(stderr_file)) => {
+                let stdout = inherit_helper_handle(stdout_file.as_raw_handle().cast())?;
+                let stderr = inherit_helper_handle(stderr_file.as_raw_handle().cast())?;
+                let (stdout_handle, stderr_handle) = (stdout.0, stderr.0);
+                inherited.extend([stdout, stderr]);
+                (None, stdout_handle, stderr_handle)
+            }
+            (Err(error), _) | (_, Err(error)) => {
+                eprintln!("launch diagnostics output unavailable: {error}");
+                let stdout_file = OpenOptions::new().write(true).open("NUL")?;
+                let stderr_file = OpenOptions::new().write(true).open("NUL")?;
+                let stdout = inherit_helper_handle(stdout_file.as_raw_handle().cast())?;
+                let stderr = inherit_helper_handle(stderr_file.as_raw_handle().cast())?;
+                let (stdout_handle, stderr_handle) = (stdout.0, stderr.0);
+                inherited.extend([stdout, stderr]);
+                (None, stdout_handle, stderr_handle)
+            }
+        }
     } else if capture_output {
         let (reader, writer) = create_diagnostic_pipe()?;
         let tail = Arc::new(Mutex::new(DiagnosticTail::new()));
@@ -1549,6 +1557,43 @@ impl Drop for OwnedHandle {
 
 pub struct ProcessWatch {
     process: OwnedHandle,
+}
+
+pub(crate) fn diagnostic_process_alive(pid: u32, identity: &str) -> io::Result<Option<bool>> {
+    let Ok(expected) = identity.parse::<u64>() else {
+        return Ok(None);
+    };
+    let Some(process) = open_process(pid, SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION)? else {
+        return Ok(Some(false));
+    };
+    if process_creation_ticks(&process)? != expected {
+        return Ok(Some(false));
+    }
+    process_wait_result(unsafe { WaitForSingleObject(process.0, 0) }).map(Some)
+}
+
+fn open_diagnostic_output(path: &std::path::Path) -> io::Result<File> {
+    use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+    const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+    let metadata = fs::symlink_metadata(path)?;
+    if crate::managed::is_link_or_reparse(&metadata) || !metadata.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "diagnostic output is a reparse point or not a file",
+        ));
+    }
+    let file = OpenOptions::new()
+        .append(true)
+        .share_mode(0x1 | 0x2)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)?;
+    if file.metadata()?.file_attributes() & 0x400 != 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "diagnostic output handle is a reparse point",
+        ));
+    }
+    Ok(file)
 }
 
 impl ProcessWatch {

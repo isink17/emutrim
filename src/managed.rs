@@ -231,10 +231,13 @@ fn open_lock_no_follow(path: &Path) -> io::Result<fs::File> {
     use std::os::unix::fs::OpenOptionsExt;
     #[cfg(any(target_os = "macos", target_os = "ios"))]
     const O_NOFOLLOW: i32 = 0x100;
-    #[cfg(all(target_os = "linux", any(target_arch = "aarch64", target_arch = "arm")))]
+    #[cfg(all(
+        any(target_os = "linux", target_os = "android"),
+        any(target_arch = "aarch64", target_arch = "arm")
+    ))]
     const O_NOFOLLOW: i32 = 0o100000;
     #[cfg(all(
-        target_os = "linux",
+        any(target_os = "linux", target_os = "android"),
         not(any(target_arch = "aarch64", target_arch = "arm"))
     ))]
     const O_NOFOLLOW: i32 = 0o400000;
@@ -828,7 +831,7 @@ fn invalid_manifest(message: impl std::fmt::Display) -> io::Error {
     )
 }
 
-fn safe_avd_name(name: &str) -> bool {
+pub(crate) fn safe_avd_name(name: &str) -> bool {
     let valid = !name.is_empty()
         && name != "."
         && name != ".."
@@ -960,7 +963,7 @@ fn validate_tree_no_links_on_device(path: &Path, _device: Option<u64>) -> io::Re
 }
 
 #[cfg(windows)]
-fn is_link_or_reparse(metadata: &fs::Metadata) -> bool {
+pub(crate) fn is_link_or_reparse(metadata: &fs::Metadata) -> bool {
     use std::os::windows::fs::MetadataExt;
     metadata.file_type().is_symlink() || has_reparse_attribute(metadata.file_attributes())
 }
@@ -971,7 +974,7 @@ fn has_reparse_attribute(attributes: u32) -> bool {
 }
 
 #[cfg(not(windows))]
-fn is_link_or_reparse(metadata: &fs::Metadata) -> bool {
+pub(crate) fn is_link_or_reparse(metadata: &fs::Metadata) -> bool {
     metadata.file_type().is_symlink()
 }
 
@@ -1176,12 +1179,12 @@ fn prepare_manifest(path: &Path, value: &serde_json::Value) -> io::Result<PathBu
 }
 
 #[cfg(not(windows))]
-fn replace_file(from: &Path, to: &Path) -> io::Result<()> {
+pub(crate) fn replace_file(from: &Path, to: &Path) -> io::Result<()> {
     fs::rename(from, to)
 }
 
 #[cfg(windows)]
-fn replace_file(from: &Path, to: &Path) -> io::Result<()> {
+pub(crate) fn replace_file(from: &Path, to: &Path) -> io::Result<()> {
     use std::os::windows::ffi::OsStrExt;
     #[link(name = "Kernel32")]
     unsafe extern "system" {

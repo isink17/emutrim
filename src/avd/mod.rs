@@ -586,10 +586,6 @@ pub(crate) fn prepare_start_mode(
 }
 
 impl PreparedLaunch {
-    pub(crate) fn managed(&self) -> bool {
-        self.managed_layout.is_some()
-    }
-
     pub(crate) fn command(
         self,
         port: u16,
@@ -619,12 +615,20 @@ impl PreparedLaunch {
                 .env("TMPDIR", &layout.tmp);
         }
         #[cfg(windows)]
-        let output = logs.map(|logs| (logs.stdout_path(), logs.stderr_path()));
+        let output = logs.map(crate::launch_diagnostics::Attempt::output_paths);
         #[cfg(not(windows))]
         if let Some(logs) = logs {
-            command
-                .stdout(Stdio::from(logs.stdout()?))
-                .stderr(Stdio::from(logs.stderr()?));
+            match (logs.stdout(), logs.stderr()) {
+                (Ok(stdout), Ok(stderr)) => {
+                    command
+                        .stdout(Stdio::from(stdout))
+                        .stderr(Stdio::from(stderr));
+                }
+                (Err(error), _) | (_, Err(error)) => {
+                    eprintln!("launch diagnostics output unavailable: {error}");
+                    command.stdout(Stdio::null()).stderr(Stdio::null());
+                }
+            }
         } else {
             command.stdout(Stdio::null()).stderr(Stdio::null());
         }

@@ -1,3 +1,5 @@
+use std::io;
+
 #[cfg(windows)]
 mod windows;
 
@@ -13,6 +15,26 @@ pub use macos::*;
 pub use unsupported::*;
 #[cfg(windows)]
 pub use windows::*;
+
+#[cfg(windows)]
+pub(crate) fn diagnostic_process_alive(pid: u32, identity: &str) -> io::Result<Option<bool>> {
+    windows::diagnostic_process_alive(pid, identity)
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn diagnostic_process_alive(pid: u32, identity: &str) -> io::Result<Option<bool>> {
+    let watch = macos::ProcessWatch::recorded(pid, identity);
+    match watch.is_alive() {
+        Ok(alive) => Ok(Some(alive)),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(Some(false)),
+        Err(_) => Ok(None),
+    }
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
+pub(crate) fn diagnostic_process_alive(_pid: u32, _identity: &str) -> io::Result<Option<bool>> {
+    Ok(None)
+}
 
 pub const fn supports_verified_integrated_start() -> bool {
     cfg!(any(

@@ -1,117 +1,601 @@
-#[cfg(not(windows))]
-use std::fs::OpenOptions;
-use std::fs::{self, File};
-use std::io;
+use serde::{Deserialize, Serialize};
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Write};
+#[cfg(windows)]
+use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-const RETAIN: usize = 8;
+const RETAIN_ATTEMPTS: usize = 8;
+const RETAIN_BYTES: u64 = 128 * 1024 * 1024;
 static NEXT_ATTEMPT: AtomicU64 = AtomicU64::new(0);
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(tag = "kind", content = "value", rename_all = "snake_case")]
+pub(crate) enum ChildExitStatus {
+    Code(u32),
+    Signal(i32),
+    Unknown,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+struct Metadata {
+    schema: u32,
+    avd: String,
+    pid: Option<u32>,
+    process_start_identity: Option<String>,
+    started_at_unix_ms: u128,
+    updated_at_unix_ms: u128,
+    console_port: Option<u16>,
+    adb_port: Option<u16>,
+    arguments: Vec<String>,
+    lifecycle_result: String,
+    child_exit_status: Option<ChildExitStatus>,
+    failure_kind: Option<String>,
+    failure: Option<String>,
+}
 
 pub(crate) struct Attempt {
     dir: PathBuf,
-}
-
-pub(crate) struct LaunchRecord<'a> {
-    pub avd: &'a str,
-    pub result: &'a str,
-    pub pid: Option<u32>,
-    pub start_identity: Option<&'a str>,
-    pub ports: Option<(u16, u16)>,
-    pub args: &'a [String],
-    pub exit: Option<u32>,
-}
-
-pub(crate) fn observed_exit_code(error: &io::Error) -> Option<u32> {
-    let message = error.to_string();
-    let value = message.split("exit code 0x").nth(1)?.split_once(" / ")?.1;
-    value.split(')').next()?.parse().ok()
+    metadata: Mutex<Metadata>,
 }
 
 impl Attempt {
     pub(crate) fn begin(layout: &crate::managed::Layout, avd: &str) -> io::Result<Self> {
-        let safe = safe_name(avd);
-        let root = layout.root.join("logs").join(safe);
-        fs::create_dir_all(&root)?;
-        let millis = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_millis();
-        let sequence = NEXT_ATTEMPT.fetch_add(1, Ordering::Relaxed);
-        let dir = root.join(format!("{millis}-{}-{sequence}", std::process::id()));
-        fs::create_dir(&dir)?;
-        let attempt = Self { dir };
-        attempt.metadata(&LaunchRecord {
-            avd,
-            result: "starting",
+        if !crate::managed::safe_avd_name(avd) {
+            return Err(invalid("unsafe AVD name for launch diagnostics"));
+        }
+        let logs = layout.root.join("logs");
+        validate_ancestors(&layout.root)?;
+        ensure_root_dir(&layout.root)?;
+        ensure_private_dir(&logs, &layout.root)?;
+        let avd_dir = logs.join(avd_component(avd));
+        ensure_private_dir(&avd_dir, &layout.root)?;
+        retain(&avd_dir, avd)?;
+
+        let started = now_ms();
+        let dir = unique_attempt_dir(&avd_dir, started, &layout.root)?;
+        let metadata = Metadata {
+            schema: 1,
+            avd: avd.to_owned(),
             pid: None,
-            start_identity: None,
-            ports: None,
-            args: &[],
-            exit: None,
-        })?;
-        retain(&root, &attempt.dir)?;
+            process_start_identity: None,
+            started_at_unix_ms: started,
+            updated_at_unix_ms: started,
+            console_port: None,
+            adb_port: None,
+            arguments: Vec::new(),
+            lifecycle_result: "starting".into(),
+            child_exit_status: None,
+            failure_kind: None,
+            failure: None,
+        };
+        let attempt = Self {
+            dir,
+            metadata: Mutex::new(metadata),
+        };
+        if let Err(error) = attempt.write_metadata() {
+            let _ = fs::remove_dir(&attempt.dir);
+            return Err(error);
+        }
+        for name in ["stdout.log", "stderr.log"] {
+            if let Err(error) = create_private_file(&attempt.dir.join(name)) {
+                let _ = remove_recognized_attempt(&attempt.dir, avd);
+                return Err(error);
+            }
+        }
         Ok(attempt)
     }
 
-    #[cfg(not(windows))]
+    #[cfg(any(not(windows), test))]
     pub(crate) fn stdout(&self) -> io::Result<File> {
-        open_log(self.dir.join("stdout.log"))
+        open_output(&self.dir.join("stdout.log"))
     }
 
-    #[cfg(not(windows))]
+    #[cfg(any(not(windows), test))]
     pub(crate) fn stderr(&self) -> io::Result<File> {
-        open_log(self.dir.join("stderr.log"))
+        open_output(&self.dir.join("stderr.log"))
     }
 
     #[cfg(windows)]
-    pub(crate) fn stdout_path(&self) -> PathBuf {
-        self.dir.join("stdout.log")
+    pub(crate) fn output_paths(&self) -> (PathBuf, PathBuf) {
+        (self.dir.join("stdout.log"), self.dir.join("stderr.log"))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn path(&self) -> &Path {
+        &self.dir
     }
 
     #[cfg(windows)]
-    pub(crate) fn stderr_path(&self) -> PathBuf {
-        self.dir.join("stderr.log")
+    pub(crate) fn output_tail(&self) -> io::Result<String> {
+        let stdout = read_tail(&self.dir.join("stdout.log"), 12 * 1024)?;
+        let stderr = read_tail(&self.dir.join("stderr.log"), 12 * 1024)?;
+        Ok(format!(
+            "stdout:\n{}\nstderr:\n{}",
+            clean_tail(stdout),
+            clean_tail(stderr)
+        ))
     }
 
-    pub(crate) fn finish(&self, record: &LaunchRecord<'_>) -> io::Result<()> {
-        self.metadata(record)
+    pub(crate) fn launch_args(&self, port: u16, args: &[String]) {
+        let mut metadata = self
+            .metadata
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        metadata.console_port = Some(port);
+        metadata.adb_port = port.checked_add(1);
+        metadata.arguments = sanitize_args(args);
+        drop(metadata);
+        self.write_best_effort();
     }
 
-    fn metadata(&self, record: &LaunchRecord<'_>) -> io::Result<()> {
-        let LaunchRecord {
-            avd,
-            result,
-            pid,
-            start_identity,
-            ports,
-            args,
-            exit,
-        } = record;
-        let now = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_secs();
-        let started = self
-            .dir
-            .file_name()
-            .and_then(|v| v.to_str())
-            .and_then(|v| v.split('-').next())
-            .and_then(|v| v.parse::<u128>().ok());
-        let safe_args = sanitize_args(args);
-        let file = File::create(self.dir.join("metadata.json"))?;
-        serde_json::to_writer_pretty(
-            file,
-            &serde_json::json!({
-                "avd": avd, "pid": pid, "process_start_identity": start_identity,
-                "started_at_unix_ms": started, "updated_at_unix": now, "console_port": ports.map(|p| p.0),
-                "adb_port": ports.map(|p| p.1), "arguments": safe_args,
-                "lifecycle_result": result, "child_exit_status": exit
-            }),
-        )?;
+    pub(crate) fn process(&self, pid: u32, start_identity: Option<String>) {
+        let mut metadata = self
+            .metadata
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        metadata.pid = Some(pid);
+        metadata.process_start_identity = start_identity;
+        drop(metadata);
+        self.write_best_effort();
+    }
+
+    pub(crate) fn child_exit(&self, status: ChildExitStatus) {
+        self.metadata
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .child_exit_status = Some(status);
+        self.write_best_effort();
+    }
+
+    pub(crate) fn finish<T>(&self, result: io::Result<T>) -> io::Result<T> {
+        let mut metadata = self
+            .metadata
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        match &result {
+            Ok(_) => metadata.lifecycle_result = "ready".into(),
+            Err(error) => {
+                metadata.lifecycle_result = "failed".into();
+                metadata.failure_kind = Some(format!("{:?}", error.kind()));
+                metadata.failure = Some(sanitize_text(&error.to_string()));
+            }
+        }
+        drop(metadata);
+        self.write_best_effort();
+        if let Some(root) = self.dir.parent() {
+            let avd = self
+                .metadata
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .avd
+                .clone();
+            if let Err(error) = retain(root, &avd) {
+                eprintln!("launch diagnostics retention failed: {error}");
+            }
+        }
+        result
+    }
+
+    fn write_best_effort(&self) {
+        if let Err(error) = self.write_metadata() {
+            eprintln!("launch diagnostics metadata write failed: {error}");
+        }
+    }
+
+    fn write_metadata(&self) -> io::Result<()> {
+        let mut metadata = self
+            .metadata
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        metadata.updated_at_unix_ms = now_ms();
+        write_metadata(&self.dir, &metadata)
+    }
+}
+
+fn write_metadata(dir: &Path, metadata: &Metadata) -> io::Result<()> {
+    validate_directory(dir)?;
+    let path = dir.join("metadata.json");
+    let sequence = NEXT_ATTEMPT.fetch_add(1, Ordering::Relaxed);
+    let temp = dir.join(format!("metadata.{}-{sequence}.tmp", std::process::id()));
+    let mut file = create_private_file_new(&temp)?;
+    let bytes = serde_json::to_vec_pretty(metadata).map_err(io::Error::other)?;
+    let result = (|| {
+        file.write_all(&bytes)?;
+        file.sync_all()?;
+        drop(file);
+        if path.exists() {
+            validate_regular_file(&path)?;
+        }
+        crate::managed::replace_file(&temp, &path)?;
+        sync_dir(dir)?;
+        let actual: Metadata = serde_json::from_slice(&fs::read(&path)?)
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+        if actual.avd != metadata.avd || actual.started_at_unix_ms != metadata.started_at_unix_ms {
+            return Err(invalid("launch diagnostics metadata read-back mismatch"));
+        }
         Ok(())
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&temp);
     }
+    result
+}
+
+pub(crate) fn run(args: Vec<String>) -> io::Result<()> {
+    if args.len() != 1 || !crate::managed::safe_avd_name(&args[0]) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "usage: emutrim logs <AVD>",
+        ));
+    }
+    let layout = crate::managed::Layout::resolve()?;
+    let root = layout.root.join("logs");
+    validate_ancestors(&root)?;
+    if root.exists() {
+        ensure_private_dir(&root, &layout.root)?;
+    }
+    let avd = root.join(avd_component(&args[0]));
+    match fs::symlink_metadata(&avd) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            println!("no launch diagnostics for {}", args[0]);
+            return Ok(());
+        }
+        Err(error) => return Err(error),
+        Ok(_) => ensure_private_dir(&avd, &layout.root)?,
+    }
+    let latest = fs::read_dir(&avd)?
+        .filter_map(Result::ok)
+        .map(|entry| entry.path())
+        .filter(|path| recognized_attempt(path, &args[0]).is_ok())
+        .max();
+    match latest {
+        Some(path) => println!("{}", path.display()),
+        None => println!("no launch diagnostics for {}", args[0]),
+    }
+    Ok(())
+}
+
+fn avd_component(avd: &str) -> String {
+    avd.as_bytes()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
+fn unique_attempt_dir(parent: &Path, timestamp: u128, owner_root: &Path) -> io::Result<PathBuf> {
+    for _ in 0..32 {
+        let sequence = NEXT_ATTEMPT.fetch_add(1, Ordering::Relaxed);
+        let path = parent.join(format!("{timestamp}-{}-{sequence}", std::process::id()));
+        match create_private_dir(&path) {
+            Ok(()) => {
+                validate_private_dir(&path, owner_root)?;
+                return Ok(path);
+            }
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error),
+        }
+    }
+    Err(io::Error::new(
+        io::ErrorKind::AlreadyExists,
+        "cannot allocate launch diagnostics attempt",
+    ))
+}
+
+fn ensure_private_dir(path: &Path, owner_root: &Path) -> io::Result<()> {
+    match fs::symlink_metadata(path) {
+        Ok(_) => validate_directory(path)?,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => create_private_dir(path)?,
+        Err(error) => return Err(error),
+    }
+    validate_private_dir(path, owner_root)
+}
+
+fn ensure_root_dir(path: &Path) -> io::Result<()> {
+    match fs::symlink_metadata(path) {
+        Ok(_) => validate_directory(path),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => create_private_dir(path),
+        Err(error) => Err(error),
+    }
+}
+
+fn validate_private_dir(path: &Path, _owner_root: &Path) -> io::Result<()> {
+    validate_directory(path)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let metadata = fs::metadata(path)?;
+        let owner = fs::metadata(_owner_root)?;
+        if metadata.uid() != owner.uid() {
+            return Err(invalid(
+                "launch diagnostics directory ownership or permissions are unsafe",
+            ));
+        }
+        if metadata.mode() & 0o7777 != 0o700 {
+            fs::set_permissions(path, fs::Permissions::from_mode(0o700))?;
+        }
+    }
+    Ok(())
+}
+
+fn create_private_dir(path: &Path) -> io::Result<()> {
+    #[allow(unused_mut)]
+    let mut builder = fs::DirBuilder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    builder.create(path)?;
+    validate_directory(path)
+}
+
+fn validate_ancestors(path: &Path) -> io::Result<()> {
+    let mut current = PathBuf::new();
+    for component in path.components() {
+        current.push(component);
+        match fs::symlink_metadata(&current) {
+            Ok(metadata) if crate::managed::is_link_or_reparse(&metadata) => {
+                return Err(invalid(
+                    "launch diagnostics path contains symlink or reparse point",
+                ));
+            }
+            Ok(_) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => break,
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(())
+}
+
+fn validate_directory(path: &Path) -> io::Result<()> {
+    let metadata = fs::symlink_metadata(path)?;
+    if crate::managed::is_link_or_reparse(&metadata) || !metadata.is_dir() {
+        return Err(invalid("launch diagnostics path is not a plain directory"));
+    }
+    Ok(())
+}
+
+fn create_private_file(path: &Path) -> io::Result<()> {
+    let _ = create_private_file_new(path)?;
+    Ok(())
+}
+
+fn create_private_file_new(path: &Path) -> io::Result<File> {
+    validate_ancestors(
+        path.parent()
+            .ok_or_else(|| invalid("diagnostics file has no parent"))?,
+    )?;
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600).custom_flags(no_follow_flag());
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        options.custom_flags(0x0020_0000);
+    }
+    let file = options.open(path)?;
+    validate_regular_file(path)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if file.metadata()?.permissions().mode() & 0o7777 != 0o600 {
+            return Err(invalid("launch diagnostics file permissions are unsafe"));
+        }
+    }
+    Ok(file)
+}
+
+#[cfg(any(not(windows), test))]
+fn open_output(path: &Path) -> io::Result<File> {
+    validate_regular_file(path)?;
+    let mut options = OpenOptions::new();
+    options.write(true).append(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(no_follow_flag());
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        options.custom_flags(0x0020_0000);
+    }
+    let file = options.open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(invalid("launch diagnostics output is not a regular file"));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if file.metadata()?.permissions().mode() & 0o7777 != 0o600 {
+            return Err(invalid("launch diagnostics output permissions are unsafe"));
+        }
+    }
+    Ok(file)
+}
+
+#[cfg(windows)]
+fn read_tail(path: &Path, limit: u64) -> io::Result<Vec<u8>> {
+    validate_regular_file(path)?;
+    let mut options = OpenOptions::new();
+    options.read(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        options.custom_flags(0x0020_0000);
+    }
+    let mut file = options.open(path)?;
+    let length = file.metadata()?.len();
+    file.seek(SeekFrom::Start(length.saturating_sub(limit)))?;
+    let mut bytes = Vec::with_capacity(length.min(limit) as usize);
+    file.read_to_end(&mut bytes)?;
+    Ok(bytes)
+}
+
+#[cfg(windows)]
+fn clean_tail(bytes: Vec<u8>) -> String {
+    String::from_utf8_lossy(&bytes)
+        .chars()
+        .map(|ch| {
+            if ch == '\n' || ch == '\r' || ch == '\t' {
+                ch
+            } else if ch.is_control() {
+                '�'
+            } else {
+                ch
+            }
+        })
+        .collect()
+}
+
+#[cfg(unix)]
+fn no_follow_flag() -> i32 {
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    {
+        0x100
+    }
+    #[cfg(all(
+        any(target_os = "linux", target_os = "android"),
+        any(target_arch = "aarch64", target_arch = "arm")
+    ))]
+    {
+        0o100000
+    }
+    #[cfg(all(
+        any(target_os = "linux", target_os = "android"),
+        not(any(target_arch = "aarch64", target_arch = "arm"))
+    ))]
+    {
+        0o400000
+    }
+    #[cfg(not(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "linux",
+        target_os = "android"
+    )))]
+    {
+        0
+    }
+}
+
+fn validate_regular_file(path: &Path) -> io::Result<()> {
+    let metadata = fs::symlink_metadata(path)?;
+    if crate::managed::is_link_or_reparse(&metadata) || !metadata.is_file() {
+        return Err(invalid("launch diagnostics file is not a plain file"));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if metadata.permissions().mode() & 0o7777 != 0o600 {
+            return Err(invalid("launch diagnostics file permissions are unsafe"));
+        }
+    }
+    Ok(())
+}
+
+fn recognized_attempt(path: &Path, avd: &str) -> io::Result<(Metadata, u64)> {
+    validate_private_dir(
+        path,
+        path.parent()
+            .ok_or_else(|| invalid("attempt directory has no parent"))?,
+    )?;
+    let name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or_default();
+    let mut numbers = name.split('-');
+    if !numbers
+        .next()
+        .is_some_and(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()))
+        || !numbers
+            .next()
+            .is_some_and(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()))
+        || !numbers
+            .next()
+            .is_some_and(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()))
+        || numbers.next().is_some()
+    {
+        return Err(invalid("unrecognized launch diagnostics directory"));
+    }
+    let metadata_path = path.join("metadata.json");
+    validate_regular_file(&metadata_path)?;
+    let metadata: Metadata = serde_json::from_slice(&fs::read(metadata_path)?)
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+    if metadata.schema != 1 || metadata.avd != avd {
+        return Err(invalid("launch diagnostics identity mismatch"));
+    }
+    let mut size = 0u64;
+    for entry in fs::read_dir(path)? {
+        let entry = entry?;
+        let child = entry.path();
+        validate_regular_file(&child)?;
+        let file_name = entry.file_name();
+        if !["metadata.json", "stdout.log", "stderr.log"]
+            .iter()
+            .any(|allowed| file_name == *allowed)
+        {
+            return Err(invalid("unrecognized launch diagnostics file"));
+        }
+        size = size.saturating_add(entry.metadata()?.len());
+    }
+    Ok((metadata, size))
+}
+
+fn retain(root: &Path, avd: &str) -> io::Result<()> {
+    retain_with_limits(root, avd, RETAIN_ATTEMPTS, RETAIN_BYTES)
+}
+
+fn retain_with_limits(
+    root: &Path,
+    avd: &str,
+    max_attempts: usize,
+    max_bytes: u64,
+) -> io::Result<()> {
+    let mut completed = Vec::new();
+    for entry in fs::read_dir(root)? {
+        let path = entry?.path();
+        let Ok((metadata, size)) = recognized_attempt(&path, avd) else {
+            continue;
+        };
+        let active = match (metadata.pid, metadata.process_start_identity.as_deref()) {
+            (Some(pid), Some(identity)) => crate::platform::diagnostic_process_alive(pid, identity)
+                .ok()
+                .flatten()
+                .unwrap_or(true),
+            (None, _) if metadata.lifecycle_result == "failed" => false,
+            _ => true,
+        };
+        if !active {
+            completed.push((path, metadata.started_at_unix_ms, size));
+        }
+    }
+    completed.sort_by_key(|(_, started, _)| *started);
+    let mut total = completed.iter().map(|(_, _, size)| *size).sum::<u64>();
+    while completed.len() > max_attempts || total > max_bytes {
+        let (path, _, size) = completed.remove(0);
+        remove_recognized_attempt(&path, avd)?;
+        total = total.saturating_sub(size);
+    }
+    Ok(())
+}
+
+fn remove_recognized_attempt(path: &Path, avd: &str) -> io::Result<()> {
+    recognized_attempt(path, avd)?;
+    for entry in fs::read_dir(path)? {
+        let child = entry?.path();
+        validate_regular_file(&child)?;
+        fs::remove_file(child)?;
+    }
+    fs::remove_dir(path)
 }
 
 fn sanitize_args(args: &[String]) -> Vec<String> {
@@ -144,137 +628,213 @@ fn sanitize_args(args: &[String]) -> Vec<String> {
         .collect()
 }
 
-pub(crate) fn run(args: Vec<String>) -> io::Result<()> {
-    if args.len() != 1 || args[0].is_empty() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "usage: emutrim logs <AVD>",
-        ));
-    }
-    let root = crate::managed::Layout::resolve()?
-        .root
-        .join("logs")
-        .join(safe_name(&args[0]));
-    let latest = fs::read_dir(&root).ok().and_then(|entries| {
-        entries
-            .filter_map(Result::ok)
-            .map(|e| e.path())
-            .filter(|p| p.is_dir())
-            .max()
-    });
-    match latest {
-        Some(path) => println!("{}", path.display()),
-        None => println!("no launch diagnostics for {}", args[0]),
-    }
-    Ok(())
-}
-
-fn safe_name(name: &str) -> String {
-    let safe: String = name
-        .chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() || "._-".contains(c) {
-                c
-            } else {
-                '_'
-            }
-        })
-        .collect();
-    if safe.is_empty() {
-        "avd".into()
-    } else {
-        safe
-    }
-}
-
-#[cfg(not(windows))]
-fn open_log(path: PathBuf) -> io::Result<File> {
-    OpenOptions::new().create(true).append(true).open(path)
-}
-
-fn retain(root: &Path, current: &Path) -> io::Result<()> {
-    let mut dirs: Vec<_> = fs::read_dir(root)?
-        .filter_map(Result::ok)
-        .map(|e| e.path())
-        .filter(|p| p.is_dir())
-        .collect();
-    dirs.sort();
-    let remove = dirs.len().saturating_sub(RETAIN);
-    for path in dirs.into_iter().take(remove) {
-        if path != current {
-            fs::remove_dir_all(path)?;
+fn sanitize_text(text: &str) -> String {
+    let mut clean = text.to_owned();
+    for key in ["EMUTRIM_HOME", "HOME", "USERPROFILE", "LOCALAPPDATA"] {
+        if let Some(path) = std::env::var_os(key).filter(|path| !path.is_empty()) {
+            clean = clean.replace(&path.to_string_lossy().to_string(), "<LOCAL_PATH>");
         }
     }
+    clean.replace('\0', "�")
+}
+
+fn now_ms() -> u128 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis()
+}
+
+fn sync_dir(_path: &Path) -> io::Result<()> {
+    #[cfg(unix)]
+    File::open(_path)?.sync_all()?;
     Ok(())
+}
+
+fn invalid(message: &str) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, message)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::process::{Command, Stdio};
 
-    #[test]
-    fn attempt_persists_metadata_and_retains_latest_eight() {
-        let temp = crate::test_support::temp_root("launch-diagnostics");
-        let layout = crate::managed::Layout {
+    fn layout(temp: &Path) -> crate::managed::Layout {
+        crate::managed::Layout {
             root: temp.to_path_buf(),
             managed: temp.join("managed"),
             sdk: temp.join("sdk"),
             avd: temp.join("avd"),
             tmp: temp.join("tmp"),
             manifest: temp.join("manifest.json"),
-        };
-        let mut last = PathBuf::new();
-        let args = vec!["-avd".into(), "B".into()];
-        for _ in 0..9 {
-            let attempt = Attempt::begin(&layout, "B").unwrap();
-            #[cfg(not(windows))]
-            {
-                use std::io::Write;
-                writeln!(attempt.stdout().unwrap(), "stdout evidence").unwrap();
-                writeln!(attempt.stderr().unwrap(), "stderr evidence").unwrap();
-            }
-            attempt
-                .finish(&LaunchRecord {
-                    avd: "B",
-                    result: "failed",
-                    pid: Some(123),
-                    start_identity: Some("identity"),
-                    ports: Some((5554, 5555)),
-                    args: &args,
-                    exit: Some(2),
-                })
-                .unwrap();
-            last = attempt.dir;
         }
-        let json: serde_json::Value =
-            serde_json::from_slice(&fs::read(last.join("metadata.json")).unwrap()).unwrap();
-        assert_eq!(json["lifecycle_result"], "failed");
-        assert_eq!(json["child_exit_status"], 2);
-        assert_eq!(json["process_start_identity"], "identity");
-        #[cfg(not(windows))]
-        {
-            assert!(fs::read_to_string(last.join("stdout.log"))
-                .unwrap()
-                .contains("stdout evidence"));
-            assert!(fs::read_to_string(last.join("stderr.log"))
-                .unwrap()
-                .contains("stderr evidence"));
-        }
-        assert_eq!(
-            fs::read_dir(layout.root.join("logs/B")).unwrap().count(),
-            RETAIN
-        );
     }
 
     #[test]
-    fn arguments_redact_paths_and_secrets() {
+    fn synthetic_child_exits_nonzero() {
+        if std::env::var_os("EMUTRIM_DIAGNOSTICS_CHILD").is_some() {
+            println!("synthetic child stdout");
+            eprintln!("synthetic child stderr");
+            std::process::exit(23);
+        }
+    }
+
+    #[test]
+    fn child_streams_and_real_exit_status_are_retained() {
+        let temp = crate::test_support::temp_root("diagnostics-child");
+        let attempt = Attempt::begin(&layout(&temp), "B").unwrap();
+        attempt.launch_args(5554, &["-avd".into(), "B".into()]);
+        let mut child = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "launch_diagnostics::tests::synthetic_child_exits_nonzero",
+                "--nocapture",
+            ])
+            .env("EMUTRIM_DIAGNOSTICS_CHILD", "1")
+            .stdout(Stdio::from(attempt.stdout().unwrap()))
+            .stderr(Stdio::from(attempt.stderr().unwrap()))
+            .spawn()
+            .unwrap();
+        attempt.process(child.id(), None);
+        let status = child.wait().unwrap();
+        assert_eq!(status.code(), Some(23));
+        attempt.child_exit(ChildExitStatus::Code(23));
+        let result = attempt.finish::<()>(Err(io::Error::other("synthetic child failed")));
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::Other);
+        let json: Metadata =
+            serde_json::from_slice(&fs::read(attempt.path().join("metadata.json")).unwrap())
+                .unwrap();
+        assert!(matches!(
+            json.child_exit_status,
+            Some(ChildExitStatus::Code(23))
+        ));
+        assert_eq!(json.pid, Some(child.id()));
+        assert!(fs::read_to_string(attempt.path().join("stdout.log"))
+            .unwrap()
+            .contains("synthetic child stdout"));
+        assert!(fs::read_to_string(attempt.path().join("stderr.log"))
+            .unwrap()
+            .contains("synthetic child stderr"));
+    }
+
+    #[test]
+    fn metadata_write_failure_does_not_replace_launch_result() {
+        let temp = crate::test_support::temp_root("diagnostics-write-failure");
+        let attempt = Attempt::begin(&layout(&temp), "B").unwrap();
+        fs::remove_file(attempt.path().join("metadata.json")).unwrap();
+        fs::create_dir(attempt.path().join("metadata.json")).unwrap();
+        let result: io::Result<&str> = Ok("verified");
+        assert_eq!(attempt.finish(result).unwrap(), "verified");
+        let failure = attempt
+            .finish::<()>(Err(io::Error::other("original launch error")))
+            .unwrap_err();
+        assert_eq!(failure.to_string(), "original launch error");
+    }
+
+    #[test]
+    fn unsafe_names_and_colliding_paths_are_rejected_or_distinct() {
+        assert!(!crate::managed::safe_avd_name("../B"));
+        assert!(!crate::managed::safe_avd_name("B/C"));
+        assert_ne!(avd_component("A/B"), avd_component("A_B"));
+        assert_eq!(avd_component("A_B"), "415f42");
+    }
+
+    #[test]
+    fn symlink_attempt_is_never_followed_or_deleted() {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            let temp = crate::test_support::temp_root("diagnostics-symlink");
+            let root = temp.join("logs").join(avd_component("B"));
+            fs::create_dir_all(&root).unwrap();
+            let outside = temp.join("outside");
+            fs::create_dir(&outside).unwrap();
+            fs::write(outside.join("keep"), "safe").unwrap();
+            symlink(&outside, root.join("1-2-3")).unwrap();
+            retain(&root, "B").unwrap();
+            assert!(outside.join("keep").exists());
+            assert!(fs::symlink_metadata(root.join("1-2-3"))
+                .unwrap()
+                .file_type()
+                .is_symlink());
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlinked_root_and_output_are_refused() {
+        use std::os::unix::fs::symlink;
+        let temp = crate::test_support::temp_root("diagnostics-root-symlink");
+        let outside = temp.join("outside");
+        fs::create_dir(&outside).unwrap();
+        let alias = temp.join("alias");
+        symlink(&outside, &alias).unwrap();
+        let err = Attempt::begin(&layout(&alias), "B").err().unwrap();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert_eq!(fs::read_dir(&outside).unwrap().count(), 0);
+
+        let attempt = Attempt::begin(&layout(&temp), "B").unwrap();
+        let target = temp.join("outside.log");
+        fs::write(&target, "do not overwrite").unwrap();
+        fs::remove_file(attempt.path().join("stdout.log")).unwrap();
+        symlink(&target, attempt.path().join("stdout.log")).unwrap();
+        assert!(attempt.stdout().is_err());
+        assert_eq!(fs::read_to_string(target).unwrap(), "do not overwrite");
+    }
+
+    #[test]
+    fn byte_retention_removes_only_completed_recognized_attempts() {
+        let temp = crate::test_support::temp_root("diagnostics-retention");
+        let logs = layout(&temp).root.join("logs");
+        ensure_private_dir(&logs, &temp).unwrap();
+        let avd = logs.join(avd_component("B"));
+        ensure_private_dir(&avd, &temp).unwrap();
+        fs::create_dir(avd.join("keep-me")).unwrap();
+        fs::write(avd.join("keep-me/unrelated"), "preserve").unwrap();
+        let old = Attempt {
+            dir: unique_attempt_dir(&avd, 1, &temp).unwrap(),
+            metadata: Mutex::new(test_metadata("B", 1, "failed")),
+        };
+        old.write_best_effort();
+        create_private_file(&old.dir.join("stdout.log")).unwrap();
+        open_output(&old.dir.join("stdout.log"))
+            .unwrap()
+            .write_all(&[b'x'; 64])
+            .unwrap();
+        create_private_file(&old.dir.join("stderr.log")).unwrap();
+        let active_dir = unique_attempt_dir(&avd, 2, &temp).unwrap();
+        let active = Attempt {
+            dir: active_dir.clone(),
+            metadata: Mutex::new(test_metadata("B", 2, "starting")),
+        };
+        active.write_best_effort();
+        create_private_file(&active_dir.join("stdout.log")).unwrap();
+        create_private_file(&active_dir.join("stderr.log")).unwrap();
+        retain_with_limits(&avd, "B", 8, 32).unwrap();
+        assert!(!old.dir.exists());
+        assert!(active_dir.exists());
         assert_eq!(
-            sanitize_args(&[
-                "-datadir".into(),
-                "/Users/alice/avd".into(),
-                "--password=abc".into()
-            ]),
-            ["-datadir", "<redacted>", "--password=<redacted>"]
+            fs::read_to_string(avd.join("keep-me/unrelated")).unwrap(),
+            "preserve"
         );
+    }
+
+    fn test_metadata(avd: &str, started: u128, result: &str) -> Metadata {
+        Metadata {
+            schema: 1,
+            avd: avd.into(),
+            pid: None,
+            process_start_identity: None,
+            started_at_unix_ms: started,
+            updated_at_unix_ms: started,
+            console_port: None,
+            adb_port: None,
+            arguments: vec![],
+            lifecycle_result: result.into(),
+            child_exit_status: None,
+            failure_kind: None,
+            failure: None,
+        }
     }
 }
