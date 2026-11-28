@@ -790,6 +790,55 @@ pub(crate) fn clear(name: &str) -> Result<(), ControlError> {
     )?)
 }
 
+/// Explicitly authorized recovery of one managed AVD's exact verified-active reservation.
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+pub(crate) fn recover_orphan(name: &str, requested_port: Option<u16>) -> Result<u16, ControlError> {
+    let layout = Layout::resolve()?;
+    require_managed(&layout, name, &external_names())?;
+    let _avd_lock = managed::lock_avd(&layout, name)?;
+    let target = managed::resolve_managed_avd(&layout, name)?;
+    let candidates: Vec<_> = crate::reservation::inspect()?
+        .into_iter()
+        .filter_map(|item| item.record)
+        .filter(|record| record.state == crate::reservation_schema::State::VerifiedActive)
+        .filter(|record| requested_port.is_none_or(|port| record.port == port))
+        .filter(|record| {
+            record
+                .avd
+                .as_ref()
+                .is_some_and(|avd| avd.name == name && avd.path == target.avd_dir())
+        })
+        .collect();
+    let record = match candidates.as_slice() {
+        [record] => record,
+        [] => {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                "no exact VERIFIED_ACTIVE managed reservation record",
+            )
+            .into())
+        }
+        _ => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "multiple matching reservations; specify --reservation-port",
+            )
+            .into())
+        }
+    };
+    if requested_port.is_some_and(|port| port != record.port) {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            "requested reservation port does not match a managed record",
+        )
+        .into());
+    }
+    let port = record.port;
+    let mut authority = crate::reservation_acquisition::open_orphan_recovery(port, record)?;
+    authority.recover_orphaned()?;
+    Ok(port)
+}
+
 /// `None` restores the default limit. Lowering it never stops running instances.
 pub(crate) fn configure_limit(
     layout: &Layout,
@@ -809,6 +858,37 @@ pub(crate) fn configure_limit(
 
 /// `emutrim fleet [--json]`.
 pub(crate) fn run(args: Vec<String>) -> io::Result<()> {
+    if let [name, confirm] = args.as_slice() {
+        #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+        let _ = name;
+        if confirm == "--recover-orphan" {
+            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+            {
+                let port = recover_orphan(name, None).map_err(io::Error::from)?;
+                println!("recovered orphan reservation for {name} on emulator-{port}");
+                return Ok(());
+            }
+            #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "orphan recovery requires Apple Silicon macOS",
+            ));
+        }
+    }
+    if args.len() == 4 && args[1] == "--recover-orphan" && args[2] == "--reservation-port" {
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        {
+            let port = args[3].parse().map_err(|_| {
+                io::Error::new(io::ErrorKind::InvalidInput, "invalid reservation port")
+            })?;
+            let recovered = recover_orphan(&args[0], Some(port)).map_err(io::Error::from)?;
+            println!(
+                "recovered orphan reservation for {} on emulator-{recovered}",
+                args[0]
+            );
+            return Ok(());
+        }
+    }
     let json = args.as_slice() == ["--json"];
     if !args.is_empty() && !json {
         return Err(io::Error::new(

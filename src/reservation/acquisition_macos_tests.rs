@@ -935,6 +935,31 @@ fn stop_retirement_requires_exit_then_pair_is_reused_with_fresh_identity() {
 }
 
 #[test]
+fn orphan_recovery_requires_exit_and_serializes_allocation() {
+    let _sockets = SOCKETS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let fixture = Fixture::new();
+    let namespace = fixture.open_test_pair();
+    let mut owner = Owner::start();
+    verified_active(&namespace, &fixture, TEST_PORT, &owner);
+    let expected = fixture.read(TEST_PORT);
+    let mut recovery = Namespace::open(&fixture.root)
+        .unwrap()
+        .open_orphan_recovery(TEST_PORT, &expected)
+        .unwrap();
+
+    assert!(Namespace::open(&fixture.root)
+        .unwrap()
+        .acquire(TEST_PORT, fixture.avd())
+        .is_err());
+    owner.exit();
+    let adb = crate::adb::test_support::FakeAdb::start_with_devices("", |_, _| Vec::new());
+    recovery.recover_orphaned_at(adb.addr()).unwrap();
+    assert_eq!(fixture.read(TEST_PORT).state, State::Retired);
+}
+
+#[test]
 fn occupied_console_or_adb_port_blocks_retirement() {
     let _sockets = SOCKETS
         .lock()
