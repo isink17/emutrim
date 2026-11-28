@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 use std::ffi::{c_char, c_int, c_void, CStr, OsStr};
 use std::fs::{self, DirBuilder, File, Metadata, OpenOptions, TryLockError};
 use std::io::{self, Read, Seek, SeekFrom, Write};
-use std::net::{Ipv4Addr, SocketAddrV4, TcpListener};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4, TcpListener};
 use std::os::fd::AsRawFd;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
@@ -465,6 +465,35 @@ impl Namespace {
             pair,
         }))
     }
+
+    /// Locks a complete VERIFIED_ACTIVE record for an explicitly authorized orphan recovery.
+    /// The caller must supply the exact record read before authorization; the locked read must
+    /// still compare equal before any recovery proof is evaluated.
+    pub(crate) fn open_orphan_recovery(
+        self,
+        port: u16,
+        expected: &Record,
+    ) -> io::Result<Retirement> {
+        let pair = self.lock_pair(port)?;
+        if &pair.record != expected {
+            return Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "orphan recovery record changed before lock acquisition",
+            ));
+        }
+        if pair.record.state != State::VerifiedActive
+            || pair.record.avd.is_none()
+            || pair.record.macos_process.is_none()
+        {
+            return Err(invalid(
+                "orphan recovery requires complete VERIFIED_ACTIVE identity",
+            ));
+        }
+        Ok(Retirement {
+            namespace: self,
+            pair,
+        })
+    }
 }
 
 /// A locked pair file and the record read under that lock.
@@ -634,6 +663,59 @@ impl Retirement {
         next.state = State::Retired;
         self.pair.persist(&self.namespace, next)
     }
+
+    /// Recovers one orphan only after all live ownership and quiescence probes pass.
+    pub(crate) fn recover_orphaned(&mut self) -> io::Result<()> {
+        self.recover_orphaned_at(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 5037))
+    }
+
+    fn recover_orphaned_at(&mut self, adb_addr: SocketAddr) -> io::Result<()> {
+        use crate::reservation::{validate_recovery, OriginalIdentity, RecoveryEvidence};
+        let owner = self.owner()?;
+        let original = match owner.is_alive() {
+            Ok(true) => OriginalIdentity::Running,
+            Ok(false) => OriginalIdentity::Gone,
+            Err(error) if error.kind() == io::ErrorKind::InvalidData => OriginalIdentity::Legacy,
+            Err(_) => OriginalIdentity::Unverifiable,
+        };
+        let console_owner = crate::platform::console_owner_pid(self.pair.record.port)?;
+        let adb_owner = crate::platform::console_owner_pid(self.pair.record.port + 1)?;
+        let adb_transport_absent = crate::adb::track::devices(adb_addr)
+            .map(|devices| {
+                !devices
+                    .iter()
+                    .any(|device| device.serial == self.pair.record.serial)
+            })
+            .map_err(|error| invalid(&format!("ADB transport evidence unavailable: {error}")))?;
+        let helper_pids =
+            crate::platform::shutdown_helper_pids(owner.pid(), std::time::Instant::now())?;
+        let console_guard = TcpListener::bind(SocketAddrV4::new(
+            Ipv4Addr::LOCALHOST,
+            self.pair.record.port,
+        ))
+        .map_err(|error| invalid(&format!("console port is not free: {error}")))?;
+        let adb_guard = TcpListener::bind(SocketAddrV4::new(
+            Ipv4Addr::LOCALHOST,
+            self.pair.record.port + 1,
+        ))
+        .map_err(|error| invalid(&format!("ADB port is not free: {error}")))?;
+        let evidence = RecoveryEvidence {
+            original,
+            console_owner,
+            adb_owner,
+            adb_transport_absent,
+            helper_pids,
+            ports_free: true,
+        };
+        validate_recovery(&evidence).map_err(invalid)?;
+        self.pair.check_binding(&self.namespace)?;
+        let mut next = self.pair.record.clone();
+        next.state = State::Retired;
+        let result = self.pair.persist(&self.namespace, next);
+        drop(adb_guard);
+        drop(console_guard);
+        result
+    }
 }
 
 /// None when the pair is not provably this launch's; stop then proceeds without retiring.
@@ -658,6 +740,11 @@ pub(crate) fn open_retirement_authority(
         Err(_) => Ok(None),
         authority => authority,
     }
+}
+
+#[allow(dead_code)]
+pub(crate) fn open_orphan_recovery(port: u16, expected: &Record) -> io::Result<Retirement> {
+    Namespace::open(&native_namespace_path()?)?.open_orphan_recovery(port, expected)
 }
 
 #[cfg(test)]

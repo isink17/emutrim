@@ -88,84 +88,120 @@ pub(crate) fn launch_and_wait(
         reservation_port,
         reservation_sha256,
     } = options;
-    let info = avd::inspect_mode(name, managed)?;
-    let ram = requested_ram.unwrap_or(info.ram_mb);
-    if (verify_process || cfg!(all(target_os = "macos", target_arch = "aarch64")))
-        && !platform::supports_verified_integrated_start()
-    {
-        return Err(io::Error::new(
-            io::ErrorKind::Unsupported,
-            "integrated launch requires verified process-to-console identity support",
-        ));
-    }
-    #[cfg(any(windows, all(target_os = "macos", target_arch = "aarch64")))]
-    {
-        let prepared =
-            avd::prepare_start_mode(name, ram, snapshot, headless, managed).map_err(|error| {
-                io::Error::new(
-                    error.kind(),
-                    format!("launch preparation failed before reservation intent: {error}"),
-                )
-            })?;
-        let config_path = avd::config_path_mode(name, managed)
-            .and_then(|path| path.canonicalize())
-            .map_err(|error| {
-                io::Error::new(
-                    error.kind(),
-                    format!("AVD reservation identity failed before intent: {error}"),
-                )
-            })?;
-        run_reserved_launch(
-            prepared,
-            name,
-            &config_path,
-            timings,
-            progress,
-            reservation_port,
-            reservation_sha256.as_deref(),
-        )
-    }
-    #[cfg(not(any(windows, all(target_os = "macos", target_arch = "aarch64"))))]
-    {
-        if reservation_port.is_some() {
+    let diagnostics = if managed {
+        match crate::managed::Layout::resolve()
+            .and_then(|layout| crate::launch_diagnostics::Attempt::begin(&layout, name))
+        {
+            Ok(attempt) => Some(attempt),
+            Err(error) => {
+                eprintln!("launch diagnostics unavailable: {error}");
+                None
+            }
+        }
+    } else {
+        None
+    };
+    let result = (|| {
+        let info = avd::inspect_mode(name, managed)?;
+        let ram = requested_ram.unwrap_or(info.ram_mb);
+        if (verify_process || cfg!(all(target_os = "macos", target_arch = "aarch64")))
+            && !platform::supports_verified_integrated_start()
+        {
             return Err(io::Error::new(
                 io::ErrorKind::Unsupported,
-                "exact reservation-port selection requires the native reservation backend",
+                "integrated launch requires verified process-to-console identity support",
             ));
         }
-        if reservation_sha256.is_some() {
-            return Err(io::Error::new(
-                io::ErrorKind::Unsupported,
-                "reservation record hash authorization requires the Windows backend",
-            ));
+        #[cfg(any(windows, all(target_os = "macos", target_arch = "aarch64")))]
+        {
+            let prepared = avd::prepare_start_mode(name, ram, snapshot, headless, managed)
+                .map_err(|error| {
+                    io::Error::new(
+                        error.kind(),
+                        format!("launch preparation failed before reservation intent: {error}"),
+                    )
+                })?;
+            let config_path = avd::config_path_mode(name, managed)
+                .and_then(|path| path.canonicalize())
+                .map_err(|error| {
+                    io::Error::new(
+                        error.kind(),
+                        format!("AVD reservation identity failed before intent: {error}"),
+                    )
+                })?;
+            run_reserved_launch(
+                prepared,
+                name,
+                &config_path,
+                timings,
+                progress,
+                reservation_port,
+                reservation_sha256.as_deref(),
+                diagnostics.as_ref(),
+            )
         }
-        let port = avd::available_console_port()?;
-        let serial = format!("emulator-{port}");
-        run_owned_launch(
-            || avd::start_mode(name, ram, port, snapshot, headless, managed),
-            |child| {
-                wait_for_launch(
-                    child,
-                    name,
-                    serial,
-                    port,
-                    verify_process,
-                    |owner, launch| {
-                        if verify_process {
-                            platform::belongs_to_launch(owner, launch)
-                        } else {
-                            Ok(true)
-                        }
-                    },
-                    timings,
-                    progress,
-                )
-            },
-        )
+        #[cfg(not(any(windows, all(target_os = "macos", target_arch = "aarch64"))))]
+        {
+            if reservation_port.is_some() {
+                return Err(io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    "exact reservation-port selection requires the native reservation backend",
+                ));
+            }
+            if reservation_sha256.is_some() {
+                return Err(io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    "reservation record hash authorization requires the Windows backend",
+                ));
+            }
+            let prepared = avd::prepare_start_mode(name, ram, snapshot, headless, managed)?;
+            let port = avd::available_console_port()?;
+            let serial = format!("emulator-{port}");
+            let command = prepared.command(port, diagnostics.as_ref())?;
+            let args = command.args();
+            if let Some(attempt) = diagnostics.as_ref() {
+                attempt.launch_args(port, &args);
+            }
+            run_owned_launch(
+                || {
+                    let child = command.spawn()?;
+                    if let Some(attempt) = diagnostics.as_ref() {
+                        attempt.process(child.id(), None);
+                        attempt.process_group(child.id());
+                    }
+                    Ok(child)
+                },
+                |child| {
+                    wait_for_launch(
+                        child,
+                        name,
+                        serial,
+                        port,
+                        verify_process,
+                        |owner, launch| {
+                            if verify_process {
+                                platform::belongs_to_launch(owner, launch)
+                            } else {
+                                Ok(true)
+                            }
+                        },
+                        timings,
+                        progress,
+                        diagnostics.as_ref(),
+                    )
+                },
+            )
+        }
+    })();
+    if let Some(attempt) = diagnostics.as_ref() {
+        attempt.finish(result)
+    } else {
+        result
     }
 }
 
 #[cfg(any(windows, all(target_os = "macos", target_arch = "aarch64")))]
+#[allow(clippy::too_many_arguments)]
 fn run_reserved_launch(
     prepared: avd::PreparedLaunch,
     name: &str,
@@ -174,6 +210,7 @@ fn run_reserved_launch(
     progress: Sink<'_>,
     requested_port: Option<u16>,
     expected_record_sha256: Option<&str>,
+    diagnostics: Option<&crate::launch_diagnostics::Attempt>,
 ) -> io::Result<VerifiedEmulator> {
     use crate::reservation_acquisition::{native_namespace_path, Namespace};
     use crate::reservation_schema::AvdIdentity;
@@ -245,40 +282,82 @@ fn run_reserved_launch(
             continue;
         }
         let serial = format!("emulator-{port}");
-        let command = prepared.command(port);
         #[cfg(windows)]
         {
+            let command = prepared.command(port, diagnostics)?;
+            let args = command.args();
+            if let Some(attempt) = diagnostics {
+                attempt.launch_args(port, &args);
+            }
             let job = platform::PersistentJob::create_unique()?;
+            if let Some(attempt) = diagnostics {
+                attempt.job_generation(job.generation());
+            }
             return run_reserved_job_transaction(
                 &mut reservation,
                 &job,
-                || command.spawn_in_job(&job, timings),
-                |child| wait_for_job_launch(child, name, serial, port, &job, timings, progress),
+                || {
+                    let child = command.spawn_in_job(&job, timings)?;
+                    if let Some(attempt) = diagnostics {
+                        attempt.process(child.id(), Some(child.creation_ticks().to_string()));
+                    }
+                    Ok(child)
+                },
+                |child| {
+                    wait_for_job_launch(
+                        child,
+                        name,
+                        serial,
+                        port,
+                        &job,
+                        timings,
+                        progress,
+                        diagnostics,
+                    )
+                },
             );
         }
         #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-        return run_reserved_transaction(
-            &mut reservation,
-            || command.spawn(),
-            |child| {
-                let verified = wait_for_launch(
-                    child,
-                    name,
-                    serial,
-                    port,
-                    true,
-                    platform::belongs_to_launch,
-                    timings,
-                    progress,
-                )?;
-                let owner = platform::launch_console_owner(port, verified.launch_pid)?;
-                let owner = crate::reservation_schema::MacosProcessIdentity {
-                    pid: owner.pid(),
-                    start_time: owner.start_time().into(),
-                };
-                Ok((verified, owner))
-            },
-        );
+        {
+            let command = prepared.command(port, diagnostics)?;
+            let args = command.args();
+            if let Some(attempt) = diagnostics {
+                attempt.launch_args(port, &args);
+            }
+            return run_reserved_transaction(
+                &mut reservation,
+                || {
+                    let child = command.spawn()?;
+                    if let Some(attempt) = diagnostics {
+                        let identity = platform::ProcessWatch::open(child.id())
+                            .ok()
+                            .map(|watch| watch.start_time().to_owned());
+                        attempt.process(child.id(), identity);
+                        attempt.process_group(child.id());
+                    }
+                    Ok(child)
+                },
+                |child| {
+                    let verified = wait_for_launch(
+                        child,
+                        name,
+                        serial,
+                        port,
+                        true,
+                        platform::belongs_to_launch,
+                        timings,
+                        progress,
+                        diagnostics,
+                    )?;
+                    let owner = platform::launch_console_owner(port, verified.launch_pid)?;
+                    let owner = crate::reservation_schema::MacosProcessIdentity {
+                        pid: owner.pid(),
+                        start_time: owner.start_time().into(),
+                    };
+                    Ok((verified, owner))
+                },
+            );
+        }
     }
     Err(skipped.exhausted(requested_port.is_some(), candidates.len()))
 }
@@ -577,6 +656,7 @@ impl OwnedLaunch for Child {
 trait LaunchProcess {
     fn id(&self) -> u32;
     fn is_running(&mut self) -> io::Result<bool>;
+    fn exit_status(&mut self) -> io::Result<Option<crate::launch_diagnostics::ChildExitStatus>>;
 }
 
 #[cfg(any(
@@ -589,6 +669,28 @@ impl LaunchProcess for Child {
     }
     fn is_running(&mut self) -> io::Result<bool> {
         Ok(self.try_wait()?.is_none())
+    }
+    fn exit_status(&mut self) -> io::Result<Option<crate::launch_diagnostics::ChildExitStatus>> {
+        let Some(status) = self.try_wait()? else {
+            return Ok(None);
+        };
+        let status = if let Some(code) = status.code() {
+            crate::launch_diagnostics::ChildExitStatus::Code(code as u32)
+        } else {
+            #[cfg(unix)]
+            {
+                use std::os::unix::process::ExitStatusExt;
+                status
+                    .signal()
+                    .map(crate::launch_diagnostics::ChildExitStatus::Signal)
+                    .unwrap_or(crate::launch_diagnostics::ChildExitStatus::Unknown)
+            }
+            #[cfg(not(unix))]
+            {
+                crate::launch_diagnostics::ChildExitStatus::Unknown
+            }
+        };
+        Ok(Some(status))
     }
 }
 
@@ -686,8 +788,33 @@ fn wait_for_launch<P: LaunchProcess>(
     owns_process: impl Fn(u32, u32) -> io::Result<bool>,
     timings: bool,
     progress: Sink<'_>,
+    diagnostics: Option<&crate::launch_diagnostics::Attempt>,
 ) -> io::Result<VerifiedEmulator> {
     let launch_pid = child.id();
+    let process_start_identity = {
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        {
+            platform::ProcessWatch::open(launch_pid)
+                .ok()
+                .map(|watch| watch.start_time().to_owned())
+        }
+        #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+        {
+            #[cfg(any(target_os = "linux", target_os = "android"))]
+            {
+                platform::diagnostic_process_start_identity(launch_pid)
+                    .ok()
+                    .flatten()
+            }
+            #[cfg(not(any(target_os = "linux", target_os = "android")))]
+            {
+                None
+            }
+        }
+    };
+    if let Some(attempt) = diagnostics {
+        attempt.process(launch_pid, process_start_identity.clone());
+    }
     let mut timing = crate::StartupTiming {
         capture: timings,
         launched: Some(Instant::now()),
@@ -720,7 +847,39 @@ fn wait_for_launch<P: LaunchProcess>(
         },
         |remaining| thread::sleep(remaining.min(Duration::from_millis(500))),
         &mut timing,
-    )?;
+    );
+    let ready = match ready {
+        Ok(ready) => ready,
+        Err(error) => {
+            if let Ok(Some(status)) = child.exit_status() {
+                let detail = match status {
+                    crate::launch_diagnostics::ChildExitStatus::Code(code) => {
+                        if let Some(attempt) = diagnostics {
+                            attempt
+                                .child_exit(crate::launch_diagnostics::ChildExitStatus::Code(code));
+                        }
+                        format!(" (exit code 0x{code:08x} / {code})")
+                    }
+                    crate::launch_diagnostics::ChildExitStatus::Signal(signal) => {
+                        if let Some(attempt) = diagnostics {
+                            attempt.child_exit(crate::launch_diagnostics::ChildExitStatus::Signal(
+                                signal,
+                            ));
+                        }
+                        format!(" (terminated by signal {signal})")
+                    }
+                    crate::launch_diagnostics::ChildExitStatus::Unknown => {
+                        if let Some(attempt) = diagnostics {
+                            attempt.child_exit(crate::launch_diagnostics::ChildExitStatus::Unknown);
+                        }
+                        String::new()
+                    }
+                };
+                return Err(io::Error::new(error.kind(), format!("{error}{detail}")));
+            }
+            return Err(error);
+        }
+    };
     if timing.console.is_none() {
         if timings {
             eprintln!("startup timing: {}", timing.format());
@@ -783,6 +942,26 @@ fn wait_for_launch<P: LaunchProcess>(
             ));
         }
         crate::BootWait::ProcessExited => {
+            if let Some(status) = child.exit_status().ok().flatten() {
+                let detail = match &status {
+                    crate::launch_diagnostics::ChildExitStatus::Code(code) => {
+                        format!(" (exit code 0x{code:08x} / {code})")
+                    }
+                    crate::launch_diagnostics::ChildExitStatus::Signal(signal) => {
+                        format!(" (terminated by signal {signal})")
+                    }
+                    crate::launch_diagnostics::ChildExitStatus::Unknown => String::new(),
+                };
+                if let Some(attempt) = diagnostics {
+                    attempt.child_exit(status);
+                }
+                return Err(io::Error::new(
+                    io::ErrorKind::NotFound,
+                    format!(
+                        "emulator process exited before Android boot completed on {serial}{detail}"
+                    ),
+                ));
+            }
             return Err(io::Error::new(
                 io::ErrorKind::NotFound,
                 format!("emulator process exited before Android boot completed on {serial}"),
@@ -799,6 +978,7 @@ fn wait_for_launch<P: LaunchProcess>(
 }
 
 #[cfg(windows)]
+#[allow(clippy::too_many_arguments)]
 fn wait_for_job_launch(
     child: &mut platform::OwnedProcess,
     name: &str,
@@ -807,8 +987,13 @@ fn wait_for_job_launch(
     job: &platform::PersistentJob,
     timings: bool,
     progress: Sink<'_>,
+    diagnostics: Option<&crate::launch_diagnostics::Attempt>,
 ) -> io::Result<VerifiedEmulator> {
     let launch_pid = child.id();
+    let process_start_identity = Some(child.creation_ticks().to_string());
+    if let Some(attempt) = diagnostics {
+        attempt.process(launch_pid, process_start_identity.clone());
+    }
     let mut timing = crate::StartupTiming {
         capture: timings,
         launched: Some(Instant::now()),
@@ -835,12 +1020,22 @@ fn wait_for_job_launch(
         &mut timing,
     )
     .map_err(|error| {
-        with_job_diagnostic_tail(
-            error,
-            child.diagnostic_tail(),
-            child.diagnostic_read_error(),
-        )
-    })?;
+        let tail = child
+            .diagnostic_tail()
+            .or_else(|| diagnostics.and_then(|attempt| attempt.output_tail().ok()));
+        with_job_diagnostic_tail(error, tail, child.diagnostic_read_error())
+    });
+    let ready = match ready {
+        Ok(ready) => ready,
+        Err(error) => {
+            if let Ok(Some(code)) = child.try_wait() {
+                if let Some(attempt) = diagnostics {
+                    attempt.child_exit(crate::launch_diagnostics::ChildExitStatus::Code(code));
+                }
+            }
+            return Err(error);
+        }
+    };
     if timing.console.is_none() {
         return Err(io::Error::new(
             io::ErrorKind::TimedOut,
@@ -849,7 +1044,20 @@ fn wait_for_job_launch(
     }
     if !ready {
         return match child.try_wait()? {
-            Some(exit_code) => Err(job_launch_exit_error(&serial, exit_code)),
+            Some(exit_code) => {
+                if let Some(attempt) = diagnostics {
+                    attempt.child_exit(crate::launch_diagnostics::ChildExitStatus::Code(exit_code));
+                }
+                let error = job_launch_exit_error(&serial, exit_code);
+                let tail = child
+                    .diagnostic_tail()
+                    .or_else(|| diagnostics.and_then(|attempt| attempt.output_tail().ok()));
+                Err(with_job_diagnostic_tail(
+                    error,
+                    tail,
+                    child.diagnostic_read_error(),
+                ))
+            }
             None => Err(crate::transport_timeout_error(
                 &serial,
                 true,
@@ -907,12 +1115,22 @@ fn wait_for_job_launch(
         || {},
     )
     .map_err(|error| {
-        with_job_diagnostic_tail(
-            error,
-            child.diagnostic_tail(),
-            child.diagnostic_read_error(),
-        )
-    })?;
+        let tail = child
+            .diagnostic_tail()
+            .or_else(|| diagnostics.and_then(|attempt| attempt.output_tail().ok()));
+        with_job_diagnostic_tail(error, tail, child.diagnostic_read_error())
+    });
+    let boot = match boot {
+        Ok(boot) => boot,
+        Err(error) => {
+            if let Ok(Some(code)) = child.try_wait() {
+                if let Some(attempt) = diagnostics {
+                    attempt.child_exit(crate::launch_diagnostics::ChildExitStatus::Code(code));
+                }
+            }
+            return Err(error);
+        }
+    };
     match boot {
         crate::BootWait::Ready => {}
         crate::BootWait::TimedOut => {
@@ -922,6 +1140,11 @@ fn wait_for_job_launch(
             ));
         }
         crate::BootWait::ProcessExited => {
+            if let Some(code) = child.try_wait()? {
+                if let Some(attempt) = diagnostics {
+                    attempt.child_exit(crate::launch_diagnostics::ChildExitStatus::Code(code));
+                }
+            }
             return Err(io::Error::new(
                 io::ErrorKind::NotFound,
                 format!("emulator process exited before Android boot completed on {serial}"),

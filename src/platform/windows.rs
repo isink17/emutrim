@@ -439,6 +439,32 @@ pub(crate) struct PersistentJob {
 }
 
 impl PersistentJob {
+    pub(crate) fn diagnostic_has_processes(generation: &str) -> io::Result<Option<bool>> {
+        if !valid_generation(generation) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "invalid Job generation",
+            ));
+        }
+        let name = format!("Local\\EmuTrim-v1-{generation}");
+        let wide_name = wide(std::ffi::OsStr::new(&name))?;
+        let raw = unsafe { OpenJobObjectW(JOB_OBJECT_QUERY, 0, wide_name.as_ptr()) };
+        if raw.is_null() {
+            let error = io::Error::last_os_error();
+            return if matches!(error.raw_os_error(), Some(2 | 3)) {
+                Ok(Some(false))
+            } else {
+                Err(error)
+            };
+        }
+        let job = Self {
+            handle: OwnedHandle(raw),
+            name,
+            generation: generation.to_owned(),
+        };
+        Ok(Some(job.active_process_count()? > 0))
+    }
+
     pub(crate) fn create_unique() -> io::Result<Self> {
         let mut bytes = [0u8; 16];
         let status =
@@ -815,6 +841,7 @@ pub(crate) fn spawn_in_job(
     command: Command,
     job: &PersistentJob,
     capture_output: bool,
+    output_paths: Option<&(std::path::PathBuf, std::path::PathBuf)>,
 ) -> io::Result<OwnedProcess> {
     let executable = wide(command.get_program())?;
     let mut command_line = Vec::new();
@@ -844,7 +871,30 @@ pub(crate) fn spawn_in_job(
         standard_input
     };
     let mut inherited = vec![inherit_helper_handle(standard_input)?];
-    let (diagnostics, stdout, stderr) = if capture_output {
+    let (diagnostics, stdout, stderr) = if let Some((stdout_path, stderr_path)) = output_paths {
+        match (
+            open_diagnostic_output(stdout_path),
+            open_diagnostic_output(stderr_path),
+        ) {
+            (Ok(stdout_file), Ok(stderr_file)) => {
+                let stdout = inherit_helper_handle(stdout_file.as_raw_handle().cast())?;
+                let stderr = inherit_helper_handle(stderr_file.as_raw_handle().cast())?;
+                let (stdout_handle, stderr_handle) = (stdout.0, stderr.0);
+                inherited.extend([stdout, stderr]);
+                (None, stdout_handle, stderr_handle)
+            }
+            (Err(error), _) | (_, Err(error)) => {
+                eprintln!("launch diagnostics output unavailable: {error}");
+                let stdout_file = OpenOptions::new().write(true).open("NUL")?;
+                let stderr_file = OpenOptions::new().write(true).open("NUL")?;
+                let stdout = inherit_helper_handle(stdout_file.as_raw_handle().cast())?;
+                let stderr = inherit_helper_handle(stderr_file.as_raw_handle().cast())?;
+                let (stdout_handle, stderr_handle) = (stdout.0, stderr.0);
+                inherited.extend([stdout, stderr]);
+                (None, stdout_handle, stderr_handle)
+            }
+        }
+    } else if capture_output {
         let (reader, writer) = create_diagnostic_pipe()?;
         let tail = Arc::new(Mutex::new(DiagnosticTail::new()));
         let thread_tail = Arc::clone(&tail);
@@ -1533,6 +1583,50 @@ impl Drop for OwnedHandle {
 
 pub struct ProcessWatch {
     process: OwnedHandle,
+}
+
+pub(crate) fn diagnostic_process_alive(pid: u32, identity: &str) -> io::Result<Option<bool>> {
+    let Ok(expected) = identity.parse::<u64>() else {
+        return Ok(None);
+    };
+    let Some(process) = open_process(pid, SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION)? else {
+        return Ok(Some(false));
+    };
+    if process_creation_ticks(&process)? != expected {
+        return Ok(Some(false));
+    }
+    process_wait_result(unsafe { WaitForSingleObject(process.0, 0) }).map(Some)
+}
+
+pub(crate) fn diagnostic_process_id_alive(pid: u32) -> io::Result<Option<bool>> {
+    let Some(process) = open_process(pid, SYNCHRONIZE)? else {
+        return Ok(Some(false));
+    };
+    process_wait_result(unsafe { WaitForSingleObject(process.0, 0) }).map(Some)
+}
+
+fn open_diagnostic_output(path: &std::path::Path) -> io::Result<File> {
+    use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+    const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+    let metadata = fs::symlink_metadata(path)?;
+    if crate::managed::is_link_or_reparse(&metadata) || !metadata.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "diagnostic output is a reparse point or not a file",
+        ));
+    }
+    let file = OpenOptions::new()
+        .append(true)
+        .share_mode(0x1 | 0x2)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)?;
+    if file.metadata()?.file_attributes() & 0x400 != 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "diagnostic output handle is a reparse point",
+        ));
+    }
+    Ok(file)
 }
 
 impl ProcessWatch {
@@ -2761,7 +2855,7 @@ mod tests {
                 "--nocapture",
             ])
             .env("ET22_DIAGNOSTIC_CHILD", "1");
-        let child = spawn_in_job(command, &job, false).unwrap();
+        let child = spawn_in_job(command, &job, false, None).unwrap();
         assert!(job.contains_process(child.pid).unwrap());
         assert_eq!(wait_for_owned_process(&child), 7);
         assert_eq!(child.active_job_processes().unwrap(), 0);
@@ -2778,7 +2872,7 @@ mod tests {
                 "--nocapture",
             ])
             .env("ET22_DIAGNOSTIC_CHILD", "1");
-        let child = spawn_in_job(command, &job, true).unwrap();
+        let child = spawn_in_job(command, &job, true, None).unwrap();
         assert!(job.contains_open_process(&child.process).unwrap());
         let exit_code = wait_for_owned_process(&child);
         let deadline = Instant::now() + Duration::from_secs(5);
@@ -2842,7 +2936,7 @@ mod tests {
             ])
             .env("ET22_UNICODE_CHILD", "1")
             .env("ET22_UNICODE_VALUE", "Żółć 東京");
-        let child = spawn_in_job(command, &job, false).unwrap();
+        let child = spawn_in_job(command, &job, false, None).unwrap();
         assert!(job.contains_process(child.pid).unwrap());
         assert_eq!(wait_for_owned_process(&child), 0);
         assert_eq!(child.active_job_processes().unwrap(), 0);
@@ -2895,7 +2989,7 @@ mod tests {
                     "--nocapture",
                 ])
                 .env("ET22_DIAGNOSTIC_CHILD", "1");
-            let child = spawn_in_job(command, &job, false).unwrap();
+            let child = spawn_in_job(command, &job, false, None).unwrap();
             assert!(job.contains_process(child.pid).unwrap());
             assert_eq!(wait_for_owned_process(&child), 7);
             assert_eq!(child.active_job_processes().unwrap(), 0);
@@ -2913,7 +3007,7 @@ mod tests {
         let command = Command::new(
             std::env::temp_dir().join("emutrim-et22-missing-synthetic-executable.exe"),
         );
-        let error = match spawn_in_job(command, &job, false) {
+        let error = match spawn_in_job(command, &job, false, None) {
             Ok(_) => panic!("invalid executable unexpectedly launched"),
             Err(error) => error,
         };
@@ -2934,7 +3028,7 @@ mod tests {
                 "--nocapture",
             ])
             .env("ET22_DIAGNOSTIC_CHILD", "1");
-        let child = spawn_in_job(command, &job, false).unwrap();
+        let child = spawn_in_job(command, &job, false, None).unwrap();
         assert!(job.contains_open_process(&child.process).unwrap());
         assert_eq!(wait_for_owned_process(&child), 7);
         assert_eq!(child.diagnostic_tail(), None);
@@ -2951,7 +3045,7 @@ mod tests {
                 "--nocapture",
             ])
             .env("ET22_DIAGNOSTIC_SLEEP_CHILD", "1");
-        let child = spawn_in_job(command, &job, true).unwrap();
+        let child = spawn_in_job(command, &job, true, None).unwrap();
         assert!(job.contains_open_process(&child.process).unwrap());
         child.terminate_job().unwrap();
         let _ = wait_for_owned_process(&child);
@@ -3003,7 +3097,7 @@ mod tests {
                 "ET22_JOB_SLEEP_MS",
                 std::env::var("ET22_JOB_SLEEP_MS").unwrap(),
             );
-        let member = spawn_in_job(command, &job, false).unwrap();
+        let member = spawn_in_job(command, &job, false, None).unwrap();
         println!("JOB_GENERATION={}", job.generation());
         println!("MEMBER_PID={}", member.id());
         // Closing the creating handle and this helper process must not lose Job identity.
