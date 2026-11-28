@@ -9,7 +9,6 @@ evidence archive.
 Base: `033970baa054f76a9d535c1b4135406028106e8c`
 Target: `release/v1.0`
 Final candidate source: `d3793b8d326315a4068a2fbb190e6d6df5516f1c`
-Final candidate prospective tree: `817137e30d5eba6682eb7d91e124cf7312034553`
 
 ## Historical disposable macOS runtime evidence
 
