@@ -13,7 +13,7 @@ use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, Read, Write};
 use std::net::{Ipv4Addr, TcpListener, TcpStream};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -21,6 +21,41 @@ const PORT: u16 = 8765;
 const COLLECT_INTERVAL: Duration = Duration::from_secs(2);
 const STALE_AFTER: Duration = Duration::from_secs(10);
 const REFRESH_SECONDS: u32 = 3;
+
+fn csrf_token() -> &'static str {
+    static TOKEN: OnceLock<String> = OnceLock::new();
+    TOKEN.get_or_init(|| {
+        format!(
+            "{:x}",
+            unix_now() ^ Instant::now().elapsed().as_nanos() as u64
+        )
+    })
+}
+
+fn decode_path_segment(value: &str) -> Option<String> {
+    let mut bytes = Vec::with_capacity(value.len());
+    let raw = value.as_bytes();
+    let mut index = 0;
+    while index < raw.len() {
+        if raw[index] == b'%' {
+            if index + 2 >= raw.len() {
+                return None;
+            }
+            let hex = |byte: u8| match byte {
+                b'0'..=b'9' => Some(byte - b'0'),
+                b'a'..=b'f' => Some(byte - b'a' + 10),
+                b'A'..=b'F' => Some(byte - b'A' + 10),
+                _ => None,
+            };
+            bytes.push(hex(raw[index + 1])? * 16 + hex(raw[index + 2])?);
+            index += 3;
+        } else {
+            bytes.push(raw[index]);
+            index += 1;
+        }
+    }
+    String::from_utf8(bytes).ok()
+}
 
 pub(crate) struct Snapshot {
     pub collected_at: Instant,
@@ -464,8 +499,18 @@ fn instance_row(
                 .collect::<String>()
         )
     };
+    let controls = if external {
+        "<span class=\"muted small\">read-only</span>".to_owned()
+    } else {
+        let buttons = instance.operations.iter().filter(|availability| matches!(availability.operation, control::Control::Start | control::Control::Stop | control::Control::Restart | control::Control::Reset)).map(|availability| format!(
+            "<button class=\"control control-{}\" data-operation=\"{}\" data-avd=\"{}\" {}>{}</button>",
+            kebab(&availability.operation), kebab(&availability.operation), esc(&instance.avd),
+            if availability.available { "" } else { "disabled" }, kebab(&availability.operation)
+        )).collect::<String>();
+        format!("<div class=\"controls\" data-controls>{buttons}</div><div class=\"control-status muted small\" data-control-status aria-live=\"polite\"></div>")
+    };
     format!(
-        "<tr data-instance-key=\"{}\" class=\"{}\"><td><div class=\"avd\">{}</div><div class=\"tags\">{ownership}<span class=\"muted small\">API {}</span></div></td><td>{target}</td><td>{state}{reasons}</td><td>{}</td>{}<td class=\"num\">{}</td></tr>",
+        "<tr data-instance-key=\"{}\" class=\"{}\"><td><div class=\"avd\">{}</div><div class=\"tags\">{ownership}<span class=\"muted small\">API {}</span></div></td><td>{target}</td><td>{state}{reasons}</td><td>{controls}<div class=\"operation\">{}</div></td>{}<td class=\"num\">{}</td></tr>",
         esc(&format!("{}|{}", instance.ownership, instance.avd)),
         if external { "external" } else { "" },
         esc(&instance.avd),
@@ -498,6 +543,7 @@ h1{font-size:1.5rem;letter-spacing:-.02em;margin:0}.brand{font:600 .72rem var(--
 .scroll{overflow-x:auto}table{width:100%;border-collapse:collapse;min-width:900px}th{font-size:.69rem;text-transform:uppercase;letter-spacing:.06em;color:var(--muted);text-align:left;background:var(--raised);padding:8px 11px}td{padding:10px 11px;border-top:1px solid var(--border);vertical-align:top}.num{text-align:right;font-family:var(--mono);font-variant-numeric:tabular-nums;white-space:nowrap}th.num{text-align:right}code{font:.85em var(--mono)}.avd{font-weight:600;font-family:var(--mono)}
 .tags{display:flex;gap:6px;align-items:center;margin-top:4px;flex-wrap:wrap}.external td{background:color-mix(in srgb,var(--ext-bg) 48%,transparent)}tr.external td:first-child{box-shadow:inset 3px 0 var(--ext)}
 .pill{display:inline-block;border:1px solid currentColor;border-radius:3px;padding:1px 5px;font-size:.7rem;font-weight:600;white-space:nowrap}.pill.good{background:var(--good-bg);color:var(--good)}.pill.warn{background:var(--warn-bg);color:var(--warn)}.pill.bad{background:var(--bad-bg);color:var(--bad)}.pill.neutral{background:var(--raised);color:var(--muted)}.pill.ext{background:var(--ext-bg);color:var(--ext)}
+.controls{display:flex;gap:6px;flex-wrap:wrap;margin-bottom:4px}.control{min-height:30px;padding:4px 8px;border:1px solid var(--border);border-radius:4px;background:var(--surface);color:var(--text);font:600 .72rem var(--mono);cursor:pointer;text-transform:capitalize}.control:hover:not(:disabled),.control:focus-visible{border-color:var(--accent);color:var(--accent)}.control:disabled{opacity:.45;cursor:not-allowed}.control-reset{color:var(--bad)}
 .muted{color:var(--muted)}.small{font-size:.75rem}.na{color:var(--warn);border-bottom:1px dotted currentColor;cursor:help;font-size:.8rem}.reasons{margin:4px 0 0;padding-left:16px;color:var(--muted);font-size:.75rem}.empty{padding:24px;text-align:center;color:var(--muted)}footer{color:var(--muted);font-size:.75rem;margin-top:12px}td code{white-space:nowrap}
 @media(max-width:1100px){.cards{grid-template-columns:repeat(4,minmax(0,1fr))}}@media(max-width:640px){main{padding:16px 12px 32px}header{align-items:flex-start;flex-direction:column}.meta{text-align:left}.cards{grid-template-columns:repeat(2,minmax(0,1fr))}.value{font-size:1.15rem}}
 @media(prefers-reduced-motion:reduce){*{scroll-behavior:auto!important;transition:none!important;animation:none!important}}
@@ -505,7 +551,8 @@ h1{font-size:1.5rem;letter-spacing:-.02em;margin:0}.brand{font:600 .72rem var(--
 
 fn page(title_suffix: &str, body: &str) -> String {
     format!(
-        "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width, initial-scale=1\"><meta name=\"color-scheme\" content=\"light dark\"><title>EmuTrim Fleet{title_suffix}</title><link rel=\"stylesheet\" href=\"/dashboard.css\"></head><body><main>{body}</main><script src=\"/dashboard.js\" defer></script></body></html>"
+        "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width, initial-scale=1\"><meta name=\"color-scheme\" content=\"light dark\"><title>EmuTrim Fleet{title_suffix}</title><link rel=\"stylesheet\" href=\"/dashboard.css\"></head><body data-csrf=\"{}\"><main>{body}</main><script src=\"/dashboard.js\" defer></script></body></html>",
+        esc(csrf_token())
     )
 }
 
@@ -528,7 +575,7 @@ const LIVE_SCRIPT: &str = r#"
     const pill = cells[2].querySelector('.pill');
     return {
       avd, ownership: tags.children[0], api: tags.children[1], serial: cells[1].querySelector('code') || cells[1],
-      state: pill, operation: cells[3], cpu: cells[4], memory: cells[5], ram: cells[6],
+      state: pill, operation: cells[3].querySelector('.operation'), cpu: cells[4], memory: cells[5], ram: cells[6],
     };
   };
   const makeRow = () => {
@@ -536,7 +583,14 @@ const LIVE_SCRIPT: &str = r#"
     const first = child('td'); first.append(child('div', 'avd'), child('div', 'tags'));
     const target = child('td');
     const state = child('td'); state.append(child('span', 'pill'));
-    row.append(first, target, state, child('td'), child('td', 'num'), child('td', 'num'), child('td', 'num'));
+    const operation = child('td');
+    const controls = child('div', 'controls');
+    controls.dataset.controls = '';
+    operation.append(controls, child('div', 'operation'));
+    const status = child('div', 'control-status muted small');
+    status.dataset.controlStatus = '';
+    operation.append(status);
+    row.append(first, target, state, operation, child('td', 'num'), child('td', 'num'), child('td', 'num'));
     const tags = first.lastChild;
     tags.append(child('span'), child('span', 'muted small'));
     return row;
@@ -555,7 +609,38 @@ const LIVE_SCRIPT: &str = r#"
     if (instance.serial) { if (!parts.serial.matches('code')) { const code = child('code'); parts.serial.replaceWith(code); parts.serial = code; } text(parts.serial, instance.serial); }
     else { if (parts.serial.matches('code')) { const replacement = parts.serial.parentElement; text(replacement, '—'); parts.serial = replacement; } else text(parts.serial, '—'); }
     text(parts.state, instance.lifecycle);
-    text(parts.operation, instance.last_operation ? 'last operation' : '—');
+    const status = row.querySelector('[data-control-status]');
+    if (!instance.active_operation && row.dataset.pending) {
+      delete row.dataset.pending;
+      const last = instance.last_operation;
+      status.textContent = last ? `${last.operation} ${last.result}` : 'operation finished';
+    }
+    const controls = row.querySelector('[data-controls]');
+    if (controls) {
+      if (!controls.children.length) {
+        (instance.operations || []).filter((availability) => ['start', 'stop', 'restart', 'reset'].includes(availability.operation)).forEach((availability) => {
+          const button = child('button', `control control-${availability.operation}`);
+          button.dataset.operation = availability.operation;
+          button.dataset.avd = instance.avd;
+          button.textContent = availability.operation;
+          controls.append(button);
+        });
+      }
+      controls.querySelectorAll('button').forEach((button) => {
+        const operation = button.dataset.operation;
+        const availability = (instance.operations || []).find((item) => item.operation === operation);
+        button.disabled = !availability || !availability.available || Boolean(row.dataset.pending);
+        button.title = availability?.reason || '';
+      });
+    }
+    if (row.dataset.pending) {
+      status.textContent = 'operation in progress…';
+    }
+    parts.operation.textContent = instance.active_operation
+      ? 'operation in progress…'
+      : instance.last_operation
+        ? `${instance.last_operation.operation} ${instance.last_operation.result}`
+        : '—';
     text(parts.cpu, cpu); text(parts.memory, memory); text(parts.ram, instance.ram_mb == null ? '—' : `${instance.ram_mb} MB`);
   };
   const update = (data) => {
@@ -597,6 +682,27 @@ const LIVE_SCRIPT: &str = r#"
     })
     .finally(() => window.setTimeout(refresh, interval));
   refresh();
+  document.addEventListener('click', (event) => {
+    const button = event.target.closest('[data-operation]');
+    if (!button || button.disabled) return;
+    const row = button.closest('tr');
+    const operation = button.dataset.operation;
+    const destructive = operation === 'reset';
+    if (destructive && !window.confirm(`Reset ${button.dataset.avd}? This wipes guest data and cannot be undone.`)) return;
+    row.dataset.pending = '1';
+    row.querySelectorAll('button').forEach((control) => { control.disabled = true; });
+    const status = row.querySelector('[data-control-status]');
+    status.textContent = `${operation} requested…`;
+    fetch(`/api/instances/${encodeURIComponent(button.dataset.avd)}/operations`, {
+      method: 'POST', headers: {'Content-Type':'application/json', 'X-CSRF-Token': document.body.dataset.csrf},
+      body: JSON.stringify({operation, confirm: destructive})
+    }).then(async (response) => {
+      const data = await response.json();
+      if (!response.ok) throw new Error(data.error || 'operation rejected');
+      status.textContent = `${operation} started; progress is shown in the row.`;
+      window.setTimeout(refresh, 150);
+    }).catch((error) => { delete row.dataset.pending; status.textContent = error.message; refresh(); });
+  });
 })();
 "#;
 
@@ -741,7 +847,31 @@ fn respond(
             break;
         }
     }
-    let text = std::str::from_utf8(&request).unwrap_or("");
+    let header_text = std::str::from_utf8(&request).unwrap_or("");
+    let content_length = header_text
+        .lines()
+        .find_map(|line| {
+            let (name, value) = line.split_once(':')?;
+            name.eq_ignore_ascii_case("content-length")
+                .then(|| value.trim().parse::<usize>().ok())
+                .flatten()
+        })
+        .unwrap_or(0);
+    let header_end = request
+        .windows(4)
+        .position(|window| window == b"\r\n\r\n")
+        .map(|index| index + 4)
+        .unwrap_or(request.len());
+    let mut body = request[header_end..].to_vec();
+    while body.len() < content_length && body.len() < 16 * 1024 {
+        let mut chunk = vec![0; content_length - body.len()];
+        let read = stream.read(&mut chunk)?;
+        if read == 0 {
+            break;
+        }
+        body.extend_from_slice(&chunk[..read]);
+    }
+    let text = header_text;
     let line = text.lines().next().unwrap_or("");
     let host = text
         .lines()
@@ -756,9 +886,18 @@ fn respond(
     let path = parts.next().unwrap_or("");
     let version = parts.next().unwrap_or("");
     let plain = "text/plain; charset=utf-8";
+    let origin = text.lines().skip(1).find_map(|line| {
+        let (name, value) = line.split_once(':')?;
+        name.eq_ignore_ascii_case("origin").then(|| value.trim())
+    });
+    let csrf = text.lines().skip(1).find_map(|line| {
+        let (name, value) = line.split_once(':')?;
+        name.eq_ignore_ascii_case("x-csrf-token")
+            .then(|| value.trim())
+    });
     let (status, content_type, body) = if !complete || !matches!(version, "HTTP/1.0" | "HTTP/1.1") {
         ("400 Bad Request", plain, "Bad request".to_owned())
-    } else if method != "GET" {
+    } else if method != "GET" && method != "POST" {
         (
             "405 Method Not Allowed",
             plain,
@@ -770,19 +909,19 @@ fn respond(
     ) {
         ("403 Forbidden", plain, "Forbidden".to_owned())
     } else {
-        match path {
-            "/" => (
+        match (method, path) {
+            ("GET", "/") => (
                 "200 OK",
                 "text/html; charset=utf-8",
                 render(snapshot, Instant::now(), unix_now()),
             ),
-            "/dashboard.css" => ("200 OK", "text/css; charset=utf-8", STYLE.to_owned()),
-            "/dashboard.js" => (
+            ("GET", "/dashboard.css") => ("200 OK", "text/css; charset=utf-8", STYLE.to_owned()),
+            ("GET", "/dashboard.js") => (
                 "200 OK",
                 "application/javascript; charset=utf-8",
                 LIVE_SCRIPT.to_owned(),
             ),
-            "/api/fleet" => match snapshot {
+            ("GET", "/api/fleet") => match snapshot {
                 Some(snapshot) => (
                     "200 OK",
                     "application/json",
@@ -794,15 +933,141 @@ fn respond(
                     "{\"error\":\"collecting the first observation\"}".to_owned(),
                 ),
             },
-            "/inventory" => (
+            ("GET", "/inventory") => (
                 "200 OK",
                 "text/html; charset=utf-8",
                 crate::commands::devices::render_inventory(&inventory()),
             ),
+            ("POST", operation_path)
+                if operation_path.starts_with("/api/instances/")
+                    && operation_path.ends_with("/operations") =>
+            {
+                if !matches!(
+                    origin,
+                    Some("http://127.0.0.1:8765" | "http://localhost:8765")
+                ) || csrf != Some(csrf_token())
+                {
+                    (
+                        "403 Forbidden",
+                        "application/json",
+                        "{\"error\":\"cross-origin or invalid CSRF token\"}".into(),
+                    )
+                } else {
+                    let name = operation_path
+                        .strip_prefix("/api/instances/")
+                        .and_then(|path| path.strip_suffix("/operations"))
+                        .and_then(decode_path_segment)
+                        .unwrap_or_default();
+                    let payload: serde_json::Value =
+                        serde_json::from_slice(&body).unwrap_or_default();
+                    let operation = payload
+                        .get("operation")
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or("");
+                    let confirmed = payload
+                        .get("confirm")
+                        .and_then(serde_json::Value::as_bool)
+                        .unwrap_or(false);
+                    if name.is_empty()
+                        || name.contains('/')
+                        || name.contains('\\')
+                        || name.contains("..")
+                        || name.chars().any(char::is_control)
+                    {
+                        (
+                            "400 Bad Request",
+                            "application/json",
+                            "{\"error\":\"invalid managed AVD name\"}".into(),
+                        )
+                    } else if operation == "reset" && !confirmed {
+                        (
+                            "400 Bad Request",
+                            "application/json",
+                            "{\"error\":\"destructive operation requires confirmation\"}".into(),
+                        )
+                    } else if !matches!(operation, "start" | "stop" | "restart" | "reset") {
+                        (
+                            "400 Bad Request",
+                            "application/json",
+                            "{\"error\":\"unsupported operation\"}".into(),
+                        )
+                    } else {
+                        let name = name.to_owned();
+                        let operation = operation.to_owned();
+                        let control = match operation.as_str() {
+                            "start" => Some(control::Control::Start),
+                            "stop" => Some(control::Control::Stop),
+                            "restart" => Some(control::Control::Restart),
+                            "reset" => Some(control::Control::Reset),
+                            _ => None,
+                        };
+                        let control = match control {
+                            Some(control) => control,
+                            None => unreachable!(),
+                        };
+                        match control::authorize_operation(&name, control) {
+                            Err(error) => (
+                                "403 Forbidden",
+                                "application/json",
+                                format!(
+                                    "{{\"error\":{}}}",
+                                    serde_json::to_string(&error.message)
+                                        .unwrap_or_else(|_| "\"operation rejected\"".into())
+                                ),
+                            ),
+                            Ok(()) => {
+                                thread::spawn(move || match operation.as_str() {
+                                    "start" => {
+                                        let _ = control::start(
+                                            &crate::StartArgs {
+                                                name,
+                                                headless: true,
+                                                ..Default::default()
+                                            },
+                                            &crate::lifecycle::print_progress,
+                                        );
+                                    }
+                                    "stop" => {
+                                        let _ = control::stop(&name);
+                                    }
+                                    "restart" => {
+                                        let _ = control::restart(
+                                            &crate::StartArgs {
+                                                name,
+                                                headless: true,
+                                                ..Default::default()
+                                            },
+                                            &crate::lifecycle::print_progress,
+                                        );
+                                    }
+                                    "reset" => {
+                                        let _ = control::reset(
+                                            &name,
+                                            None,
+                                            &crate::lifecycle::print_progress,
+                                        );
+                                    }
+                                    _ => unreachable!(),
+                                });
+                                (
+                                    "202 Accepted",
+                                    "application/json",
+                                    "{\"accepted\":true}".into(),
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+            ("POST", _) => (
+                "405 Method Not Allowed",
+                plain,
+                "Method not allowed".to_owned(),
+            ),
             _ => ("404 Not Found", plain, "Not found".to_owned()),
         }
     };
-    write!(stream, "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nContent-Security-Policy: default-src 'none'; style-src 'self'; script-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'\r\n\r\n{body}", body.len())
+    write!(stream, "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nContent-Security-Policy: default-src 'none'; style-src 'self'; script-src 'self'; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'\r\n\r\n{body}", body.len())
 }
 
 #[cfg(test)]

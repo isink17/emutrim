@@ -433,4 +433,14 @@ fn server_routes_only_loopback_get_requests() {
         response_for("GET / HTTP/1.1\r\nHost: localhost\r\n\r\n", None)
             .contains("Collecting the first observation")
     );
+    assert!(response_for(
+        "POST /api/instances/A/operations HTTP/1.1\r\nHost: localhost\r\nOrigin: https://attacker.example\r\nContent-Length: 21\r\n\r\n{\"operation\":\"start\"}",
+        None
+    )
+    .contains("403 Forbidden"));
+    assert!(response_for(
+        &format!("POST /api/instances/A/operations HTTP/1.1\r\nHost: localhost\r\nOrigin: http://localhost:8765\r\nX-CSRF-Token: {}\r\nContent-Length: 21\r\n\r\n{{\"operation\":\"reset\"}}", csrf_token()),
+        None
+    )
+    .contains("destructive operation requires confirmation"));
 }

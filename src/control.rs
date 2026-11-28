@@ -690,6 +690,39 @@ fn external_names() -> Vec<String> {
         .unwrap_or_default()
 }
 
+/// Re-derives availability immediately before queuing a dashboard operation. The browser's
+/// disabled state is only presentation; this closes duplicate and stale-state submissions.
+pub(crate) fn authorize_operation(name: &str, operation: Control) -> Result<(), ControlError> {
+    let layout = Layout::resolve()?;
+    require_managed(&layout, name, &external_names())?;
+    let status = derive(&gather(&layout));
+    let instance = status
+        .instances
+        .iter()
+        .find(|instance| instance.ownership == "managed" && instance.avd == name)
+        .ok_or_else(|| ControlError {
+            kind: ErrorKind::NotFound,
+            message: format!("managed AVD {name:?} was not observed"),
+            in_use: None,
+            limit: None,
+        })?;
+    let available = instance
+        .operations
+        .iter()
+        .find(|availability| availability.operation == operation)
+        .is_some_and(|availability| availability.available);
+    if available {
+        Ok(())
+    } else {
+        Err(ControlError {
+            kind: ErrorKind::Busy,
+            message: format!("{operation:?} is unavailable for {name:?}"),
+            in_use: None,
+            limit: None,
+        })
+    }
+}
+
 // ponytail: no in-tree caller until the dashboard wires its controls.
 #[allow(dead_code)]
 pub(crate) fn start(
