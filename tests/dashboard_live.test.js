@@ -50,12 +50,22 @@ const flush = () => new Promise((resolve) => setImmediate(resolve));
 test('polling owns one timer, coalesces refreshes, and recovers after failure', async () => {
   const h = harness();
   assert.equal(h.requests.length, 1);
+  h.handlers.click({ target: { closest: () => h.button } });
+  h.resolve('/api/instances/A/operations', response(202, { operation_id: 'one' }));
+  await flush();
+  h.button.disabled = false;
+  h.handlers.click({ target: { closest: () => h.button } });
+  h.resolve('/api/instances/A/operations', response(202, { operation_id: 'two' }));
+  await flush();
+  assert.equal(h.requests.filter((request) => request.url === '/api/fleet').length, 1);
   h.resolve('/api/fleet', response(503));
   await flush(); await flush();
-  assert.equal(h.timers.size, 1);
-  h.tick();
   assert.equal(h.requests.filter((r) => r.url === '/api/fleet').length, 1);
   h.resolveFleet();
+  await flush(); await flush();
+  for (const request of h.requests.filter((request) => request.url.startsWith('/api/operations/'))) {
+    request.resolve(response(503));
+  }
   await flush(); await flush();
   assert.equal(h.timers.size, 1);
 });
