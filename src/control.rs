@@ -790,6 +790,33 @@ pub(crate) fn clear(name: &str) -> Result<(), ControlError> {
     )?)
 }
 
+/// Explicitly authorized recovery of one managed AVD's exact verified-active reservation.
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+pub(crate) fn recover_orphan(name: &str) -> Result<u16, ControlError> {
+    let layout = Layout::resolve()?;
+    require_managed(&layout, name, &external_names())?;
+    let target = managed::resolve_managed_avd(&layout, name)?;
+    let record = crate::reservation::inspect()?
+        .into_iter()
+        .filter_map(|item| item.record)
+        .find(|record| {
+            record
+                .avd
+                .as_ref()
+                .is_some_and(|avd| avd.name == name && avd.path == target.avd_dir())
+        })
+        .ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::NotFound,
+                "no exact managed reservation record",
+            )
+        })?;
+    let port = record.port;
+    let mut authority = crate::reservation_acquisition::open_orphan_recovery(port, &record)?;
+    authority.recover_orphaned()?;
+    Ok(port)
+}
+
 /// `None` restores the default limit. Lowering it never stops running instances.
 pub(crate) fn configure_limit(
     layout: &Layout,
@@ -809,6 +836,23 @@ pub(crate) fn configure_limit(
 
 /// `emutrim fleet [--json]`.
 pub(crate) fn run(args: Vec<String>) -> io::Result<()> {
+    if let [name, confirm] = args.as_slice() {
+        #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+        let _ = name;
+        if confirm == "--recover-orphan" {
+            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+            {
+                let port = recover_orphan(name).map_err(io::Error::from)?;
+                println!("recovered orphan reservation for {name} on emulator-{port}");
+                return Ok(());
+            }
+            #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "orphan recovery requires Apple Silicon macOS",
+            ));
+        }
+    }
     let json = args.as_slice() == ["--json"];
     if !args.is_empty() && !json {
         return Err(io::Error::new(

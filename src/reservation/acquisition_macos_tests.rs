@@ -954,7 +954,8 @@ fn orphan_recovery_requires_exit_and_serializes_allocation() {
         .acquire(TEST_PORT, fixture.avd())
         .is_err());
     owner.exit();
-    recovery.recover_orphaned().unwrap();
+    let adb = crate::adb::test_support::FakeAdb::start_with_devices("", |_, _| Vec::new());
+    recovery.recover_orphaned_at(adb.addr()).unwrap();
     assert_eq!(fixture.read(TEST_PORT).state, State::Retired);
 }
 

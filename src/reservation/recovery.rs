@@ -19,6 +19,7 @@ pub(crate) struct Evidence {
     pub original: OriginalIdentity,
     pub console_owner: Option<u32>,
     pub adb_owner: Option<u32>,
+    pub adb_transport_absent: bool,
     pub helper_pids: Vec<u32>,
     pub ports_free: bool,
     pub ambiguous: bool,
@@ -42,6 +43,9 @@ pub(crate) fn validate(evidence: &Evidence) -> Result<(), &'static str> {
     if evidence.adb_owner.is_some() {
         return Err("ADB port is still owned by a live process");
     }
+    if !evidence.adb_transport_absent {
+        return Err("exact ADB transport is still present or unavailable");
+    }
     if !evidence.helper_pids.is_empty() {
         return Err("emulator shutdown helper is still running");
     }
@@ -60,6 +64,7 @@ mod tests {
             original: OriginalIdentity::Gone,
             console_owner: None,
             adb_owner: None,
+            adb_transport_absent: true,
             helper_pids: vec![],
             ports_free: true,
             ambiguous: false,
