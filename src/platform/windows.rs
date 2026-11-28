@@ -439,6 +439,32 @@ pub(crate) struct PersistentJob {
 }
 
 impl PersistentJob {
+    pub(crate) fn diagnostic_has_processes(generation: &str) -> io::Result<Option<bool>> {
+        if !valid_generation(generation) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "invalid Job generation",
+            ));
+        }
+        let name = format!("Local\\EmuTrim-v1-{generation}");
+        let wide_name = wide(std::ffi::OsStr::new(&name))?;
+        let raw = unsafe { OpenJobObjectW(JOB_OBJECT_QUERY, 0, wide_name.as_ptr()) };
+        if raw.is_null() {
+            let error = io::Error::last_os_error();
+            return if matches!(error.raw_os_error(), Some(2 | 3)) {
+                Ok(Some(false))
+            } else {
+                Err(error)
+            };
+        }
+        let job = Self {
+            handle: OwnedHandle(raw),
+            name,
+            generation: generation.to_owned(),
+        };
+        Ok(Some(job.active_process_count()? > 0))
+    }
+
     pub(crate) fn create_unique() -> io::Result<Self> {
         let mut bytes = [0u8; 16];
         let status =

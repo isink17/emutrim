@@ -167,6 +167,7 @@ pub(crate) fn launch_and_wait(
                     let child = command.spawn()?;
                     if let Some(attempt) = diagnostics.as_ref() {
                         attempt.process(child.id(), None);
+                        attempt.process_group(child.id());
                     }
                     Ok(child)
                 },
@@ -289,6 +290,9 @@ fn run_reserved_launch(
                 attempt.launch_args(port, &args);
             }
             let job = platform::PersistentJob::create_unique()?;
+            if let Some(attempt) = diagnostics {
+                attempt.job_generation(job.generation());
+            }
             return run_reserved_job_transaction(
                 &mut reservation,
                 &job,
@@ -329,6 +333,7 @@ fn run_reserved_launch(
                             .ok()
                             .map(|watch| watch.start_time().to_owned());
                         attempt.process(child.id(), identity);
+                        attempt.process_group(child.id());
                     }
                     Ok(child)
                 },

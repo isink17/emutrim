@@ -1,5 +1,26 @@
 use std::io;
 
+#[cfg(unix)]
+pub(crate) fn diagnostic_process_group_alive(pgid: u32) -> io::Result<Option<bool>> {
+    unsafe extern "C" {
+        fn kill(pid: i32, signal: i32) -> i32;
+    }
+    let result = unsafe { kill(-(pgid as i32), 0) };
+    if result == 0 {
+        return Ok(Some(true));
+    }
+    match io::Error::last_os_error().raw_os_error() {
+        Some(1) => Ok(Some(true)),
+        Some(3) => Ok(Some(false)),
+        _ => Ok(None),
+    }
+}
+
+#[cfg(not(unix))]
+pub(crate) fn diagnostic_process_group_alive(_pgid: u32) -> io::Result<Option<bool>> {
+    Ok(None)
+}
+
 #[cfg(windows)]
 mod windows;
 
@@ -22,6 +43,11 @@ pub(crate) fn diagnostic_process_alive(pid: u32, identity: &str) -> io::Result<O
         Some(alive) => Ok(Some(alive)),
         None => windows::diagnostic_process_id_alive(pid),
     }
+}
+
+#[cfg(windows)]
+pub(crate) fn diagnostic_job_has_processes(generation: &str) -> io::Result<Option<bool>> {
+    windows::PersistentJob::diagnostic_has_processes(generation)
 }
 
 #[cfg(target_os = "macos")]

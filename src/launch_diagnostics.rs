@@ -1,8 +1,10 @@
 use serde::{Deserialize, Serialize};
 use std::fs::{self, File, OpenOptions};
+#[cfg(any(windows, test))]
+use std::io::Read;
 use std::io::{self, Write};
 #[cfg(windows)]
-use std::io::{Read, Seek, SeekFrom};
+use std::io::{Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
@@ -26,6 +28,10 @@ struct Metadata {
     avd: String,
     pid: Option<u32>,
     process_start_identity: Option<String>,
+    #[serde(default)]
+    process_group_id: Option<u32>,
+    #[serde(default)]
+    job_generation: Option<String>,
     started_at_unix_ms: u128,
     updated_at_unix_ms: u128,
     console_port: Option<u16>,
@@ -62,6 +68,8 @@ impl Attempt {
             avd: avd.to_owned(),
             pid: None,
             process_start_identity: None,
+            process_group_id: None,
+            job_generation: None,
             started_at_unix_ms: started,
             updated_at_unix_ms: started,
             console_port: None,
@@ -140,6 +148,24 @@ impl Attempt {
         metadata.pid = Some(pid);
         metadata.process_start_identity = start_identity;
         drop(metadata);
+        self.write_best_effort();
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn process_group(&self, pgid: u32) {
+        self.metadata
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .process_group_id = Some(pgid);
+        self.write_best_effort();
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn job_generation(&self, generation: &str) {
+        self.metadata
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .job_generation = Some(generation.to_owned());
         self.write_best_effort();
     }
 
@@ -235,8 +261,13 @@ pub(crate) fn run(args: Vec<String>) -> io::Result<()> {
     let layout = crate::managed::Layout::resolve()?;
     let root = layout.root.join("logs");
     validate_ancestors(&root)?;
-    if root.exists() {
-        ensure_private_dir(&root, &layout.root)?;
+    match fs::symlink_metadata(&root) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            println!("no launch diagnostics for {}", args[0]);
+            return Ok(());
+        }
+        Err(error) => return Err(error),
+        Ok(_) => validate_private_dir(&root, &layout.root)?,
     }
     let avd = root.join(avd_component(&args[0]));
     match fs::symlink_metadata(&avd) {
@@ -245,14 +276,9 @@ pub(crate) fn run(args: Vec<String>) -> io::Result<()> {
             return Ok(());
         }
         Err(error) => return Err(error),
-        Ok(_) => ensure_private_dir(&avd, &layout.root)?,
+        Ok(_) => validate_private_dir(&avd, &layout.root)?,
     }
-    let latest = fs::read_dir(&avd)?
-        .filter_map(Result::ok)
-        .map(|entry| entry.path())
-        .filter(|path| recognized_attempt(path, &args[0]).is_ok())
-        .max();
-    match latest {
+    match latest_attempt_path(&avd, &args[0])? {
         Some(path) => println!("{}", path.display()),
         None => println!("no launch diagnostics for {}", args[0]),
     }
@@ -287,8 +313,10 @@ fn unique_attempt_dir(parent: &Path, timestamp: u128, owner_root: &Path) -> io::
 
 fn ensure_private_dir(path: &Path, owner_root: &Path) -> io::Result<()> {
     match fs::symlink_metadata(path) {
-        Ok(_) => validate_directory(path)?,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => create_private_dir(path)?,
+        Ok(_) => return validate_private_dir(path, owner_root),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            create_private_dir(path)?;
+        }
         Err(error) => return Err(error),
     }
     validate_private_dir(path, owner_root)
@@ -306,7 +334,7 @@ fn validate_private_dir(path: &Path, _owner_root: &Path) -> io::Result<()> {
     validate_directory(path)?;
     #[cfg(unix)]
     {
-        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        use std::os::unix::fs::MetadataExt;
         let metadata = fs::metadata(path)?;
         let owner = fs::metadata(_owner_root)?;
         if metadata.uid() != owner.uid() {
@@ -315,7 +343,9 @@ fn validate_private_dir(path: &Path, _owner_root: &Path) -> io::Result<()> {
             ));
         }
         if metadata.mode() & 0o7777 != 0o700 {
-            fs::set_permissions(path, fs::Permissions::from_mode(0o700))?;
+            return Err(invalid(
+                "launch diagnostics directory permissions are unsafe",
+            ));
         }
     }
     Ok(())
@@ -435,9 +465,24 @@ fn read_tail(path: &Path, limit: u64) -> io::Result<Vec<u8>> {
     let mut file = options.open(path)?;
     let length = file.metadata()?.len();
     file.seek(SeekFrom::Start(length.saturating_sub(limit)))?;
-    let mut bytes = Vec::with_capacity(length.min(limit) as usize);
-    file.read_to_end(&mut bytes)?;
+    read_bounded(file, limit)
+}
+
+#[cfg(any(windows, test))]
+fn read_bounded(reader: impl Read, limit: u64) -> io::Result<Vec<u8>> {
+    let mut bytes = Vec::with_capacity(limit.min(64 * 1024) as usize);
+    reader.take(limit).read_to_end(&mut bytes)?;
     Ok(bytes)
+}
+
+#[cfg(test)]
+mod bounded_read_tests {
+    #[test]
+    fn bounded_tail_stops_when_source_keeps_growing() {
+        let bytes = super::read_bounded(std::io::repeat(b'x'), 17).unwrap();
+        assert_eq!(bytes.len(), 17);
+        assert!(bytes.iter().all(|byte| *byte == b'x'));
+    }
 }
 
 #[cfg(windows)]
@@ -503,11 +548,6 @@ fn validate_regular_file(path: &Path) -> io::Result<()> {
 }
 
 fn recognized_attempt(path: &Path, avd: &str) -> io::Result<(Metadata, u64)> {
-    validate_private_dir(
-        path,
-        path.parent()
-            .ok_or_else(|| invalid("attempt directory has no parent"))?,
-    )?;
     let name = path
         .file_name()
         .and_then(|name| name.to_str())
@@ -526,6 +566,11 @@ fn recognized_attempt(path: &Path, avd: &str) -> io::Result<(Metadata, u64)> {
     {
         return Err(invalid("unrecognized launch diagnostics directory"));
     }
+    validate_private_dir(
+        path,
+        path.parent()
+            .ok_or_else(|| invalid("attempt directory has no parent"))?,
+    )?;
     let metadata_path = path.join("metadata.json");
     validate_regular_file(&metadata_path)?;
     let metadata: Metadata = serde_json::from_slice(&fs::read(metadata_path)?)
@@ -550,6 +595,23 @@ fn recognized_attempt(path: &Path, avd: &str) -> io::Result<(Metadata, u64)> {
     Ok((metadata, size))
 }
 
+fn latest_attempt_path(root: &Path, avd: &str) -> io::Result<Option<PathBuf>> {
+    let mut latest: Option<(u128, PathBuf)> = None;
+    for entry in fs::read_dir(root)? {
+        let path = entry?.path();
+        let Ok((metadata, _)) = recognized_attempt(&path, avd) else {
+            continue;
+        };
+        let candidate = (metadata.started_at_unix_ms, path);
+        if latest.as_ref().is_none_or(|current| {
+            candidate.0 > current.0 || (candidate.0 == current.0 && candidate.1 > current.1)
+        }) {
+            latest = Some(candidate);
+        }
+    }
+    Ok(latest.map(|(_, path)| path))
+}
+
 fn retain(root: &Path, avd: &str) -> io::Result<()> {
     retain_with_limits(root, avd, RETAIN_ATTEMPTS, RETAIN_BYTES)
 }
@@ -566,30 +628,56 @@ fn retain_with_limits(
         let Ok((metadata, size)) = recognized_attempt(&path, avd) else {
             continue;
         };
-        let active = match (metadata.pid, metadata.process_start_identity.as_deref()) {
-            (Some(pid), Some(identity)) => crate::platform::diagnostic_process_alive(pid, identity)
-                .ok()
-                .flatten()
-                .or_else(|| {
-                    crate::platform::diagnostic_process_id_alive(pid)
+        let group_active = metadata
+            .process_group_id
+            .map(|pgid| {
+                crate::platform::diagnostic_process_group_alive(pgid)
+                    .ok()
+                    .flatten()
+                    .unwrap_or(true)
+            })
+            .unwrap_or(false);
+        #[cfg(windows)]
+        let job_active = metadata
+            .job_generation
+            .as_deref()
+            .map(|generation| {
+                crate::platform::diagnostic_job_has_processes(generation)
+                    .ok()
+                    .flatten()
+                    .unwrap_or(true)
+            })
+            .unwrap_or(false);
+        #[cfg(not(windows))]
+        let job_active = false;
+        let active = group_active
+            || job_active
+            || match (metadata.pid, metadata.process_start_identity.as_deref()) {
+                (Some(pid), Some(identity)) => {
+                    crate::platform::diagnostic_process_alive(pid, identity)
                         .ok()
                         .flatten()
-                })
-                .unwrap_or(true),
-            (Some(pid), None) => crate::platform::diagnostic_process_id_alive(pid)
-                .ok()
-                .flatten()
-                .unwrap_or(true),
-            (None, _) if metadata.lifecycle_result == "failed" => false,
-            _ => true,
-        };
+                        .or_else(|| {
+                            crate::platform::diagnostic_process_id_alive(pid)
+                                .ok()
+                                .flatten()
+                        })
+                        .unwrap_or(true)
+                }
+                (Some(pid), None) => crate::platform::diagnostic_process_id_alive(pid)
+                    .ok()
+                    .flatten()
+                    .unwrap_or(true),
+                (None, _) if metadata.lifecycle_result == "failed" => false,
+                _ => true,
+            };
         if !active {
             completed.push((path, metadata.started_at_unix_ms, size));
         }
     }
     completed.sort_by_key(|(_, started, _)| *started);
     let mut total = completed.iter().map(|(_, _, size)| *size).sum::<u64>();
-    while completed.len() > max_attempts || total > max_bytes {
+    while completed.len() > max_attempts || (total > max_bytes && completed.len() > 1) {
         let (path, _, size) = completed.remove(0);
         remove_recognized_attempt(&path, avd)?;
         total = total.saturating_sub(size);
@@ -662,33 +750,32 @@ fn sanitize_text(text: &str) -> String {
             clean = clean.replace(&path.to_string_lossy().to_string(), "<LOCAL_PATH>");
         }
     }
+    let mut private_key = false;
     clean
         .lines()
         .map(|line| {
-            if [
-                "ssh-rsa",
-                "ssh-ed25519",
-                "AAAAB3NzaC1yc2E",
-                "BEGIN PRIVATE KEY",
-            ]
-            .iter()
-            .any(|marker| line.contains(marker))
+            let upper = line.to_ascii_uppercase();
+            if private_key {
+                if upper.contains("END") && upper.contains("PRIVATE KEY") {
+                    private_key = false;
+                }
+                return "<REDACTED_PRIVATE_KEY_LINE>".to_owned();
+            }
+            if upper.contains("BEGIN") && upper.contains("PRIVATE KEY") {
+                private_key = true;
+                return "<REDACTED_PRIVATE_KEY_LINE>".to_owned();
+            }
+            if ["ssh-rsa", "ssh-ed25519", "AAAAB3NzaC1yc2E"]
+                .iter()
+                .any(|marker| line.contains(marker))
             {
                 return "<REDACTED_KEY_LINE>".to_owned();
             }
-            let mut line = line.to_owned();
-            for marker in ["token", "password", "secret", "credential", "authorization"] {
-                let lower = line.to_ascii_lowercase();
-                if let Some(start) = lower.find(marker) {
-                    if let Some(separator) = line[start..].find(['=', ':']) {
-                        let value_start = start + separator + 1;
-                        let value_end = line[value_start..]
-                            .find(char::is_whitespace)
-                            .map(|end| value_start + end)
-                            .unwrap_or(line.len());
-                        line.replace_range(value_start..value_end, "<REDACTED>");
-                    }
-                }
+            if ["token", "password", "secret", "credential", "authorization"]
+                .iter()
+                .any(|marker| upper.contains(&marker.to_ascii_uppercase()))
+            {
+                return "<REDACTED_CREDENTIAL_LINE>".to_owned();
             }
             line.replace('\0', "�")
         })
@@ -825,6 +912,55 @@ mod tests {
     }
 
     #[test]
+    fn diagnostic_text_redacts_whitespace_credentials_and_multiline_keys() {
+        let sample = concat!(
+            "password=TEST_PASSWORD_EQ\n",
+            "password: TEST_PASSWORD_COLON\n",
+            "token = TEST_TOKEN_SPACE\n",
+            "Authorization: Bearer TEST_TOKEN_BEARER\n",
+            "Authorization: Basic TEST_CREDENTIAL_BASIC\n",
+            "pAsSwOrD = TEST_PASSWORD_CASE\n",
+            "password=TEST_PASSWORD_MULTI token = TEST_TOKEN_MULTI\n",
+            "-----BEGIN PRIVATE KEY-----\n",
+            "TEST_PRIVATE_KEY_BODY\n",
+            "-----END PRIVATE KEY-----\n",
+        );
+        let clean = sanitize_text(sample);
+        for secret in [
+            "TEST_PASSWORD_EQ",
+            "TEST_PASSWORD_COLON",
+            "TEST_TOKEN_SPACE",
+            "TEST_TOKEN_BEARER",
+            "TEST_CREDENTIAL_BASIC",
+            "TEST_PASSWORD_CASE",
+            "TEST_PASSWORD_MULTI",
+            "TEST_TOKEN_MULTI",
+            "TEST_PRIVATE_KEY_BODY",
+        ] {
+            assert!(!clean.contains(secret), "leaked {secret}: {clean}");
+        }
+    }
+
+    #[test]
+    fn sanitized_failure_metadata_keeps_error_kind_without_credentials() {
+        let temp = crate::test_support::temp_root("diagnostics-failure-sanitization");
+        let attempt = Attempt::begin(&layout(&temp), "B").unwrap();
+        let error = io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "token = TEST_FAILURE_TOKEN",
+        );
+        assert_eq!(
+            attempt.finish::<()>(Err(error)).unwrap_err().kind(),
+            io::ErrorKind::PermissionDenied
+        );
+        let metadata: Metadata =
+            serde_json::from_slice(&fs::read(attempt.path().join("metadata.json")).unwrap())
+                .unwrap();
+        assert_eq!(metadata.failure_kind.as_deref(), Some("PermissionDenied"));
+        assert!(!metadata.failure.unwrap().contains("TEST_FAILURE_TOKEN"));
+    }
+
+    #[test]
     fn symlink_attempt_is_never_followed_or_deleted() {
         #[cfg(unix)]
         {
@@ -887,6 +1023,7 @@ mod tests {
             .write_all(&[b'x'; 64])
             .unwrap();
         create_private_file(&old.dir.join("stderr.log")).unwrap();
+        let newest = completed_attempt(&avd, &temp, 3, 1);
         let active_dir = unique_attempt_dir(&avd, 2, &temp).unwrap();
         let active = Attempt {
             dir: active_dir.clone(),
@@ -897,11 +1034,123 @@ mod tests {
         create_private_file(&active_dir.join("stderr.log")).unwrap();
         retain_with_limits(&avd, "B", 8, 32).unwrap();
         assert!(!old.dir.exists());
+        assert!(newest.exists());
         assert!(active_dir.exists());
         assert_eq!(
             fs::read_to_string(avd.join("keep-me/unrelated")).unwrap(),
             "preserve"
         );
+    }
+
+    #[test]
+    fn byte_retention_preserves_the_newest_completed_oversized_attempt() {
+        let temp = crate::test_support::temp_root("diagnostics-retention-newest");
+        let logs = layout(&temp).root.join("logs");
+        ensure_private_dir(&logs, &temp).unwrap();
+        let avd = logs.join(avd_component("B"));
+        ensure_private_dir(&avd, &temp).unwrap();
+        let old = completed_attempt(&avd, &temp, 1, 64);
+        let newest = completed_attempt(&avd, &temp, 2, 64);
+
+        retain_with_limits(&avd, "B", 8, 32).unwrap();
+
+        assert!(!old.exists());
+        assert!(newest.exists());
+        assert!(recognized_attempt(&newest, "B").unwrap().1 > 32);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn recognition_of_unknown_entries_does_not_change_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+        let temp = crate::test_support::temp_root("diagnostics-retention-unknown-mode");
+        let logs = layout(&temp).root.join("logs");
+        ensure_private_dir(&logs, &temp).unwrap();
+        let avd = logs.join(avd_component("B"));
+        ensure_private_dir(&avd, &temp).unwrap();
+        let unknown = avd.join("notes");
+        let numeric_unrelated = avd.join("1-2-3");
+        fs::create_dir(&unknown).unwrap();
+        fs::create_dir(&numeric_unrelated).unwrap();
+        fs::write(numeric_unrelated.join("metadata.json"), b"{}").unwrap();
+        fs::set_permissions(&unknown, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::set_permissions(&numeric_unrelated, fs::Permissions::from_mode(0o755)).unwrap();
+
+        retain(&avd, "B").unwrap();
+
+        assert_eq!(
+            fs::metadata(&unknown).unwrap().permissions().mode() & 0o777,
+            0o755
+        );
+        assert_eq!(
+            fs::metadata(&numeric_unrelated)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o755
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unsafe_recognized_attempt_is_not_modified_during_discovery() {
+        use std::os::unix::fs::PermissionsExt;
+        let temp = crate::test_support::temp_root("diagnostics-recognized-unsafe-mode");
+        let logs = layout(&temp).root.join("logs");
+        ensure_private_dir(&logs, &temp).unwrap();
+        let avd = logs.join(avd_component("B"));
+        ensure_private_dir(&avd, &temp).unwrap();
+        let dir = completed_attempt(&avd, &temp, 1, 0);
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o755)).unwrap();
+
+        assert!(recognized_attempt(&dir, "B").is_err());
+        assert_eq!(
+            fs::metadata(&dir).unwrap().permissions().mode() & 0o777,
+            0o755
+        );
+    }
+
+    #[test]
+    fn latest_attempt_uses_metadata_timestamp_not_name_order() {
+        let temp = crate::test_support::temp_root("diagnostics-latest-metadata-time");
+        let logs = layout(&temp).root.join("logs");
+        ensure_private_dir(&logs, &temp).unwrap();
+        let avd = logs.join(avd_component("B"));
+        ensure_private_dir(&avd, &temp).unwrap();
+        let timestamp_nine = completed_attempt(&avd, &temp, 9, 0);
+        let timestamp_ten = completed_attempt(&avd, &temp, 10, 0);
+
+        assert_eq!(latest_attempt_path(&avd, "B").unwrap(), Some(timestamp_ten));
+        assert!(timestamp_nine.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn new_diagnostic_directories_and_files_are_private() {
+        use std::os::unix::fs::PermissionsExt;
+        let temp = crate::test_support::temp_root("diagnostics-private-modes");
+        let attempt = Attempt::begin(&layout(&temp), "B").unwrap();
+        for path in [
+            temp.join("logs"),
+            temp.join("logs").join(avd_component("B")),
+            attempt.path().to_path_buf(),
+        ] {
+            assert_eq!(
+                fs::metadata(path).unwrap().permissions().mode() & 0o7777,
+                0o700
+            );
+        }
+        for name in ["metadata.json", "stdout.log", "stderr.log"] {
+            assert_eq!(
+                fs::metadata(attempt.path().join(name))
+                    .unwrap()
+                    .permissions()
+                    .mode()
+                    & 0o7777,
+                0o600
+            );
+        }
     }
 
     #[cfg(unix)]
@@ -925,12 +1174,62 @@ mod tests {
         assert!(!dir.exists());
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn retention_preserves_verified_process_group_descendants() {
+        use std::os::unix::process::CommandExt;
+        use std::time::{Duration, Instant};
+
+        let temp = crate::test_support::temp_root("diagnostics-descendant-retention");
+        let attempt = Attempt::begin(&layout(&temp), "B").unwrap();
+        let mut command = Command::new("sh");
+        command
+            .args(["-c", "sleep 1 & exit 23"])
+            .process_group(0)
+            .stdout(Stdio::from(attempt.stdout().unwrap()))
+            .stderr(Stdio::from(attempt.stderr().unwrap()));
+        let mut child = command.spawn().unwrap();
+        let pid = child.id();
+        attempt.process(pid, None);
+        attempt.process_group(pid);
+        assert_eq!(child.wait().unwrap().code(), Some(23));
+        attempt.child_exit(ChildExitStatus::Code(23));
+        assert_eq!(
+            attempt
+                .finish::<()>(Err(io::Error::other("synthetic failure")))
+                .unwrap_err()
+                .to_string(),
+            "synthetic failure"
+        );
+        let dir = attempt.path().to_path_buf();
+
+        retain_with_limits(dir.parent().unwrap(), "B", 0, 0).unwrap();
+        assert!(dir.exists(), "descendant still holds diagnostic output");
+        assert_eq!(
+            crate::platform::diagnostic_process_group_alive(pid).unwrap(),
+            Some(true)
+        );
+
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while crate::platform::diagnostic_process_group_alive(pid).unwrap() != Some(false) {
+            assert!(
+                Instant::now() < deadline,
+                "synthetic descendant did not exit"
+            );
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        retain_with_limits(dir.parent().unwrap(), "B", 0, 0).unwrap();
+        assert!(!dir.exists());
+    }
+
     fn test_metadata(avd: &str, started: u128, result: &str) -> Metadata {
         Metadata {
             schema: 1,
             avd: avd.into(),
             pid: None,
             process_start_identity: None,
+            process_group_id: None,
+            job_generation: None,
             started_at_unix_ms: started,
             updated_at_unix_ms: started,
             console_port: None,
@@ -941,5 +1240,26 @@ mod tests {
             failure_kind: None,
             failure: None,
         }
+    }
+
+    fn completed_attempt(
+        root: &Path,
+        owner_root: &Path,
+        started: u128,
+        stdout_size: usize,
+    ) -> PathBuf {
+        let dir = unique_attempt_dir(root, started, owner_root).unwrap();
+        let mut metadata = test_metadata("B", started, "failed");
+        metadata.failure_kind = Some("InvalidInput".into());
+        write_metadata(&dir, &metadata).unwrap();
+        create_private_file(&dir.join("stdout.log")).unwrap();
+        if stdout_size > 0 {
+            open_output(&dir.join("stdout.log"))
+                .unwrap()
+                .write_all(&vec![b'x'; stdout_size])
+                .unwrap();
+        }
+        create_private_file(&dir.join("stderr.log")).unwrap();
+        dir
     }
 }
