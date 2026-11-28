@@ -22,7 +22,6 @@ pub(crate) struct Evidence {
     pub adb_transport_absent: bool,
     pub helper_pids: Vec<u32>,
     pub ports_free: bool,
-    pub ambiguous: bool,
 }
 
 pub(crate) fn validate(evidence: &Evidence) -> Result<(), &'static str> {
@@ -33,9 +32,6 @@ pub(crate) fn validate(evidence: &Evidence) -> Result<(), &'static str> {
             return Err("legacy process identity cannot be recovered safely")
         }
         OriginalIdentity::Unverifiable => return Err("recorded process identity is unverifiable"),
-    }
-    if evidence.ambiguous {
-        return Err("reservation ownership evidence is ambiguous");
     }
     if evidence.console_owner.is_some() {
         return Err("console port is still owned by a live process");
@@ -67,7 +63,6 @@ mod tests {
             adb_transport_absent: true,
             helper_pids: vec![],
             ports_free: true,
-            ambiguous: false,
         }
     }
 
@@ -94,7 +89,6 @@ mod tests {
             |e: &mut Evidence| e.adb_owner = Some(11),
             |e: &mut Evidence| e.helper_pids = vec![12],
             |e: &mut Evidence| e.ports_free = false,
-            |e: &mut Evidence| e.ambiguous = true,
         ] {
             let mut evidence = clear();
             mutate(&mut evidence);

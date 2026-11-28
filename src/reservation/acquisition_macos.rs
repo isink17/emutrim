@@ -469,7 +469,6 @@ impl Namespace {
     /// Locks a complete VERIFIED_ACTIVE record for an explicitly authorized orphan recovery.
     /// The caller must supply the exact record read before authorization; the locked read must
     /// still compare equal before any recovery proof is evaluated.
-    #[allow(dead_code)]
     pub(crate) fn open_orphan_recovery(
         self,
         port: u16,
@@ -666,7 +665,6 @@ impl Retirement {
     }
 
     /// Recovers one orphan only after all live ownership and quiescence probes pass.
-    #[allow(dead_code)]
     pub(crate) fn recover_orphaned(&mut self) -> io::Result<()> {
         self.recover_orphaned_at(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 5037))
     }
@@ -708,7 +706,6 @@ impl Retirement {
             adb_transport_absent,
             helper_pids,
             ports_free: true,
-            ambiguous: false,
         };
         validate_recovery(&evidence).map_err(invalid)?;
         self.pair.check_binding(&self.namespace)?;
