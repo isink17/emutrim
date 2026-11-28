@@ -2,8 +2,10 @@
 #[path = "acquisition_macos.rs"]
 mod macos;
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+#[allow(unused_imports)]
 pub(crate) use macos::{
-    native_namespace_path, open_retirement_authority, Namespace, Reservation, Retirement,
+    native_namespace_path, open_orphan_recovery, open_retirement_authority, Namespace, Reservation,
+    Retirement,
 };
 #[cfg(windows)]
 #[path = "acquisition_windows.rs"]

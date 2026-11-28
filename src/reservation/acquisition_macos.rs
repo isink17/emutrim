@@ -465,6 +465,36 @@ impl Namespace {
             pair,
         }))
     }
+
+    /// Locks a complete VERIFIED_ACTIVE record for an explicitly authorized orphan recovery.
+    /// The caller must supply the exact record read before authorization; the locked read must
+    /// still compare equal before any recovery proof is evaluated.
+    #[allow(dead_code)]
+    pub(crate) fn open_orphan_recovery(
+        self,
+        port: u16,
+        expected: &Record,
+    ) -> io::Result<Retirement> {
+        let pair = self.lock_pair(port)?;
+        if &pair.record != expected {
+            return Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "orphan recovery record changed before lock acquisition",
+            ));
+        }
+        if pair.record.state != State::VerifiedActive
+            || pair.record.avd.is_none()
+            || pair.record.macos_process.is_none()
+        {
+            return Err(invalid(
+                "orphan recovery requires complete VERIFIED_ACTIVE identity",
+            ));
+        }
+        Ok(Retirement {
+            namespace: self,
+            pair,
+        })
+    }
 }
 
 /// A locked pair file and the record read under that lock.
@@ -634,6 +664,48 @@ impl Retirement {
         next.state = State::Retired;
         self.pair.persist(&self.namespace, next)
     }
+
+    /// Recovers one orphan only after all live ownership and quiescence probes pass.
+    #[allow(dead_code)]
+    pub(crate) fn recover_orphaned(&mut self) -> io::Result<()> {
+        use crate::reservation::{validate_recovery, OriginalIdentity, RecoveryEvidence};
+        let owner = self.owner()?;
+        let original = match owner.is_alive() {
+            Ok(true) => OriginalIdentity::Running,
+            Ok(false) => OriginalIdentity::Gone,
+            Err(error) if error.kind() == io::ErrorKind::InvalidData => OriginalIdentity::Legacy,
+            Err(_) => OriginalIdentity::Unverifiable,
+        };
+        let console_owner = crate::platform::console_owner_pid(self.pair.record.port)?;
+        let adb_owner = crate::platform::console_owner_pid(self.pair.record.port + 1)?;
+        let helper_pids =
+            crate::platform::shutdown_helper_pids(owner.pid(), std::time::Instant::now())?;
+        let ports_free = TcpListener::bind(SocketAddrV4::new(
+            Ipv4Addr::LOCALHOST,
+            self.pair.record.port,
+        ))
+        .and_then(|_| {
+            TcpListener::bind(SocketAddrV4::new(
+                Ipv4Addr::LOCALHOST,
+                self.pair.record.port + 1,
+            ))
+            .map(|_| ())
+        })
+        .is_ok();
+        let evidence = RecoveryEvidence {
+            original,
+            console_owner,
+            adb_owner,
+            helper_pids,
+            ports_free,
+            ambiguous: false,
+        };
+        validate_recovery(&evidence).map_err(invalid)?;
+        self.pair.check_binding(&self.namespace)?;
+        let mut next = self.pair.record.clone();
+        next.state = State::Retired;
+        self.pair.persist(&self.namespace, next)
+    }
 }
 
 /// None when the pair is not provably this launch's; stop then proceeds without retiring.
@@ -658,6 +730,11 @@ pub(crate) fn open_retirement_authority(
         Err(_) => Ok(None),
         authority => authority,
     }
+}
+
+#[allow(dead_code)]
+pub(crate) fn open_orphan_recovery(port: u16, expected: &Record) -> io::Result<Retirement> {
+    Namespace::open(&native_namespace_path()?)?.open_orphan_recovery(port, expected)
 }
 
 #[cfg(test)]

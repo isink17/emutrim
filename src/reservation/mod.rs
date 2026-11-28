@@ -7,6 +7,12 @@ use serde::Serialize;
 use std::io;
 use std::path::PathBuf;
 
+mod recovery;
+#[allow(unused_imports)]
+pub(crate) use recovery::{
+    validate as validate_recovery, Evidence as RecoveryEvidence, OriginalIdentity,
+};
+
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 #[path = "observer_macos.rs"]
 mod macos;
