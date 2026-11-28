@@ -8,22 +8,48 @@ const source = fs.readFileSync(path.join(__dirname, '..', 'src/dashboard.rs'), '
 const script = source.match(/const LIVE_SCRIPT: &str = r#"([\s\S]*?)"#;/)[1];
 
 function harness() {
+  const node = (tag) => ({
+    tagName: tag, className: '', dataset: {}, children: [], parentElement: null,
+    textContent: '', disabled: false,
+    append(...items) { items.forEach((item) => { item.parentElement = this; this.children.push(item); }); },
+    replaceWith(item) { if (!this.parentElement) return; const index = this.parentElement.children.indexOf(this); item.parentElement = this.parentElement; this.parentElement.children[index] = item; },
+    remove() { if (this.parentElement) this.parentElement.children = this.parentElement.children.filter((item) => item !== this); },
+    matches(selector) { return selector === 'code' && this.tagName === 'code'; },
+    querySelector(selector) {
+      const dataKey = selector.startsWith('[') ? selector.slice(1, -1).replace('data-', '').replace(/-([a-z])/g, (_, letter) => letter.toUpperCase()) : '';
+      if ((selector.startsWith('.') && this.className.split(' ').includes(selector.slice(1))) ||
+          (selector.startsWith('[') && this.dataset[dataKey] !== undefined)) return this;
+      for (const child of this.children) { const found = child.querySelector(selector); if (found) return found; }
+      return null;
+    },
+    querySelectorAll(selector) {
+      const found = [];
+      if (selector === 'button' && this.tagName === 'button') found.push(this);
+      for (const child of this.children) found.push(...child.querySelectorAll(selector));
+      return found;
+    },
+  });
+  const row = node('tr');
+  const first = node('td'); const avd = node('div'); avd.className = 'avd'; const tags = node('div'); tags.className = 'tags'; tags.append(node('span'), node('span')); first.append(avd, tags);
+  const target = node('td'); target.append(node('code'));
+  const state = node('td'); const pill = node('span'); pill.className = 'pill'; state.append(pill);
+  const operation = node('td'); const controls = node('div'); controls.dataset.controls = ''; const opDisplay = node('div'); opDisplay.className = 'operation'; const status = node('div'); status.dataset.controlStatus = ''; operation.append(controls, opDisplay, status);
+  row.append(first, target, state, operation, node('td'), node('td'), node('td'));
   const timers = new Map();
   let nextTimer = 1;
   const requests = [];
   const handlers = {};
-  const rows = new Map();
-  const fleet = () => ({ ok: true, status: 200, json: async () => ({ counts: {}, fleet: null, fleet_usage: {}, instance_usage: [], collected_unix: 0, age_ms: 0, collection_ms: 0, stale: false }) });
+  const fleet = (available = false) => ({ counts: {}, fleet: { instances: [{ avd: 'A', ownership: 'managed', api: '35', lifecycle: 'stopped', operations: [{ operation: 'reset', available }] }] }, fleet_usage: {}, instance_usage: [], collected_unix: 0, age_ms: 0, collection_ms: 0, stale: false });
   const fetch = (url, options) => new Promise((resolve) => requests.push({ url, options, resolve }));
-  const button = { disabled: false, dataset: { operation: 'start', avd: 'A' }, closest: () => row };
-  const row = {
-    dataset: {},
-    querySelector: () => ({ textContent: '' }),
-    querySelectorAll: () => [button],
-  };
+  const button = node('button'); button.dataset = { operation: 'reset', avd: 'A' }; button.closest = () => row; controls.append(button);
+  row.dataset = { instanceKey: 'managed|A' };
+  const rows = { children: [row], replaceChildren(...items) { this.children = items.flatMap((item) => item.tagName === 'fragment' ? item.children : [item]); } };
+  let initialFleet = false;
   const document = {
     body: { dataset: { csrf: 'token' }, classList: { add() {}, toggle() {} } },
-    querySelector: (selector) => selector === '[data-live-error]' ? { hidden: true, textContent: '' } : null,
+    createElement: node,
+    createDocumentFragment: () => node('fragment'),
+    querySelector: (selector) => selector === '[data-live-error]' ? { hidden: true, textContent: '' } : selector === '[data-live-rows]' ? rows : null,
     querySelectorAll: (selector) => selector === 'tr[data-pending][data-operation-id]' && row.dataset.pending ? [row] : [],
     addEventListener: (name, handler) => { handlers[name] = handler; },
   };
@@ -39,7 +65,7 @@ function harness() {
   return {
     requests, timers, row, button, handlers,
     tick() { const [id, timer] = timers.entries().next().value || []; if (id) { timers.delete(id); timer.fn(); } },
-    resolveFleet() { requests.shift().resolve(fleet()); },
+    resolveFleet(available = initialFleet) { requests.shift().resolve({ ok: true, status: 200, json: async () => fleet(available) }); initialFleet = available; },
     resolve(url, response) { const index = requests.findIndex((request) => request.url === url); assert.notEqual(index, -1, `missing request ${url}`); requests.splice(index, 1)[0].resolve(response); },
   };
 }
@@ -59,9 +85,9 @@ test('polling owns one timer, coalesces refreshes, and recovers after failure', 
   await flush();
   assert.equal(h.requests.filter((request) => request.url === '/api/fleet').length, 1);
   h.resolve('/api/fleet', response(503));
-  await flush(); await flush();
+  await flush(); await flush(); await flush(); await flush();
   assert.equal(h.requests.filter((r) => r.url === '/api/fleet').length, 1);
-  h.resolveFleet();
+  h.resolveFleet(true);
   await flush(); await flush();
   for (const request of h.requests.filter((request) => request.url.startsWith('/api/operations/'))) {
     request.resolve(response(503));
@@ -72,22 +98,22 @@ test('polling owns one timer, coalesces refreshes, and recovers after failure', 
 
 test('expired result releases pending state and stale result cannot settle a newer operation', async () => {
   const h = harness();
-  h.resolveFleet();
+  h.resolveFleet(true);
+  await flush(); await flush(); await flush(); await flush();
+  h.row.dataset.pending = '1';
+  h.row.dataset.operationId = 'old';
   await flush(); await flush();
-  h.handlers.click({ target: { closest: () => h.button } });
-  h.resolve('/api/instances/A/operations', response(202, { operation_id: 'old' }));
-  await flush(); await flush();
-  h.resolveFleet();
-  await flush(); await flush();
+  h.tick();
+  h.resolveFleet(true);
+  await flush(); await flush(); await flush(); await flush(); await flush(); await flush();
   h.row.dataset.operationId = 'new';
   h.resolve('/api/operations/old', response(200, { state: 'succeeded' }));
   await flush(); await flush();
   assert.equal(h.row.dataset.pending, '1');
   assert.equal(h.row.dataset.operationId, 'new');
   h.row.dataset.operationId = 'old';
-  h.button.disabled = true;
   h.tick();
-  h.resolveFleet();
+  h.resolveFleet(false);
   await flush(); await flush();
   h.resolve('/api/operations/old', response(503));
   await flush(); await flush();
@@ -100,4 +126,8 @@ test('expired result releases pending state and stale result cannot settle a new
   assert.equal(h.row.dataset.pending, undefined);
   assert.equal(h.row.dataset.operationId, undefined);
   assert.equal(h.button.disabled, true);
+  h.tick();
+  h.resolveFleet(true);
+  await flush(); await flush();
+  assert.equal(h.button.disabled, false);
 });
