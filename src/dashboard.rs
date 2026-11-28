@@ -21,15 +21,97 @@ const PORT: u16 = 8765;
 const COLLECT_INTERVAL: Duration = Duration::from_secs(2);
 const STALE_AFTER: Duration = Duration::from_secs(10);
 const REFRESH_SECONDS: u32 = 3;
+const MAX_DASHBOARD_WORKERS: usize = 4;
+const MAX_OPERATION_HISTORY: usize = 64;
 
-fn csrf_token() -> &'static str {
-    static TOKEN: OnceLock<String> = OnceLock::new();
-    TOKEN.get_or_init(|| {
-        format!(
-            "{:x}",
-            unix_now() ^ Instant::now().elapsed().as_nanos() as u64
-        )
-    })
+fn csrf_token() -> Option<&'static str> {
+    static TOKEN: OnceLock<Option<String>> = OnceLock::new();
+    TOKEN
+        .get_or_init(|| {
+            let mut bytes = [0u8; 32];
+            getrandom::fill(&mut bytes).ok()?;
+            Some(bytes.iter().map(|byte| format!("{byte:02x}")).collect())
+        })
+        .as_deref()
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum OperationState {
+    Accepted,
+    Running,
+    Succeeded,
+    Failed,
+}
+
+#[derive(Clone, Debug)]
+struct OperationResult {
+    avd: String,
+    state: OperationState,
+    error: Option<String>,
+}
+
+#[derive(Default)]
+struct OperationManager {
+    active: BTreeMap<String, String>,
+    results: BTreeMap<String, OperationResult>,
+    workers: usize,
+    next_id: u64,
+}
+
+impl OperationManager {
+    fn admit(&mut self, avd: String) -> Result<String, &'static str> {
+        if self.active.contains_key(&avd) {
+            return Err("operation already in progress");
+        }
+        if self.workers >= MAX_DASHBOARD_WORKERS {
+            return Err("dashboard operation capacity reached");
+        }
+        let id = format!("{}-{}", unix_now(), self.next_id);
+        self.next_id = self.next_id.wrapping_add(1);
+        self.active.insert(avd.clone(), id.clone());
+        self.results.insert(
+            id.clone(),
+            OperationResult {
+                avd,
+                state: OperationState::Accepted,
+                error: None,
+            },
+        );
+        self.workers += 1;
+        self.trim();
+        Ok(id)
+    }
+
+    fn update(&mut self, id: &str, state: OperationState, error: Option<String>) {
+        if let Some(result) = self.results.get_mut(id) {
+            result.state = state;
+            result.error = error;
+        }
+    }
+
+    fn finish(&mut self, id: &str, state: OperationState, error: Option<String>) {
+        if let Some(result) = self.results.get_mut(id) {
+            self.active.remove(&result.avd);
+            result.state = state;
+            result.error = error;
+            self.workers = self.workers.saturating_sub(1);
+        }
+    }
+
+    fn trim(&mut self) {
+        while self.results.len() > MAX_OPERATION_HISTORY {
+            if let Some(id) = self
+                .results
+                .keys()
+                .find(|id| !self.active.values().any(|active| active == *id))
+                .cloned()
+            {
+                self.results.remove(&id);
+            } else {
+                break;
+            }
+        }
+    }
 }
 
 fn decode_path_segment(value: &str) -> Option<String> {
@@ -68,11 +150,13 @@ pub(crate) struct Snapshot {
 }
 
 type Shared = Arc<Mutex<Option<Arc<Snapshot>>>>;
+type Operations = Arc<Mutex<OperationManager>>;
 type ProcessListing = (u32, Vec<String>, Option<String>);
 
 pub(crate) fn run() -> io::Result<()> {
     let listener = listener(PORT)?;
     let shared: Shared = Arc::default();
+    let operations: Operations = Arc::default();
     let collector = Arc::clone(&shared);
     thread::Builder::new()
         .name("dashboard-collector".into())
@@ -96,6 +180,7 @@ pub(crate) fn run() -> io::Result<()> {
             stream,
             snapshot.as_deref(),
             &crate::commands::devices::inventory,
+            &operations,
         );
     }
     Ok(())
@@ -552,7 +637,7 @@ h1{font-size:1.5rem;letter-spacing:-.02em;margin:0}.brand{font:600 .72rem var(--
 fn page(title_suffix: &str, body: &str) -> String {
     format!(
         "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width, initial-scale=1\"><meta name=\"color-scheme\" content=\"light dark\"><title>EmuTrim Fleet{title_suffix}</title><link rel=\"stylesheet\" href=\"/dashboard.css\"></head><body data-csrf=\"{}\"><main>{body}</main><script src=\"/dashboard.js\" defer></script></body></html>",
-        esc(csrf_token())
+        esc(csrf_token().unwrap_or(""))
     )
 }
 
@@ -610,13 +695,14 @@ const LIVE_SCRIPT: &str = r#"
     else { if (parts.serial.matches('code')) { const replacement = parts.serial.parentElement; text(replacement, '—'); parts.serial = replacement; } else text(parts.serial, '—'); }
     text(parts.state, instance.lifecycle);
     const status = row.querySelector('[data-control-status]');
-    if (!instance.active_operation && row.dataset.pending) {
-      delete row.dataset.pending;
-      const last = instance.last_operation;
-      status.textContent = last ? `${last.operation} ${last.result}` : 'operation finished';
+    if (!instance.active_operation && row.dataset.pending && !row.dataset.operationId) {
+      status.textContent = 'operation result unavailable';
     }
     const controls = row.querySelector('[data-controls]');
-    if (controls) {
+    if (!own) {
+      controls?.remove();
+      row.querySelector('[data-control-status]')?.remove();
+    } else if (controls) {
       if (!controls.children.length) {
         (instance.operations || []).filter((availability) => ['start', 'stop', 'restart', 'reset'].includes(availability.operation)).forEach((availability) => {
           const button = child('button', `control control-${availability.operation}`);
@@ -672,15 +758,37 @@ const LIVE_SCRIPT: &str = r#"
     if (error) { error.hidden = !data.stale; error.textContent = data.stale ? 'The latest collection is stale; values may no longer be current.' : ''; }
     document.body.classList.toggle('stale', Boolean(data.stale));
   };
-  const refresh = () => fetch('/api/fleet', { cache: 'no-store' })
+  let refreshInFlight = false;
+  let refreshQueued = false;
+  let refreshSequence = 0;
+  const settlePending = () => Promise.all([...document.querySelectorAll('tr[data-pending][data-operation-id]')].map((row) =>
+    fetch(`/api/operations/${encodeURIComponent(row.dataset.operationId)}`, {cache: 'no-store'})
+      .then((response) => response.ok ? response.json() : null)
+      .then((result) => {
+        if (!result || !['succeeded', 'failed'].includes(result.state)) return;
+        delete row.dataset.pending;
+        delete row.dataset.operationId;
+        const status = row.querySelector('[data-control-status]');
+        if (status) status.textContent = result.state === 'succeeded' ? 'operation succeeded' : (result.error || 'operation failed');
+      }).catch(() => {})));
+  const refresh = () => {
+    if (refreshInFlight) { refreshQueued = true; return; }
+    refreshInFlight = true;
+    const sequence = ++refreshSequence;
+    fetch('/api/fleet', { cache: 'no-store' })
     .then((response) => response.ok ? response.json() : Promise.reject(new Error('collection unavailable')))
-    .then(update)
+    .then((data) => { if (sequence === refreshSequence) update(data); return settlePending(); })
     .catch(() => {
       const error = document.querySelector('[data-live-error]');
       if (error) { error.hidden = false; error.textContent = 'Live update failed; showing the last collected values.'; }
       document.body.classList.add('stale');
     })
-    .finally(() => window.setTimeout(refresh, interval));
+    .finally(() => {
+      refreshInFlight = false;
+      if (refreshQueued) { refreshQueued = false; refresh(); }
+      else window.setTimeout(refresh, interval);
+    });
+  };
   refresh();
   document.addEventListener('click', (event) => {
     const button = event.target.closest('[data-operation]');
@@ -699,8 +807,9 @@ const LIVE_SCRIPT: &str = r#"
     }).then(async (response) => {
       const data = await response.json();
       if (!response.ok) throw new Error(data.error || 'operation rejected');
+      row.dataset.operationId = data.operation_id;
       status.textContent = `${operation} started; progress is shown in the row.`;
-      window.setTimeout(refresh, 150);
+      refresh();
     }).catch((error) => { delete row.dataset.pending; status.textContent = error.message; refresh(); });
   });
 })();
@@ -832,8 +941,10 @@ fn respond(
     mut stream: TcpStream,
     snapshot: Option<&Snapshot>,
     inventory: &dyn Fn() -> crate::commands::devices::Inventory,
+    operations: &Operations,
 ) -> io::Result<()> {
     stream.set_read_timeout(Some(Duration::from_secs(2)))?;
+    stream.set_write_timeout(Some(Duration::from_secs(2)))?;
     let mut request = Vec::with_capacity(128);
     let mut byte = [0u8; 1];
     let mut complete = false;
@@ -848,29 +959,82 @@ fn respond(
         }
     }
     let header_text = std::str::from_utf8(&request).unwrap_or("");
-    let content_length = header_text
+    let mut content_lengths = Vec::new();
+    let mut malformed_content_length = false;
+    let mut transfer_encoding = false;
+    let mut content_type = None;
+    for header in header_text.lines().skip(1) {
+        if let Some((name, value)) = header.split_once(':') {
+            if name.eq_ignore_ascii_case("content-length") {
+                match value.trim().parse::<usize>() {
+                    Ok(length) => content_lengths.push(length),
+                    Err(_) => malformed_content_length = true,
+                }
+            } else if name.eq_ignore_ascii_case("transfer-encoding") {
+                transfer_encoding = true;
+            } else if name.eq_ignore_ascii_case("content-type") {
+                content_type = Some(value.trim());
+            }
+        }
+    }
+    let framing_error = content_lengths.len() > 1
+        && content_lengths.windows(2).any(|pair| pair[0] != pair[1])
+        || transfer_encoding
+        || malformed_content_length;
+    let content_length = content_lengths.first().copied().unwrap_or(0);
+    let body_too_large = content_length > 16 * 1024;
+    let request_line = header_text.lines().next().unwrap_or("");
+    let mut request_parts = request_line.split_whitespace();
+    let request_method = request_parts.next().unwrap_or("");
+    let request_path = request_parts.next().unwrap_or("");
+    let request_host = header_text
         .lines()
+        .skip(1)
         .find_map(|line| {
             let (name, value) = line.split_once(':')?;
-            name.eq_ignore_ascii_case("content-length")
-                .then(|| value.trim().parse::<usize>().ok())
-                .flatten()
+            name.eq_ignore_ascii_case("host").then(|| value.trim())
         })
-        .unwrap_or(0);
+        .unwrap_or("");
+    let request_origin = header_text.lines().skip(1).find_map(|line| {
+        let (name, value) = line.split_once(':')?;
+        name.eq_ignore_ascii_case("origin").then(|| value.trim())
+    });
+    let request_csrf = header_text.lines().skip(1).find_map(|line| {
+        let (name, value) = line.split_once(':')?;
+        name.eq_ignore_ascii_case("x-csrf-token")
+            .then(|| value.trim())
+    });
+    let request_mutation =
+        request_path.starts_with("/api/instances/") && request_path.ends_with("/operations");
+    let body_authorized = matches!(
+        request_host,
+        "127.0.0.1" | "127.0.0.1:8765" | "localhost" | "localhost:8765"
+    ) && (request_method == "GET"
+        || !request_mutation
+        || ((request_origin == Some("http://127.0.0.1:8765")
+            || request_origin == Some("http://localhost:8765"))
+            && request_csrf == csrf_token()));
     let header_end = request
         .windows(4)
         .position(|window| window == b"\r\n\r\n")
         .map(|index| index + 4)
         .unwrap_or(request.len());
-    let mut body = request[header_end..].to_vec();
-    while body.len() < content_length && body.len() < 16 * 1024 {
-        let mut chunk = vec![0; content_length - body.len()];
+    let header_valid = !framing_error && !body_too_large && body_authorized;
+    let mut body = if header_valid {
+        request[header_end..].to_vec()
+    } else {
+        Vec::new()
+    };
+    while header_valid && body.len() < content_length && body.len() < 16 * 1024 {
+        let remaining = (content_length - body.len()).min(16 * 1024 - body.len());
+        let mut chunk = vec![0; remaining];
         let read = stream.read(&mut chunk)?;
         if read == 0 {
             break;
         }
         body.extend_from_slice(&chunk[..read]);
     }
+    let body_truncated = header_valid && body.len() < content_length;
     let text = header_text;
     let line = text.lines().next().unwrap_or("");
     let host = text
@@ -895,21 +1059,84 @@ fn respond(
         name.eq_ignore_ascii_case("x-csrf-token")
             .then(|| value.trim())
     });
+    let valid_host = matches!(
+        host,
+        "127.0.0.1" | "127.0.0.1:8765" | "localhost" | "localhost:8765"
+    );
+    let mutation_path = path.starts_with("/api/instances/") && path.ends_with("/operations");
+    let secure_headers = valid_host
+        && (method == "GET"
+            || !mutation_path
+            || ((origin == Some("http://127.0.0.1:8765")
+                || origin == Some("http://localhost:8765"))
+                && csrf == csrf_token()));
     let (status, content_type, body) = if !complete || !matches!(version, "HTTP/1.0" | "HTTP/1.1") {
         ("400 Bad Request", plain, "Bad request".to_owned())
+    } else if framing_error {
+        (
+            "400 Bad Request",
+            plain,
+            "Invalid request framing".to_owned(),
+        )
+    } else if body_too_large {
+        (
+            "413 Payload Too Large",
+            plain,
+            "Request body too large".to_owned(),
+        )
+    } else if body_truncated {
+        (
+            "400 Bad Request",
+            plain,
+            "Truncated request body".to_owned(),
+        )
     } else if method != "GET" && method != "POST" {
         (
             "405 Method Not Allowed",
             plain,
             "Method not allowed".to_owned(),
         )
-    } else if !matches!(
-        host,
-        "127.0.0.1" | "127.0.0.1:8765" | "localhost" | "localhost:8765"
-    ) {
+    } else if !secure_headers {
         ("403 Forbidden", plain, "Forbidden".to_owned())
     } else {
         match (method, path) {
+            ("GET", operation_path) if operation_path.starts_with("/api/operations/") => {
+                let id = operation_path
+                    .strip_prefix("/api/operations/")
+                    .unwrap_or("");
+                let result = operations
+                    .lock()
+                    .unwrap_or_else(|poison| poison.into_inner())
+                    .results
+                    .get(id)
+                    .cloned();
+                match result {
+                    Some(result) => {
+                        let state = match result.state {
+                            OperationState::Accepted => "accepted",
+                            OperationState::Running => "running",
+                            OperationState::Succeeded => "succeeded",
+                            OperationState::Failed => "failed",
+                        };
+                        (
+                            "200 OK",
+                            "application/json",
+                            format!(
+                                "{{\"operation_id\":{},\"avd\":{},\"state\":{},\"error\":{}}}",
+                                serde_json::to_string(id).unwrap(),
+                                serde_json::to_string(&result.avd).unwrap(),
+                                serde_json::to_string(state).unwrap(),
+                                serde_json::to_string(&result.error).unwrap()
+                            ),
+                        )
+                    }
+                    None => (
+                        "404 Not Found",
+                        "application/json",
+                        "{\"error\":\"unknown operation\"}".into(),
+                    ),
+                }
+            }
             ("GET", "/") => (
                 "200 OK",
                 "text/html; charset=utf-8",
@@ -942,11 +1169,7 @@ fn respond(
                 if operation_path.starts_with("/api/instances/")
                     && operation_path.ends_with("/operations") =>
             {
-                if !matches!(
-                    origin,
-                    Some("http://127.0.0.1:8765" | "http://localhost:8765")
-                ) || csrf != Some(csrf_token())
-                {
+                if !secure_headers || content_type != Some("application/json") {
                     (
                         "403 Forbidden",
                         "application/json",
@@ -1016,44 +1239,101 @@ fn respond(
                                 ),
                             ),
                             Ok(()) => {
-                                thread::spawn(move || match operation.as_str() {
-                                    "start" => {
-                                        let _ = control::start(
-                                            &crate::StartArgs {
-                                                name,
-                                                headless: true,
-                                                ..Default::default()
-                                            },
-                                            &crate::lifecycle::print_progress,
-                                        );
+                                let admission = operations
+                                    .lock()
+                                    .unwrap_or_else(|poison| poison.into_inner())
+                                    .admit(name.clone());
+                                match admission {
+                                    Err(error) => return_json("409 Conflict", error),
+                                    Ok(id) => {
+                                        let manager = Arc::clone(operations);
+                                        let worker_name = name.clone();
+                                        let worker_operation = operation.clone();
+                                        let worker_id = id.clone();
+                                        let spawned = thread::Builder::new()
+                                            .name("dashboard-operation".into())
+                                            .spawn(move || {
+                                                manager
+                                                    .lock()
+                                                    .unwrap_or_else(|poison| poison.into_inner())
+                                                    .update(
+                                                        &worker_id,
+                                                        OperationState::Running,
+                                                        None,
+                                                    );
+                                                let outcome = std::panic::catch_unwind(
+                                                    std::panic::AssertUnwindSafe(|| {
+                                                        match worker_operation.as_str() {
+                                                            "start" => control::start(
+                                                                &crate::StartArgs {
+                                                                    name: worker_name.clone(),
+                                                                    headless: true,
+                                                                    ..Default::default()
+                                                                },
+                                                                &crate::lifecycle::print_progress,
+                                                            )
+                                                            .map(|_| ()),
+                                                            "stop" => control::stop(&worker_name)
+                                                                .map(|_| ()),
+                                                            "restart" => control::restart(
+                                                                &crate::StartArgs {
+                                                                    name: worker_name.clone(),
+                                                                    headless: true,
+                                                                    ..Default::default()
+                                                                },
+                                                                &crate::lifecycle::print_progress,
+                                                            )
+                                                            .map(|_| ()),
+                                                            "reset" => control::reset(
+                                                                &worker_name,
+                                                                None,
+                                                                &crate::lifecycle::print_progress,
+                                                            ),
+                                                            _ => unreachable!(),
+                                                        }
+                                                    }),
+                                                );
+                                                let result = match outcome {
+                                                    Ok(Ok(())) => (OperationState::Succeeded, None),
+                                                    Ok(Err(error)) => (
+                                                        OperationState::Failed,
+                                                        Some(safe_error(&error.message)),
+                                                    ),
+                                                    Err(_) => (
+                                                        OperationState::Failed,
+                                                        Some("operation worker panicked".into()),
+                                                    ),
+                                                };
+                                                manager
+                                                    .lock()
+                                                    .unwrap_or_else(|poison| poison.into_inner())
+                                                    .finish(&worker_id, result.0, result.1);
+                                            });
+                                        if let Err(error) = spawned {
+                                            operations
+                                                .lock()
+                                                .unwrap_or_else(|poison| poison.into_inner())
+                                                .finish(
+                                                    &id,
+                                                    OperationState::Failed,
+                                                    Some(error.to_string()),
+                                                );
+                                            return_json(
+                                                "503 Service Unavailable",
+                                                "operation worker unavailable",
+                                            )
+                                        } else {
+                                            (
+                                                "202 Accepted",
+                                                "application/json",
+                                                format!(
+                                                    "{{\"accepted\":true,\"operation_id\":{}}}",
+                                                    serde_json::to_string(&id).unwrap()
+                                                ),
+                                            )
+                                        }
                                     }
-                                    "stop" => {
-                                        let _ = control::stop(&name);
-                                    }
-                                    "restart" => {
-                                        let _ = control::restart(
-                                            &crate::StartArgs {
-                                                name,
-                                                headless: true,
-                                                ..Default::default()
-                                            },
-                                            &crate::lifecycle::print_progress,
-                                        );
-                                    }
-                                    "reset" => {
-                                        let _ = control::reset(
-                                            &name,
-                                            None,
-                                            &crate::lifecycle::print_progress,
-                                        );
-                                    }
-                                    _ => unreachable!(),
-                                });
-                                (
-                                    "202 Accepted",
-                                    "application/json",
-                                    "{\"accepted\":true}".into(),
-                                )
+                                }
                             }
                         }
                     }
@@ -1068,6 +1348,30 @@ fn respond(
         }
     };
     write!(stream, "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nContent-Security-Policy: default-src 'none'; style-src 'self'; script-src 'self'; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'\r\n\r\n{body}", body.len())
+}
+
+fn return_json(status: &str, error: &str) -> (&'static str, &'static str, String) {
+    let status = match status {
+        "409 Conflict" => "409 Conflict",
+        "503 Service Unavailable" => "503 Service Unavailable",
+        _ => "500 Internal Server Error",
+    };
+    (
+        status,
+        "application/json",
+        format!(
+            "{{\"error\":{}}}",
+            serde_json::to_string(error).unwrap_or_else(|_| "\"operation rejected\"".into())
+        ),
+    )
+}
+
+fn safe_error(error: &str) -> String {
+    if error.len() > 256 || error.contains('/') || error.contains('\\') {
+        "operation failed".into()
+    } else {
+        error.to_owned()
+    }
 }
 
 #[cfg(test)]

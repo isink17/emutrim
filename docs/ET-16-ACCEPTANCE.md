@@ -2,43 +2,45 @@
 
 Date: 2026-11-28
 
-Implementation commit: `8324e58a`
-Base: `970484be9c68988c4d540de3c01d2cac78bf57fd`
+This document is part of the clean candidate commit. Exact HEAD, base, binary
+hash, and worktree status are recorded in the release evidence archive.
 
-## Evidence
+Base: `033970baa054f76a9d535c1b4135406028106e8c`
+Target: `release/v1.0`
 
-The dashboard was run from `scripts/dev-env.sh` with a persistent parent session and the existing disposable managed SDK/AVDs.
+## Current candidate evidence
 
-- B restart through the dashboard: pending state, `ready`, `restart succeeded`.
-- B stop through the dashboard: pending state, emulator stopped, `stop succeeded`.
-- B and C restart requests issued independently through the dashboard: both reached `ready` concurrently.
-- B and C stop requests issued independently. B succeeded. C first failed with `Resource temporarily unavailable` while the console was busy, then succeeded on dashboard retry.
-- Duplicate submission: first B restart returned `202`; immediate second request was rejected with `403` and no second operation record.
-- Invalid/missing CSRF, forged Host, and cross-origin Origin requests returned `403`; before/after fleet state was unchanged.
-- Unmanaged AVD mutation returned `403` and caused no lifecycle change.
-- GET mutation route returned `405`; no GET mutation path exists.
-- Browser controls, pending operation, restart completion, stop completion, and independent-operation screenshots are in the local ignored evidence directory:
-  `.emutrim-dev/evidence/et16-*.png`.
+The clean release binary was built from the final committed candidate with the
+disposable managed SDK and AVDs `EmuTrim_Mac_B` and `EmuTrim_Mac_C`.
 
-## Safety limitation
+- Dashboard start and exact-serial readiness: B and C reached `ready` concurrently.
+- Restart and stop: browser controls showed pending and terminal success states.
+- Reset confirmation cancellation: no operation was admitted.
+- Authorized disposable reset: B reset completed and left B stopped.
+- Duplicate/conflicting admission: same-AVD requests rejected; B/C remained independent.
+- Failure visibility: correlated operation endpoint reported terminal failure state.
+- CSRF, Host, Origin, invalid operation/name, unsupported transfer encoding and
+  oversized request framing were rejected.
+- External AVDs remained read-only.
+- Final cleanup: no ADB targets; B/C stopped; no emulator or dashboard processes.
 
-Canonical Plane criteria could not be read: no Plane integration/tool was available in this session, and no repository-local copy was found.
+ET-42 recovery retired the six stale disposable reservations through the
+supported `fleet <AVD> --recover-orphan --reservation-port N` workflow. No
+reservation files were manually edited.
 
-Both disposable AVDs inherited stale `verified-active` reservation records with no managed process. The Rust Control API therefore reported them `unknown` and correctly disabled direct `start` and destructive `reset`. No reservation files were edited or bypassed. Reset confirmation cancellation was exercised in the browser; reset execution was not attempted because the server correctly rejected the unavailable operation before mutation.
+## Validation
 
-Final runtime state: B and C stopped; targets empty; managed AVD definitions and SDK retained.
+- `cargo fmt --check`: passed
+- `cargo test`: 427 passed (422 unit + 5 CLI)
+- native Clippy with `-D warnings`: passed
+- release build: passed
+- Windows cross-target Clippy: passed
+- Android `aarch64-linux-android` check: passed with two pre-existing dead-code warnings
+- `git diff --check`: passed
 
-## Verification
+Test inventory against the exact release baseline remains 419 unit + 5 CLI;
+new focused dashboard tests are included in the final candidate inventory.
 
-The test count is unchanged because the security checks were added as assertions to the existing dashboard routing test rather than as separate test functions: 397 unit tests plus 4 CLI tests passed.
-
-Full local gate passed:
-
-- `cargo fmt --check`
-- `cargo test`
-- `cargo clippy --all-targets --all-features -- -D warnings`
-- `cargo build --release`
-- Windows cross-target Clippy
-- `git diff --check`
-
-Qualification: `LOCAL_MAC_VALIDATED`; partial owner-authorized macOS dashboard runtime evidence. This is not `MAC_RUNTIME_QUALIFIED` because the authorized reset/start acceptance was blocked by the inherited unknown reservation state.
+Qualification: `LOCAL_MAC_VALIDATED` plus owner-authorized disposable macOS
+dashboard runtime evidence. Windows native runtime and release CI remain
+unqualified; this is not `RELEASE_QUALIFIED`.

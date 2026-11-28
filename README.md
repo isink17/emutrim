@@ -103,7 +103,7 @@ emutrim devices --json
 emutrim dashboard
 ```
 
-`devices` reports connected ADB targets, installed AVDs, and available test-lab evidence inventory. It does not start ADB. `dashboard` serves a read-only fleet dashboard at `http://127.0.0.1:8765` on localhost: managed and external AVDs with lifecycle state, operations, concurrency, and host CPU and resident memory per managed instance (`/api/fleet` returns the same as JSON). `/inventory` lists connected targets, reservation/quarantine inventory, and Test Lab inventory. It does not control emulator lifecycle.
+`devices` reports connected ADB targets, installed AVDs, and available test-lab evidence inventory. It does not start ADB. `dashboard` serves a local fleet dashboard at `http://127.0.0.1:8765`: it shows managed and external AVDs with lifecycle state, operations, concurrency, and host CPU and resident memory per managed instance (`/api/fleet` returns the same as JSON), and exposes authenticated controls for managed lifecycle operations. `/inventory` lists connected targets, reservation/quarantine inventory, and Test Lab inventory. External AVDs remain read-only.
 
 ## Reversible test profile
 
