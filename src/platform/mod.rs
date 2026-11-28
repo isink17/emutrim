@@ -18,7 +18,10 @@ pub use windows::*;
 
 #[cfg(windows)]
 pub(crate) fn diagnostic_process_alive(pid: u32, identity: &str) -> io::Result<Option<bool>> {
-    windows::diagnostic_process_alive(pid, identity)
+    match windows::diagnostic_process_alive(pid, identity)? {
+        Some(alive) => Ok(Some(alive)),
+        None => windows::diagnostic_process_id_alive(pid),
+    }
 }
 
 #[cfg(target_os = "macos")]
@@ -31,9 +34,23 @@ pub(crate) fn diagnostic_process_alive(pid: u32, identity: &str) -> io::Result<O
     }
 }
 
+#[cfg(target_os = "macos")]
+pub(crate) fn diagnostic_process_id_alive(pid: u32) -> io::Result<Option<bool>> {
+    match macos::ProcessWatch::open(pid).and_then(|watch| watch.is_alive()) {
+        Ok(alive) => Ok(Some(alive)),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(Some(false)),
+        Err(_) => Ok(None),
+    }
+}
+
 #[cfg(not(any(windows, target_os = "macos")))]
 pub(crate) fn diagnostic_process_alive(_pid: u32, _identity: &str) -> io::Result<Option<bool>> {
     unsupported::diagnostic_process_alive(_pid, _identity)
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
+pub(crate) fn diagnostic_process_id_alive(pid: u32) -> io::Result<Option<bool>> {
+    unsupported::diagnostic_process_id_alive(pid)
 }
 
 #[cfg(not(any(windows, target_os = "macos")))]

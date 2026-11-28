@@ -1572,6 +1572,13 @@ pub(crate) fn diagnostic_process_alive(pid: u32, identity: &str) -> io::Result<O
     process_wait_result(unsafe { WaitForSingleObject(process.0, 0) }).map(Some)
 }
 
+pub(crate) fn diagnostic_process_id_alive(pid: u32) -> io::Result<Option<bool>> {
+    let Some(process) = open_process(pid, SYNCHRONIZE)? else {
+        return Ok(Some(false));
+    };
+    process_wait_result(unsafe { WaitForSingleObject(process.0, 0) }).map(Some)
+}
+
 fn open_diagnostic_output(path: &std::path::Path) -> io::Result<File> {
     use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
     const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;

@@ -40,6 +40,28 @@ pub(crate) fn diagnostic_process_alive(pid: u32, identity: &str) -> io::Result<O
     }
 }
 
+pub(crate) fn diagnostic_process_id_alive(pid: u32) -> io::Result<Option<bool>> {
+    #[cfg(unix)]
+    {
+        unsafe extern "C" {
+            fn kill(pid: i32, signal: i32) -> i32;
+        }
+        let result = unsafe { kill(pid as i32, 0) };
+        if result == 0 {
+            return Ok(Some(true));
+        }
+        return match io::Error::last_os_error().raw_os_error() {
+            Some(3) => Ok(Some(false)),
+            _ => Ok(None),
+        };
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = pid;
+        Ok(None)
+    }
+}
+
 pub fn tcp_listener_image(_port: u16) -> io::Result<Option<(u32, PathBuf)>> {
     Ok(None)
 }

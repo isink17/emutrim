@@ -570,6 +570,15 @@ fn retain_with_limits(
             (Some(pid), Some(identity)) => crate::platform::diagnostic_process_alive(pid, identity)
                 .ok()
                 .flatten()
+                .or_else(|| {
+                    crate::platform::diagnostic_process_id_alive(pid)
+                        .ok()
+                        .flatten()
+                })
+                .unwrap_or(true),
+            (Some(pid), None) => crate::platform::diagnostic_process_id_alive(pid)
+                .ok()
+                .flatten()
                 .unwrap_or(true),
             (None, _) if metadata.lifecycle_result == "failed" => false,
             _ => true,
@@ -808,6 +817,14 @@ mod tests {
     }
 
     #[test]
+    fn diagnostic_text_redacts_keys_and_credentials() {
+        let clean = sanitize_text("ssh-rsa AAAAB3NzaC1yc2EAAA secret@example\npassword=hunter2\n");
+        assert!(!clean.contains("AAAAB3NzaC1yc2EAAA"));
+        assert!(!clean.contains("hunter2"));
+        assert!(clean.contains("<REDACTED_KEY_LINE>"));
+    }
+
+    #[test]
     fn symlink_attempt_is_never_followed_or_deleted() {
         #[cfg(unix)]
         {
@@ -885,6 +902,27 @@ mod tests {
             fs::read_to_string(avd.join("keep-me/unrelated")).unwrap(),
             "preserve"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn retention_prunes_exited_attempts_without_start_identity() {
+        let temp = crate::test_support::temp_root("diagnostics-pid-only-retention");
+        let attempt = Attempt::begin(&layout(&temp), "B").unwrap();
+        let mut child = Command::new("sh").args(["-c", "exit 23"]).spawn().unwrap();
+        attempt.process(child.id(), None);
+        assert_eq!(child.wait().unwrap().code(), Some(23));
+        attempt.child_exit(ChildExitStatus::Code(23));
+        assert_eq!(
+            attempt
+                .finish::<()>(Err(io::Error::other("synthetic failure")))
+                .unwrap_err()
+                .to_string(),
+            "synthetic failure"
+        );
+        let dir = attempt.path().to_path_buf();
+        retain_with_limits(dir.parent().unwrap(), "B", 0, 0).unwrap();
+        assert!(!dir.exists());
     }
 
     fn test_metadata(avd: &str, started: u128, result: &str) -> Metadata {
