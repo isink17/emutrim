@@ -31,7 +31,7 @@ reservation files were manually edited.
 ## Validation
 
 - `cargo fmt --check`: passed
-- `cargo test`: 427 passed (422 unit + 5 CLI)
+- `cargo test`: 428 passed (423 unit + 5 CLI)
 - native Clippy with `-D warnings`: passed
 - release build: passed
 - Windows cross-target Clippy: passed
