@@ -13,7 +13,7 @@ use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, Read, Write};
 use std::net::{Ipv4Addr, TcpListener, TcpStream};
-use std::sync::{Arc, Mutex};
+use std::sync::{mpsc, Arc, Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -21,6 +21,126 @@ const PORT: u16 = 8765;
 const COLLECT_INTERVAL: Duration = Duration::from_secs(2);
 const STALE_AFTER: Duration = Duration::from_secs(10);
 const REFRESH_SECONDS: u32 = 3;
+const MAX_DASHBOARD_WORKERS: usize = 4;
+const MAX_OPERATION_HISTORY: usize = 64;
+
+fn csrf_token() -> Option<&'static str> {
+    static TOKEN: OnceLock<Option<String>> = OnceLock::new();
+    TOKEN
+        .get_or_init(|| {
+            let mut bytes = [0u8; 32];
+            getrandom::fill(&mut bytes).ok()?;
+            Some(bytes.iter().map(|byte| format!("{byte:02x}")).collect())
+        })
+        .as_deref()
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum OperationState {
+    Accepted,
+    Running,
+    Succeeded,
+    Failed,
+}
+
+#[derive(Clone, Debug)]
+struct OperationResult {
+    avd: String,
+    state: OperationState,
+    error: Option<String>,
+    order: u64,
+}
+
+#[derive(Default)]
+struct OperationManager {
+    active: BTreeMap<String, String>,
+    results: BTreeMap<String, OperationResult>,
+    workers: usize,
+    next_id: u64,
+}
+
+impl OperationManager {
+    fn admit(&mut self, avd: String) -> Result<String, &'static str> {
+        if self.active.contains_key(&avd) {
+            return Err("operation already in progress");
+        }
+        if self.workers >= MAX_DASHBOARD_WORKERS {
+            return Err("dashboard operation capacity reached");
+        }
+        let id = format!("{}-{}", unix_now(), self.next_id);
+        self.next_id = self.next_id.wrapping_add(1);
+        self.active.insert(avd.clone(), id.clone());
+        self.results.insert(
+            id.clone(),
+            OperationResult {
+                avd,
+                state: OperationState::Accepted,
+                error: None,
+                order: self.next_id,
+            },
+        );
+        self.workers += 1;
+        self.trim();
+        Ok(id)
+    }
+
+    fn update(&mut self, id: &str, state: OperationState, error: Option<String>) {
+        if let Some(result) = self.results.get_mut(id) {
+            result.state = state;
+            result.error = error;
+        }
+    }
+
+    fn finish(&mut self, id: &str, state: OperationState, error: Option<String>) {
+        if let Some(result) = self.results.get_mut(id) {
+            self.active.remove(&result.avd);
+            result.state = state;
+            result.error = error;
+            self.workers = self.workers.saturating_sub(1);
+        }
+    }
+
+    fn trim(&mut self) {
+        while self.results.len() > MAX_OPERATION_HISTORY {
+            if let Some(id) = self
+                .results
+                .iter()
+                .filter(|(id, _)| !self.active.values().any(|active| active == *id))
+                .min_by_key(|(_, result)| result.order)
+                .map(|(id, _)| id.clone())
+            {
+                self.results.remove(&id);
+            } else {
+                break;
+            }
+        }
+    }
+}
+
+fn decode_path_segment(value: &str) -> Option<String> {
+    let mut bytes = Vec::with_capacity(value.len());
+    let raw = value.as_bytes();
+    let mut index = 0;
+    while index < raw.len() {
+        if raw[index] == b'%' {
+            if index + 2 >= raw.len() {
+                return None;
+            }
+            let hex = |byte: u8| match byte {
+                b'0'..=b'9' => Some(byte - b'0'),
+                b'a'..=b'f' => Some(byte - b'a' + 10),
+                b'A'..=b'F' => Some(byte - b'A' + 10),
+                _ => None,
+            };
+            bytes.push(hex(raw[index + 1])? * 16 + hex(raw[index + 2])?);
+            index += 3;
+        } else {
+            bytes.push(raw[index]);
+            index += 1;
+        }
+    }
+    String::from_utf8(bytes).ok()
+}
 
 pub(crate) struct Snapshot {
     pub collected_at: Instant,
@@ -33,11 +153,85 @@ pub(crate) struct Snapshot {
 }
 
 type Shared = Arc<Mutex<Option<Arc<Snapshot>>>>;
+type Operations = Arc<Mutex<OperationManager>>;
+type JobSender = mpsc::SyncSender<OperationJob>;
+
+struct OperationJob {
+    id: String,
+    avd: String,
+    operation: String,
+    manager: Operations,
+}
+
+fn execute_operation(job: OperationJob) {
+    job.manager
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner())
+        .update(&job.id, OperationState::Running, None);
+    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        match job.operation.as_str() {
+            "start" => control::start(
+                &crate::StartArgs {
+                    name: job.avd.clone(),
+                    headless: true,
+                    ..Default::default()
+                },
+                &crate::lifecycle::print_progress,
+            )
+            .map(|_| ()),
+            "stop" => control::stop(&job.avd).map(|_| ()),
+            "restart" => control::restart(
+                &crate::StartArgs {
+                    name: job.avd.clone(),
+                    headless: true,
+                    ..Default::default()
+                },
+                &crate::lifecycle::print_progress,
+            )
+            .map(|_| ()),
+            "reset" => control::reset(&job.avd, None, &crate::lifecycle::print_progress),
+            _ => unreachable!(),
+        }
+    }));
+    let result = match outcome {
+        Ok(Ok(())) => (OperationState::Succeeded, None),
+        Ok(Err(error)) => (OperationState::Failed, Some(safe_error(&error.message))),
+        Err(_) => (
+            OperationState::Failed,
+            Some("operation worker panicked".into()),
+        ),
+    };
+    job.manager
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner())
+        .finish(&job.id, result.0, result.1);
+}
 type ProcessListing = (u32, Vec<String>, Option<String>);
 
 pub(crate) fn run() -> io::Result<()> {
+    if csrf_token().is_none() {
+        return Err(io::Error::other("secure dashboard token unavailable"));
+    }
     let listener = listener(PORT)?;
     let shared: Shared = Arc::default();
+    let operations: Operations = Arc::default();
+    let (job_sender, job_receiver) = mpsc::sync_channel(MAX_DASHBOARD_WORKERS);
+    let job_receiver = Arc::new(Mutex::new(job_receiver));
+    for index in 0..MAX_DASHBOARD_WORKERS {
+        let receiver = Arc::clone(&job_receiver);
+        thread::Builder::new()
+            .name(format!("dashboard-operation-{index}"))
+            .spawn(move || loop {
+                let job = receiver
+                    .lock()
+                    .unwrap_or_else(|poison| poison.into_inner())
+                    .recv();
+                match job {
+                    Ok(job) => execute_operation(job),
+                    Err(_) => break,
+                }
+            })?;
+    }
     let collector = Arc::clone(&shared);
     thread::Builder::new()
         .name("dashboard-collector".into())
@@ -61,6 +255,8 @@ pub(crate) fn run() -> io::Result<()> {
             stream,
             snapshot.as_deref(),
             &crate::commands::devices::inventory,
+            &operations,
+            &job_sender,
         );
     }
     Ok(())
@@ -464,8 +660,18 @@ fn instance_row(
                 .collect::<String>()
         )
     };
+    let controls = if external {
+        "<span class=\"muted small\">read-only</span>".to_owned()
+    } else {
+        let buttons = instance.operations.iter().filter(|availability| matches!(availability.operation, control::Control::Start | control::Control::Stop | control::Control::Restart | control::Control::Reset)).map(|availability| format!(
+            "<button class=\"control control-{}\" data-operation=\"{}\" data-avd=\"{}\" {}>{}</button>",
+            kebab(&availability.operation), kebab(&availability.operation), esc(&instance.avd),
+            if availability.available { "" } else { "disabled" }, kebab(&availability.operation)
+        )).collect::<String>();
+        format!("<div class=\"controls\" data-controls>{buttons}</div><div class=\"control-status muted small\" data-control-status aria-live=\"polite\"></div>")
+    };
     format!(
-        "<tr data-instance-key=\"{}\" class=\"{}\"><td><div class=\"avd\">{}</div><div class=\"tags\">{ownership}<span class=\"muted small\">API {}</span></div></td><td>{target}</td><td>{state}{reasons}</td><td>{}</td>{}<td class=\"num\">{}</td></tr>",
+        "<tr data-instance-key=\"{}\" class=\"{}\"><td><div class=\"avd\">{}</div><div class=\"tags\">{ownership}<span class=\"muted small\">API {}</span></div></td><td>{target}</td><td>{state}{reasons}</td><td>{controls}<div class=\"operation\">{}</div></td>{}<td class=\"num\">{}</td></tr>",
         esc(&format!("{}|{}", instance.ownership, instance.avd)),
         if external { "external" } else { "" },
         esc(&instance.avd),
@@ -498,6 +704,7 @@ h1{font-size:1.5rem;letter-spacing:-.02em;margin:0}.brand{font:600 .72rem var(--
 .scroll{overflow-x:auto}table{width:100%;border-collapse:collapse;min-width:900px}th{font-size:.69rem;text-transform:uppercase;letter-spacing:.06em;color:var(--muted);text-align:left;background:var(--raised);padding:8px 11px}td{padding:10px 11px;border-top:1px solid var(--border);vertical-align:top}.num{text-align:right;font-family:var(--mono);font-variant-numeric:tabular-nums;white-space:nowrap}th.num{text-align:right}code{font:.85em var(--mono)}.avd{font-weight:600;font-family:var(--mono)}
 .tags{display:flex;gap:6px;align-items:center;margin-top:4px;flex-wrap:wrap}.external td{background:color-mix(in srgb,var(--ext-bg) 48%,transparent)}tr.external td:first-child{box-shadow:inset 3px 0 var(--ext)}
 .pill{display:inline-block;border:1px solid currentColor;border-radius:3px;padding:1px 5px;font-size:.7rem;font-weight:600;white-space:nowrap}.pill.good{background:var(--good-bg);color:var(--good)}.pill.warn{background:var(--warn-bg);color:var(--warn)}.pill.bad{background:var(--bad-bg);color:var(--bad)}.pill.neutral{background:var(--raised);color:var(--muted)}.pill.ext{background:var(--ext-bg);color:var(--ext)}
+.controls{display:flex;gap:6px;flex-wrap:wrap;margin-bottom:4px}.control{min-height:30px;padding:4px 8px;border:1px solid var(--border);border-radius:4px;background:var(--surface);color:var(--text);font:600 .72rem var(--mono);cursor:pointer;text-transform:capitalize}.control:hover:not(:disabled),.control:focus-visible{border-color:var(--accent);color:var(--accent)}.control:disabled{opacity:.45;cursor:not-allowed}.control-reset{color:var(--bad)}
 .muted{color:var(--muted)}.small{font-size:.75rem}.na{color:var(--warn);border-bottom:1px dotted currentColor;cursor:help;font-size:.8rem}.reasons{margin:4px 0 0;padding-left:16px;color:var(--muted);font-size:.75rem}.empty{padding:24px;text-align:center;color:var(--muted)}footer{color:var(--muted);font-size:.75rem;margin-top:12px}td code{white-space:nowrap}
 @media(max-width:1100px){.cards{grid-template-columns:repeat(4,minmax(0,1fr))}}@media(max-width:640px){main{padding:16px 12px 32px}header{align-items:flex-start;flex-direction:column}.meta{text-align:left}.cards{grid-template-columns:repeat(2,minmax(0,1fr))}.value{font-size:1.15rem}}
 @media(prefers-reduced-motion:reduce){*{scroll-behavior:auto!important;transition:none!important;animation:none!important}}
@@ -505,7 +712,8 @@ h1{font-size:1.5rem;letter-spacing:-.02em;margin:0}.brand{font:600 .72rem var(--
 
 fn page(title_suffix: &str, body: &str) -> String {
     format!(
-        "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width, initial-scale=1\"><meta name=\"color-scheme\" content=\"light dark\"><title>EmuTrim Fleet{title_suffix}</title><link rel=\"stylesheet\" href=\"/dashboard.css\"></head><body><main>{body}</main><script src=\"/dashboard.js\" defer></script></body></html>"
+        "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width, initial-scale=1\"><meta name=\"color-scheme\" content=\"light dark\"><title>EmuTrim Fleet{title_suffix}</title><link rel=\"stylesheet\" href=\"/dashboard.css\"></head><body data-csrf=\"{}\"><main>{body}</main><script src=\"/dashboard.js\" defer></script></body></html>",
+        esc(csrf_token().unwrap_or(""))
     )
 }
 
@@ -528,7 +736,7 @@ const LIVE_SCRIPT: &str = r#"
     const pill = cells[2].querySelector('.pill');
     return {
       avd, ownership: tags.children[0], api: tags.children[1], serial: cells[1].querySelector('code') || cells[1],
-      state: pill, operation: cells[3], cpu: cells[4], memory: cells[5], ram: cells[6],
+      state: pill, operation: cells[3].querySelector('.operation'), cpu: cells[4], memory: cells[5], ram: cells[6],
     };
   };
   const makeRow = () => {
@@ -536,7 +744,14 @@ const LIVE_SCRIPT: &str = r#"
     const first = child('td'); first.append(child('div', 'avd'), child('div', 'tags'));
     const target = child('td');
     const state = child('td'); state.append(child('span', 'pill'));
-    row.append(first, target, state, child('td'), child('td', 'num'), child('td', 'num'), child('td', 'num'));
+    const operation = child('td');
+    const controls = child('div', 'controls');
+    controls.dataset.controls = '';
+    operation.append(controls, child('div', 'operation'));
+    const status = child('div', 'control-status muted small');
+    status.dataset.controlStatus = '';
+    operation.append(status);
+    row.append(first, target, state, operation, child('td', 'num'), child('td', 'num'), child('td', 'num'));
     const tags = first.lastChild;
     tags.append(child('span'), child('span', 'muted small'));
     return row;
@@ -555,7 +770,42 @@ const LIVE_SCRIPT: &str = r#"
     if (instance.serial) { if (!parts.serial.matches('code')) { const code = child('code'); parts.serial.replaceWith(code); parts.serial = code; } text(parts.serial, instance.serial); }
     else { if (parts.serial.matches('code')) { const replacement = parts.serial.parentElement; text(replacement, '—'); parts.serial = replacement; } else text(parts.serial, '—'); }
     text(parts.state, instance.lifecycle);
-    text(parts.operation, instance.last_operation ? 'last operation' : '—');
+    const status = row.querySelector('[data-control-status]');
+    if (!instance.active_operation && row.dataset.operationUnavailable) {
+      status.textContent = 'operation result unavailable';
+    }
+    const controls = row.querySelector('[data-controls]');
+    if (!own) {
+      controls?.remove();
+      row.querySelector('[data-control-status]')?.remove();
+    } else if (controls) {
+      if (!controls.children.length) {
+        (instance.operations || []).filter((availability) => ['start', 'stop', 'restart', 'reset'].includes(availability.operation)).forEach((availability) => {
+          const button = child('button', `control control-${availability.operation}`);
+          button.dataset.operation = availability.operation;
+          button.dataset.avd = instance.avd;
+          button.textContent = availability.operation;
+          controls.append(button);
+        });
+      }
+      controls.querySelectorAll('button').forEach((button) => {
+        const operation = button.dataset.operation;
+        const availability = (instance.operations || []).find((item) => item.operation === operation);
+        button.disabled = !availability || !availability.available || Boolean(row.dataset.pending);
+        button.title = availability?.reason || '';
+      });
+    }
+    if (row.dataset.pending) {
+      status.textContent = 'operation in progress…';
+    }
+    if (row.dataset.operationUnavailable && !row.dataset.pending) {
+      status.textContent = 'operation result unavailable';
+    }
+    parts.operation.textContent = instance.active_operation
+      ? 'operation in progress…'
+      : instance.last_operation
+        ? `${instance.last_operation.operation} ${instance.last_operation.result}`
+        : '—';
     text(parts.cpu, cpu); text(parts.memory, memory); text(parts.ram, instance.ram_mb == null ? '—' : `${instance.ram_mb} MB`);
   };
   const update = (data) => {
@@ -587,16 +837,83 @@ const LIVE_SCRIPT: &str = r#"
     if (error) { error.hidden = !data.stale; error.textContent = data.stale ? 'The latest collection is stale; values may no longer be current.' : ''; }
     document.body.classList.toggle('stale', Boolean(data.stale));
   };
-  const refresh = () => fetch('/api/fleet', { cache: 'no-store' })
+  let refreshInFlight = false;
+  let refreshQueued = false;
+  let refreshTimer = null;
+  let refreshSequence = 0;
+  const settlePending = () => Promise.all([...document.querySelectorAll('tr[data-pending][data-operation-id]')].map((row) => {
+    const operationId = row.dataset.operationId;
+    return fetch(`/api/operations/${encodeURIComponent(operationId)}`, {cache: 'no-store'})
+      .then((response) => {
+        if (response.status === 404) return {state: 'unavailable'};
+        if (!response.ok) throw new Error('operation result unavailable');
+        return response.json();
+      })
+      .then((result) => {
+        if (row.dataset.operationId !== operationId || !result) return;
+        if (result.state === 'unavailable') {
+          delete row.dataset.pending;
+          delete row.dataset.operationId;
+          row.dataset.operationUnavailable = '1';
+          const status = row.querySelector('[data-control-status]');
+          if (status) status.textContent = 'operation result unavailable';
+          refresh();
+          return;
+        }
+        if (!['succeeded', 'failed'].includes(result.state)) return;
+        delete row.dataset.pending;
+        delete row.dataset.operationId;
+        const status = row.querySelector('[data-control-status]');
+        if (status) status.textContent = result.state === 'succeeded' ? 'operation succeeded' : (result.error || 'operation failed');
+      }).catch(() => {});
+  }));
+  const scheduleRefresh = () => {
+    if (refreshTimer !== null) window.clearTimeout(refreshTimer);
+    refreshTimer = window.setTimeout(() => { refreshTimer = null; refresh(); }, interval);
+  };
+  const refresh = () => {
+    if (refreshTimer !== null) { window.clearTimeout(refreshTimer); refreshTimer = null; }
+    if (refreshInFlight) { refreshQueued = true; return; }
+    refreshInFlight = true;
+    const sequence = ++refreshSequence;
+    fetch('/api/fleet', { cache: 'no-store' })
     .then((response) => response.ok ? response.json() : Promise.reject(new Error('collection unavailable')))
-    .then(update)
+    .then((data) => { if (sequence === refreshSequence) update(data); return settlePending(); })
     .catch(() => {
       const error = document.querySelector('[data-live-error]');
       if (error) { error.hidden = false; error.textContent = 'Live update failed; showing the last collected values.'; }
       document.body.classList.add('stale');
     })
-    .finally(() => window.setTimeout(refresh, interval));
+    .finally(() => {
+      refreshInFlight = false;
+      if (refreshQueued) { refreshQueued = false; refresh(); }
+      else scheduleRefresh();
+    });
+  };
   refresh();
+  document.addEventListener('click', (event) => {
+    const button = event.target.closest('[data-operation]');
+    if (!button || button.disabled) return;
+    const row = button.closest('tr');
+    const operation = button.dataset.operation;
+    const destructive = operation === 'reset';
+    if (destructive && !window.confirm(`Reset ${button.dataset.avd}? This wipes guest data and cannot be undone.`)) return;
+    row.dataset.pending = '1';
+    delete row.dataset.operationUnavailable;
+    row.querySelectorAll('button').forEach((control) => { control.disabled = true; });
+    const status = row.querySelector('[data-control-status]');
+    status.textContent = `${operation} requested…`;
+    fetch(`/api/instances/${encodeURIComponent(button.dataset.avd)}/operations`, {
+      method: 'POST', headers: {'Content-Type':'application/json', 'X-CSRF-Token': document.body.dataset.csrf},
+      body: JSON.stringify({operation, confirm: destructive})
+    }).then(async (response) => {
+      const data = await response.json();
+      if (!response.ok) throw new Error(data.error || 'operation rejected');
+      row.dataset.operationId = data.operation_id;
+      status.textContent = `${operation} started; progress is shown in the row.`;
+      refresh();
+    }).catch((error) => { delete row.dataset.pending; status.textContent = error.message; refresh(); });
+  });
 })();
 "#;
 
@@ -726,12 +1043,17 @@ fn respond(
     mut stream: TcpStream,
     snapshot: Option<&Snapshot>,
     inventory: &dyn Fn() -> crate::commands::devices::Inventory,
+    operations: &Operations,
+    jobs: &JobSender,
 ) -> io::Result<()> {
+    let deadline = Instant::now() + Duration::from_secs(2);
     stream.set_read_timeout(Some(Duration::from_secs(2)))?;
+    stream.set_write_timeout(Some(Duration::from_secs(2)))?;
     let mut request = Vec::with_capacity(128);
     let mut byte = [0u8; 1];
     let mut complete = false;
     while request.len() < 2048 {
+        stream.set_read_timeout(Some(deadline.saturating_duration_since(Instant::now())))?;
         if stream.read(&mut byte)? == 0 {
             break;
         }
@@ -741,7 +1063,86 @@ fn respond(
             break;
         }
     }
-    let text = std::str::from_utf8(&request).unwrap_or("");
+    let header_text = std::str::from_utf8(&request).unwrap_or("");
+    let mut content_lengths = Vec::new();
+    let mut hosts = Vec::new();
+    let mut origins = Vec::new();
+    let mut csrf_tokens = Vec::new();
+    let mut malformed_content_length = false;
+    let mut transfer_encoding = false;
+    let mut content_type = None;
+    for header in header_text.lines().skip(1) {
+        if let Some((name, value)) = header.split_once(':') {
+            if name.eq_ignore_ascii_case("content-length") {
+                match value.trim().parse::<usize>() {
+                    Ok(length) => content_lengths.push(length),
+                    Err(_) => malformed_content_length = true,
+                }
+            } else if name.eq_ignore_ascii_case("transfer-encoding") {
+                transfer_encoding = true;
+            } else if name.eq_ignore_ascii_case("content-type") {
+                content_type = Some(value.trim());
+            } else if name.eq_ignore_ascii_case("host") {
+                hosts.push(value.trim());
+            } else if name.eq_ignore_ascii_case("origin") {
+                origins.push(value.trim());
+            } else if name.eq_ignore_ascii_case("x-csrf-token") {
+                csrf_tokens.push(value.trim());
+            }
+        }
+    }
+    let framing_error = content_lengths.len() > 1
+        && content_lengths.windows(2).any(|pair| pair[0] != pair[1])
+        || transfer_encoding
+        || malformed_content_length
+        || hosts.len() != 1
+        || origins.len() > 1
+        || csrf_tokens.len() > 1;
+    let content_length = content_lengths.first().copied().unwrap_or(0);
+    let body_too_large = content_length > 16 * 1024;
+    let request_line = header_text.lines().next().unwrap_or("");
+    let mut request_parts = request_line.split_whitespace();
+    let request_method = request_parts.next().unwrap_or("");
+    let request_path = request_parts.next().unwrap_or("");
+    let request_host = hosts.first().copied().unwrap_or("");
+    let request_origin = origins.first().copied().unwrap_or("");
+    let request_csrf = csrf_tokens.first().copied();
+    let request_mutation =
+        request_path.starts_with("/api/instances/") && request_path.ends_with("/operations");
+    let csrf_valid = csrf_token().is_some_and(|token| request_csrf == Some(token));
+    let body_authorized = matches!(
+        request_host,
+        "127.0.0.1" | "127.0.0.1:8765" | "localhost" | "localhost:8765"
+    ) && (request_method == "GET"
+        || !request_mutation
+        || ((request_origin == "http://127.0.0.1:8765"
+            && matches!(request_host, "127.0.0.1" | "127.0.0.1:8765"))
+            || (request_origin == "http://localhost:8765"
+                && matches!(request_host, "localhost" | "localhost:8765")))
+            && csrf_valid);
+    let header_end = request
+        .windows(4)
+        .position(|window| window == b"\r\n\r\n")
+        .map(|index| index + 4)
+        .unwrap_or(request.len());
+    let header_valid = !framing_error && !body_too_large && body_authorized;
+    let mut body = if header_valid {
+        request[header_end..].to_vec()
+    } else {
+        Vec::new()
+    };
+    while header_valid && body.len() < content_length && body.len() < 16 * 1024 {
+        stream.set_read_timeout(Some(deadline.saturating_duration_since(Instant::now())))?;
+        let remaining = (content_length - body.len()).min(16 * 1024 - body.len());
+        let mut chunk = vec![0; remaining];
+        let read = stream.read(&mut chunk)?;
+        if read == 0 {
+            break;
+        }
+        body.extend_from_slice(&chunk[..read]);
+    }
+    let body_truncated = header_valid && body.len() < content_length;
+    let text = header_text;
     let line = text.lines().next().unwrap_or("");
     let host = text
         .lines()
@@ -756,33 +1157,99 @@ fn respond(
     let path = parts.next().unwrap_or("");
     let version = parts.next().unwrap_or("");
     let plain = "text/plain; charset=utf-8";
+    let origin = origins.first().copied().unwrap_or("");
+    let valid_host = matches!(
+        host,
+        "127.0.0.1" | "127.0.0.1:8765" | "localhost" | "localhost:8765"
+    );
+    let mutation_path = path.starts_with("/api/instances/") && path.ends_with("/operations");
+    let secure_headers = valid_host
+        && (method == "GET"
+            || !mutation_path
+            || (((origin == "http://127.0.0.1:8765"
+                && matches!(host, "127.0.0.1" | "127.0.0.1:8765"))
+                || (origin == "http://localhost:8765"
+                    && matches!(host, "localhost" | "localhost:8765")))
+                && csrf_valid));
     let (status, content_type, body) = if !complete || !matches!(version, "HTTP/1.0" | "HTTP/1.1") {
         ("400 Bad Request", plain, "Bad request".to_owned())
-    } else if method != "GET" {
+    } else if framing_error {
+        (
+            "400 Bad Request",
+            plain,
+            "Invalid request framing".to_owned(),
+        )
+    } else if body_too_large {
+        (
+            "413 Payload Too Large",
+            plain,
+            "Request body too large".to_owned(),
+        )
+    } else if body_truncated {
+        (
+            "400 Bad Request",
+            plain,
+            "Truncated request body".to_owned(),
+        )
+    } else if method != "GET" && method != "POST" {
         (
             "405 Method Not Allowed",
             plain,
             "Method not allowed".to_owned(),
         )
-    } else if !matches!(
-        host,
-        "127.0.0.1" | "127.0.0.1:8765" | "localhost" | "localhost:8765"
-    ) {
+    } else if !secure_headers {
         ("403 Forbidden", plain, "Forbidden".to_owned())
     } else {
-        match path {
-            "/" => (
+        match (method, path) {
+            ("GET", operation_path) if operation_path.starts_with("/api/operations/") => {
+                let id = operation_path
+                    .strip_prefix("/api/operations/")
+                    .unwrap_or("");
+                let result = operations
+                    .lock()
+                    .unwrap_or_else(|poison| poison.into_inner())
+                    .results
+                    .get(id)
+                    .cloned();
+                match result {
+                    Some(result) => {
+                        let state = match result.state {
+                            OperationState::Accepted => "accepted",
+                            OperationState::Running => "running",
+                            OperationState::Succeeded => "succeeded",
+                            OperationState::Failed => "failed",
+                        };
+                        (
+                            "200 OK",
+                            "application/json",
+                            format!(
+                                "{{\"operation_id\":{},\"avd\":{},\"state\":{},\"error\":{}}}",
+                                serde_json::to_string(id).unwrap(),
+                                serde_json::to_string(&result.avd).unwrap(),
+                                serde_json::to_string(state).unwrap(),
+                                serde_json::to_string(&result.error).unwrap()
+                            ),
+                        )
+                    }
+                    None => (
+                        "404 Not Found",
+                        "application/json",
+                        "{\"error\":\"unknown operation\"}".into(),
+                    ),
+                }
+            }
+            ("GET", "/") => (
                 "200 OK",
                 "text/html; charset=utf-8",
                 render(snapshot, Instant::now(), unix_now()),
             ),
-            "/dashboard.css" => ("200 OK", "text/css; charset=utf-8", STYLE.to_owned()),
-            "/dashboard.js" => (
+            ("GET", "/dashboard.css") => ("200 OK", "text/css; charset=utf-8", STYLE.to_owned()),
+            ("GET", "/dashboard.js") => (
                 "200 OK",
                 "application/javascript; charset=utf-8",
                 LIVE_SCRIPT.to_owned(),
             ),
-            "/api/fleet" => match snapshot {
+            ("GET", "/api/fleet") => match snapshot {
                 Some(snapshot) => (
                     "200 OK",
                     "application/json",
@@ -794,15 +1261,169 @@ fn respond(
                     "{\"error\":\"collecting the first observation\"}".to_owned(),
                 ),
             },
-            "/inventory" => (
+            ("GET", "/inventory") => (
                 "200 OK",
                 "text/html; charset=utf-8",
                 crate::commands::devices::render_inventory(&inventory()),
             ),
+            ("POST", operation_path)
+                if operation_path.starts_with("/api/instances/")
+                    && operation_path.ends_with("/operations") =>
+            {
+                if !secure_headers || content_type != Some("application/json") {
+                    (
+                        "403 Forbidden",
+                        "application/json",
+                        "{\"error\":\"cross-origin or invalid CSRF token\"}".into(),
+                    )
+                } else {
+                    let name = operation_path
+                        .strip_prefix("/api/instances/")
+                        .and_then(|path| path.strip_suffix("/operations"))
+                        .and_then(decode_path_segment)
+                        .unwrap_or_default();
+                    let payload: serde_json::Value =
+                        serde_json::from_slice(&body).unwrap_or_default();
+                    let operation = payload
+                        .get("operation")
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or("");
+                    let confirmed = payload
+                        .get("confirm")
+                        .and_then(serde_json::Value::as_bool)
+                        .unwrap_or(false);
+                    if name.is_empty()
+                        || name.contains('/')
+                        || name.contains('\\')
+                        || name.contains("..")
+                        || name.chars().any(char::is_control)
+                    {
+                        (
+                            "400 Bad Request",
+                            "application/json",
+                            "{\"error\":\"invalid managed AVD name\"}".into(),
+                        )
+                    } else if operation == "reset" && !confirmed {
+                        (
+                            "400 Bad Request",
+                            "application/json",
+                            "{\"error\":\"destructive operation requires confirmation\"}".into(),
+                        )
+                    } else if !matches!(operation, "start" | "stop" | "restart" | "reset") {
+                        (
+                            "400 Bad Request",
+                            "application/json",
+                            "{\"error\":\"unsupported operation\"}".into(),
+                        )
+                    } else {
+                        let name = name.to_owned();
+                        let operation = operation.to_owned();
+                        let control = match operation.as_str() {
+                            "start" => Some(control::Control::Start),
+                            "stop" => Some(control::Control::Stop),
+                            "restart" => Some(control::Control::Restart),
+                            "reset" => Some(control::Control::Reset),
+                            _ => None,
+                        };
+                        let control = match control {
+                            Some(control) => control,
+                            None => unreachable!(),
+                        };
+                        match control::authorize_operation(&name, control) {
+                            Err(error) => (
+                                "403 Forbidden",
+                                "application/json",
+                                format!(
+                                    "{{\"error\":{}}}",
+                                    serde_json::to_string(&error.message)
+                                        .unwrap_or_else(|_| "\"operation rejected\"".into())
+                                ),
+                            ),
+                            Ok(()) => {
+                                let admission = operations
+                                    .lock()
+                                    .unwrap_or_else(|poison| poison.into_inner())
+                                    .admit(name.clone());
+                                match admission {
+                                    Err(error) => return_json("409 Conflict", error),
+                                    Ok(id) => {
+                                        let job = OperationJob {
+                                            id: id.clone(),
+                                            avd: name,
+                                            operation,
+                                            manager: Arc::clone(operations),
+                                        };
+                                        if let Err(error) = jobs.try_send(job) {
+                                            operations
+                                                .lock()
+                                                .unwrap_or_else(|poison| poison.into_inner())
+                                                .finish(
+                                                    &id,
+                                                    OperationState::Failed,
+                                                    Some(match error {
+                                                        mpsc::TrySendError::Full(_) => {
+                                                            "dashboard operation capacity reached"
+                                                                .into()
+                                                        }
+                                                        mpsc::TrySendError::Disconnected(_) => {
+                                                            "operation workers unavailable".into()
+                                                        }
+                                                    }),
+                                                );
+                                            return_json(
+                                                "503 Service Unavailable",
+                                                "operation worker unavailable",
+                                            )
+                                        } else {
+                                            (
+                                                "202 Accepted",
+                                                "application/json",
+                                                format!(
+                                                    "{{\"accepted\":true,\"operation_id\":{}}}",
+                                                    serde_json::to_string(&id).unwrap()
+                                                ),
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            ("POST", _) => (
+                "405 Method Not Allowed",
+                plain,
+                "Method not allowed".to_owned(),
+            ),
             _ => ("404 Not Found", plain, "Not found".to_owned()),
         }
     };
-    write!(stream, "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nContent-Security-Policy: default-src 'none'; style-src 'self'; script-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'\r\n\r\n{body}", body.len())
+    write!(stream, "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nContent-Security-Policy: default-src 'none'; style-src 'self'; script-src 'self'; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'\r\n\r\n{body}", body.len())
+}
+
+fn return_json(status: &str, error: &str) -> (&'static str, &'static str, String) {
+    let status = match status {
+        "409 Conflict" => "409 Conflict",
+        "503 Service Unavailable" => "503 Service Unavailable",
+        _ => "500 Internal Server Error",
+    };
+    (
+        status,
+        "application/json",
+        format!(
+            "{{\"error\":{}}}",
+            serde_json::to_string(error).unwrap_or_else(|_| "\"operation rejected\"".into())
+        ),
+    )
+}
+
+fn safe_error(error: &str) -> String {
+    if error.len() > 256 || error.contains('/') || error.contains('\\') {
+        "operation failed".into()
+    } else {
+        error.to_owned()
+    }
 }
 
 #[cfg(test)]

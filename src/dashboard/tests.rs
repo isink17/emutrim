@@ -1,7 +1,9 @@
 use super::*;
 use crate::control::{LimitStatus, Observed};
 use crate::managed::operation::Operation;
-use std::net::IpAddr;
+use std::net::{IpAddr, Shutdown};
+use std::sync::{Arc, Barrier};
+use std::thread;
 
 fn instance(avd: &str, ownership: &'static str, lifecycle: Lifecycle, pids: &[u32]) -> Instance {
     let observed = match lifecycle {
@@ -253,7 +255,8 @@ fn render_escapes_untrusted_values_and_has_no_untrusted_controls_or_scripts() {
     assert!(!html.contains("nonce="));
     assert!(!html.contains("http-equiv=\"refresh\""));
     assert!(LIVE_SCRIPT.contains("fetch('/api/fleet'"));
-    assert!(LIVE_SCRIPT.contains("finally(() => window.setTimeout(refresh, interval))"));
+    assert!(LIVE_SCRIPT.contains("refreshInFlight"));
+    assert!(LIVE_SCRIPT.contains("refreshQueued"));
     assert!(LIVE_SCRIPT.contains("const makeRow = () =>"));
     assert!(LIVE_SCRIPT.contains("const updateRow = (row, instance, usage) =>"));
     assert!(!LIVE_SCRIPT.contains("row.innerHTML"));
@@ -389,10 +392,19 @@ fn response_for(request: &str, snapshot: Option<Snapshot>) -> String {
             reservations: vec![],
             reservation_error: None,
         };
-        respond(listener.accept().unwrap().0, snapshot.as_ref(), &empty).unwrap()
+        let (jobs, _receiver) = std::sync::mpsc::sync_channel(1);
+        respond(
+            listener.accept().unwrap().0,
+            snapshot.as_ref(),
+            &empty,
+            &Arc::default(),
+            &jobs,
+        )
+        .unwrap()
     });
     let mut stream = TcpStream::connect(addr).unwrap();
     stream.write_all(request.as_bytes()).unwrap();
+    stream.shutdown(Shutdown::Write).unwrap();
     let mut response = String::new();
     stream.read_to_string(&mut response).unwrap();
     server.join().unwrap();
@@ -433,4 +445,114 @@ fn server_routes_only_loopback_get_requests() {
         response_for("GET / HTTP/1.1\r\nHost: localhost\r\n\r\n", None)
             .contains("Collecting the first observation")
     );
+    assert!(response_for(
+        "POST /api/instances/A/operations HTTP/1.1\r\nHost: localhost\r\nOrigin: https://attacker.example\r\nContent-Length: 0\r\n\r\n",
+        None
+    )
+    .contains("403 Forbidden"));
+    assert!(response_for(
+        "POST /api/instances/A/operations HTTP/1.1\r\nHost: localhost\r\nOrigin: http://127.0.0.1:8765\r\nContent-Length: 0\r\n\r\n",
+        None
+    )
+    .contains("403 Forbidden"));
+    let reset_response = response_for(
+        &format!("POST /api/instances/A/operations HTTP/1.1\r\nHost: localhost\r\nOrigin: http://localhost:8765\r\nX-CSRF-Token: {}\r\nContent-Type: application/json\r\nContent-Length: 21\r\n\r\n{{\"operation\":\"reset\"}}", csrf_token().unwrap()),
+        None
+    );
+    assert!(reset_response.contains("destructive operation requires confirmation"));
+    assert!(response_for(
+        "POST /api/instances/A/operations HTTP/1.1\r\nHost: localhost\r\nContent-Length: 18446744073709551615\r\n\r\n",
+        None
+    )
+    .contains("413 Payload Too Large"));
+}
+
+#[test]
+fn operation_admission_excludes_same_avd_and_allows_independent_avds() {
+    let mut manager = OperationManager::default();
+    let first = manager.admit("B".into()).unwrap();
+    assert_eq!(
+        manager.admit("B".into()),
+        Err("operation already in progress")
+    );
+    assert!(manager.admit("C".into()).is_ok());
+    manager.finish(&first, OperationState::Succeeded, None);
+    assert!(manager.admit("B".into()).is_ok());
+}
+
+#[test]
+fn concurrent_admission_has_one_winner_for_one_avd() {
+    let manager = Arc::new(std::sync::Mutex::new(OperationManager::default()));
+    let barrier = Arc::new(Barrier::new(3));
+    let mut workers = Vec::new();
+    for _ in 0..2 {
+        let manager = Arc::clone(&manager);
+        let barrier = Arc::clone(&barrier);
+        workers.push(thread::spawn(move || {
+            barrier.wait();
+            manager.lock().unwrap().admit("B".into()).is_ok()
+        }));
+    }
+    barrier.wait();
+    let wins = workers
+        .into_iter()
+        .filter_map(|worker| worker.join().ok())
+        .filter(|won| *won)
+        .count();
+    assert_eq!(wins, 1);
+}
+
+#[test]
+fn operation_admission_is_bounded_and_releases_on_failure() {
+    let mut manager = OperationManager::default();
+    for name in ["A", "B", "C", "D"] {
+        manager.admit(name.into()).unwrap();
+    }
+    assert_eq!(
+        manager.admit("E".into()),
+        Err("dashboard operation capacity reached")
+    );
+    let id = manager.active.get("A").cloned().unwrap();
+    manager.finish(&id, OperationState::Failed, Some("worker failed".into()));
+    assert!(manager.admit("E".into()).is_ok());
+}
+
+#[test]
+fn operation_history_evicts_oldest_by_creation_order_not_id_text() {
+    let mut manager = OperationManager {
+        next_id: 9,
+        ..Default::default()
+    };
+    for index in 0..=MAX_OPERATION_HISTORY {
+        let id = manager.admit(format!("A{index}")).unwrap();
+        manager.finish(&id, OperationState::Succeeded, None);
+    }
+    assert_eq!(manager.results.len(), MAX_OPERATION_HISTORY);
+    assert!(!manager.results.keys().any(|id| id.ends_with("-9")));
+}
+
+#[test]
+fn request_framing_and_csrf_are_bounded_and_strict() {
+    assert_eq!(csrf_token().unwrap().len(), 64);
+    assert!(response_for(
+        "POST /api/instances/A/operations HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n",
+        None
+    )
+    .contains("400 Bad Request"));
+    assert!(response_for(
+        "POST /api/instances/A/operations HTTP/1.1\r\nHost: localhost\r\nOrigin: http://localhost:8765\r\nX-CSRF-Token: bad\r\nContent-Type: application/json\r\nContent-Length: 0\r\n\r\n",
+        None
+    )
+    .contains("403 Forbidden"));
+    let token = csrf_token().unwrap();
+    assert!(response_for(
+        &format!("POST /api/instances/A/operations HTTP/1.1\r\nHost: localhost\r\nOrigin: http://localhost:8765\r\nX-CSRF-Token: {token}\r\nX-CSRF-Token: {token}\r\nContent-Length: 0\r\n\r\n"),
+        None
+    )
+    .contains("400 Bad Request"));
+    let truncated = format!(
+        "POST /api/instances/A/operations HTTP/1.1\r\nHost: localhost\r\nOrigin: http://localhost:8765\r\nX-CSRF-Token: {}\r\nContent-Type: application/json\r\nContent-Length: 10\r\n\r\n{{}}",
+        csrf_token().unwrap()
+    );
+    assert!(response_for(&truncated, None).contains("400 Bad Request"));
 }

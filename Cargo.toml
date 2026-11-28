@@ -8,5 +8,9 @@ repository = "https://github.com/isink17/emutrim"
 readme = "README.md"
 
 [dependencies]
+# Required for the 32-byte dashboard CSRF token. It delegates to the OS CSPRNG
+# on supported Windows/macOS/Linux/Android targets; token initialization failure
+# makes dashboard startup and mutation authorization fail closed.
+getrandom = "0.3"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

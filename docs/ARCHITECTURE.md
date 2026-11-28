@@ -4,7 +4,7 @@ This describes the code on `release/v1.0` as of 2026-11-23. Paths are under `src
 
 ## Shape
 
-One binary crate with blocking, event-driven I/O. The only dependencies are `serde` and `serde_json`. No async runtime. Platform code is chosen at compile time with `cfg`.
+One binary crate with blocking, event-driven I/O. Dependencies are `serde`, `serde_json`, and `getrandom`; `getrandom` is narrowly required for the dashboard's 32-byte OS-backed CSRF token and uses the platform CSPRNG on supported targets. If token generation fails, dashboard startup and mutation authorization fail closed. No async runtime. Platform code is chosen at compile time with `cfg`.
 
 ```mermaid
 flowchart LR
@@ -116,11 +116,11 @@ Operation records: `start --managed`, `stop` of a managed AVD, `restart`, `reset
 
 `restart` is one `restart` operation: it stops and starts under a single hold of the AVD lock, so no start, stop, reset or clear of that AVD runs in between. Its start goes through the same admission as any start; another AVD may take the freed capacity first, and restart then fails with `limit-reached` leaving the AVD stopped.
 
-Controls (`control::start`, `stop`, `restart`, `reset`, `clear`, `configure_limit`) accept only manifest-listed managed AVDs, return typed results and `ControlError { kind, message }` (`limit-reached` carries the instances in use and the limit), and call the same functions as the CLI (`start_avd`, `stop_avd`, `reset_avd`, `clear::execute`, `fleet::configure`). Progress (launch, transport and boot waits, reset steps) goes to a caller-supplied `lifecycle::Sink`; the CLI passes `print_progress`, so a dashboard can run controls without writing to stdout. No daemon or HTTP mutation endpoint exists.
+Controls (`control::start`, `stop`, `restart`, `reset`, `clear`, `configure_limit`) accept only manifest-listed managed AVDs, return typed results and `ControlError { kind, message }` (`limit-reached` carries the instances in use and the limit), and call the same functions as the CLI (`start_avd`, `stop_avd`, `reset_avd`, `clear::execute`, `fleet::configure`). Progress (launch, transport and boot waits, reset steps) goes to a caller-supplied `lifecycle::Sink`; the CLI passes `print_progress`, so a dashboard can run controls without writing to stdout. The loopback dashboard exposes authenticated POST mutation routes; no separate daemon exists.
 
 ## Dashboard
 
-`emutrim dashboard` binds `127.0.0.1:8765` only and answers `GET` with a loopback `Host` header: `/` (fleet page), `/api/fleet` (JSON) and `/inventory` (connected targets, reservations and test-lab assets from `devices`). It has no controls and no scripts; the page refreshes itself every 3 s under a `default-src 'none'` CSP, and every displayed value is HTML-escaped.
+`emutrim dashboard` binds `127.0.0.1:8765` only and answers loopback `GET` requests for `/` (fleet page), `/api/fleet` (JSON) and `/inventory` (connected targets, reservations and test-lab assets from `devices`). The fleet page provides authenticated controls for managed instances; external instances are read-only. The page refreshes itself every 3 s under a `default-src 'none'` CSP, and every displayed value is HTML-escaped.
 
 A collector thread runs `control::gather` and `control::derive` every 2 s, samples the managed Emulator PIDs from that status and stores one snapshot. Requests render the latest snapshot and never wait for ADB, process inspection or a sampling interval; a snapshot older than 10 s is flagged stale.
 
