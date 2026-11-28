@@ -26,12 +26,12 @@ pub(crate) fn diagnostic_process_start_identity(_pid: u32) -> io::Result<Option<
 pub(crate) fn diagnostic_process_alive(pid: u32, identity: &str) -> io::Result<Option<bool>> {
     #[cfg(any(target_os = "linux", target_os = "android"))]
     {
-        return match diagnostic_process_start_identity(pid) {
+        match diagnostic_process_start_identity(pid) {
             Ok(Some(current)) => Ok(Some(current == identity)),
             Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(Some(false)),
             Err(_) => Ok(None),
             Ok(None) => Ok(None),
-        };
+        }
     }
     #[cfg(not(any(target_os = "linux", target_os = "android")))]
     {
