@@ -4,6 +4,7 @@ mod cli;
 mod commands;
 mod control;
 mod dashboard;
+mod launch_diagnostics;
 mod lifecycle;
 mod managed;
 mod metrics;
@@ -93,6 +94,7 @@ fn run() -> io::Result<()> {
             "usage: dashboard",
         )),
         "managed" => managed::run(args),
+        "logs" => launch_diagnostics::run(args),
         "fleet" => control::run(args),
         "restart" => control::run_restart(args),
         "start" => start(args),

@@ -99,3 +99,62 @@ fn help_does_not_clean_managed_files_and_invalid_arguments_still_fail() {
     assert!(!emutrim(&["start", "--unknown"]).status.success());
     fs::remove_dir_all(root).unwrap();
 }
+
+#[cfg(unix)]
+#[test]
+fn logs_lookup_does_not_mutate_unknown_or_unsafe_directories() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let root = std::env::current_dir()
+        .unwrap()
+        .join(".emutrim-dev")
+        .join(format!(
+            "logs-read-only-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+    let logs = root.join("logs");
+    let avd = logs.join("42");
+    let unknown = avd.join("notes");
+    let numeric_unrelated = avd.join("1-2-3");
+    let unsafe_recognized = avd.join("4-5-6");
+    fs::create_dir_all(&unknown).unwrap();
+    fs::set_permissions(&logs, fs::Permissions::from_mode(0o700)).unwrap();
+    fs::set_permissions(&avd, fs::Permissions::from_mode(0o700)).unwrap();
+    fs::create_dir(&numeric_unrelated).unwrap();
+    fs::write(numeric_unrelated.join("metadata.json"), b"{}").unwrap();
+    fs::create_dir(&unsafe_recognized).unwrap();
+    fs::write(
+        unsafe_recognized.join("metadata.json"),
+        br#"{"schema":1,"avd":"B","pid":null,"process_start_identity":null,"started_at_unix_ms":4,"updated_at_unix_ms":4,"console_port":null,"adb_port":null,"arguments":[],"lifecycle_result":"failed","child_exit_status":null,"failure_kind":"Other","failure":"test"}"#,
+    )
+    .unwrap();
+    for name in ["stdout.log", "stderr.log"] {
+        fs::write(unsafe_recognized.join(name), b"").unwrap();
+    }
+    for path in [&unknown, &numeric_unrelated, &unsafe_recognized] {
+        fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    let output = Command::new(env!("CARGO_BIN_EXE_emutrim"))
+        .args(["logs", "B"])
+        .env("EMUTRIM_HOME", &root)
+        .output()
+        .unwrap();
+
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    for path in [&unknown, &numeric_unrelated, &unsafe_recognized] {
+        assert_eq!(
+            fs::metadata(path).unwrap().permissions().mode() & 0o777,
+            0o755
+        );
+    }
+    fs::remove_dir_all(root).unwrap();
+}
