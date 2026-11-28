@@ -613,6 +613,13 @@ fn sanitize_args(args: &[String]) -> Vec<String> {
             if arg == "-datadir" {
                 redact_next = true;
                 "-datadir".into()
+            } else if arg
+                .split_once('=')
+                .is_some_and(|(_, value)| looks_like_path(value))
+            {
+                format!("{}=<LOCAL_PATH>", arg.split('=').next().unwrap_or_default())
+            } else if looks_like_path(arg) {
+                "<LOCAL_PATH>".into()
             } else if sensitive && !arg.contains('=') {
                 redact_next = true;
                 "<redacted-argument>".into()
@@ -626,6 +633,17 @@ fn sanitize_args(args: &[String]) -> Vec<String> {
             }
         })
         .collect()
+}
+
+fn looks_like_path(value: &str) -> bool {
+    value.starts_with('/')
+        || value.starts_with("~/")
+        || value.starts_with("\\\\")
+        || value.as_bytes().get(1) == Some(&b':')
+            && value
+                .as_bytes()
+                .get(2)
+                .is_some_and(|separator| matches!(separator, b'/' | b'\\'))
 }
 
 fn sanitize_text(text: &str) -> String {
@@ -738,6 +756,24 @@ mod tests {
         assert!(!crate::managed::safe_avd_name("B/C"));
         assert_ne!(avd_component("A/B"), avd_component("A_B"));
         assert_eq!(avd_component("A_B"), "415f42");
+    }
+
+    #[test]
+    fn launch_arguments_redact_absolute_local_paths() {
+        assert_eq!(
+            sanitize_args(&[
+                "-avd".into(),
+                "EmuTrim_Mac_B".into(),
+                "-sysdir=/Users/person/Android/sdk".into(),
+                "C:\\Users\\person\\secret.avd".into(),
+            ]),
+            [
+                "-avd",
+                "EmuTrim_Mac_B",
+                "-sysdir=<LOCAL_PATH>",
+                "<LOCAL_PATH>"
+            ]
+        );
     }
 
     #[test]
