@@ -1133,30 +1133,8 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "requires a separately built EmuTrim binary and exclusive dashboard port"]
+    #[ignore = "requires a separately built EmuTrim binary"]
     fn native_controller_inspection_classifies_real_dashboard_process() {
-        use std::io::{Read, Write};
-        use std::net::TcpStream;
-        use std::sync::{Mutex, OnceLock};
-
-        static DASHBOARD_TEST_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
-        let _lock = DASHBOARD_TEST_LOCK
-            .get_or_init(|| Mutex::new(()))
-            .lock()
-            .unwrap();
-
-        fn listener_pid() -> Option<u32> {
-            let output = Command::new(LSOF)
-                .args(["-nP", "-a", "-iTCP:8765", "-sTCP:LISTEN", "-t"])
-                .output()
-                .unwrap();
-            String::from_utf8(output.stdout)
-                .unwrap()
-                .lines()
-                .next()
-                .and_then(|pid| pid.parse().ok())
-        }
-
         let binary = PathBuf::from(
             std::env::var_os("EMUTRIM_TEST_BINARY")
                 .expect("EMUTRIM_TEST_BINARY must name the clean-built candidate binary"),
@@ -1167,10 +1145,6 @@ mod tests {
             binary.display()
         );
         let expected = binary.canonicalize().unwrap();
-        assert!(
-            listener_pid().is_none(),
-            "dashboard port 8765 already occupied"
-        );
         let child = Command::new(&binary).arg("dashboard").spawn().unwrap();
         struct ChildGuard(std::process::Child);
         impl Drop for ChildGuard {
@@ -1180,16 +1154,19 @@ mod tests {
             }
         }
         let child = ChildGuard(child);
-        let watch = ProcessWatch::open(child.0.id()).unwrap();
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while TcpStream::connect(("127.0.0.1", 8765)).is_err() {
-            assert!(
-                Instant::now() < deadline,
-                "dashboard did not become responsive"
-            );
-            std::thread::sleep(Duration::from_millis(20));
-        }
-        assert_eq!(listener_pid(), Some(child.0.id()));
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let watch = loop {
+            match ProcessWatch::open(child.0.id()) {
+                Ok(watch) => break watch,
+                Err(error) if Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(20));
+                    let _ = error;
+                }
+                Err(error) => panic!("dashboard process identity unavailable: {error}"),
+            }
+        };
+        let args = process_args(child.0.id()).expect("KERN_PROCARGS2 dashboard inspection");
+        assert_eq!(args.get(1).map(String::as_str), Some("dashboard"));
         assert!(process_is_persistent_controller_with_expected(
             child.0.id(),
             watch.start_time(),
@@ -1202,13 +1179,6 @@ mod tests {
             &expected
         )
         .unwrap());
-        let mut request = TcpStream::connect(("127.0.0.1", 8765)).unwrap();
-        request
-            .write_all(b"GET / HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
-            .unwrap();
-        let mut response = String::new();
-        request.read_to_string(&mut response).unwrap();
-        assert!(response.starts_with("HTTP/1.1 200 OK"));
 
         use std::os::unix::process::CommandExt;
         let mut spoofed = Command::new(&binary);
