@@ -502,13 +502,10 @@ fn process_executable(pid: u32) -> io::Result<PathBuf> {
     let mut buffer = vec![0u8; 4096];
     let length = unsafe { proc_pidpath(pid, buffer.as_mut_ptr().cast(), buffer.len() as u32) };
     if length <= 0 {
-        return Err(io::Error::new(
-            io::ErrorKind::Other,
-            format!(
-                "proc_pidpath failed for PID {pid}: {}",
-                io::Error::last_os_error()
-            ),
-        ));
+        return Err(io::Error::other(format!(
+            "proc_pidpath failed for PID {pid}: {}",
+            io::Error::last_os_error()
+        )));
     }
     if length as usize >= buffer.len() {
         return Err(io::Error::new(
