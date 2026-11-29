@@ -189,6 +189,7 @@ struct KinfoProc([u8; KINFO_PROC_SIZE]);
 
 extern "C" {
     fn getuid() -> u32;
+    fn proc_pidpath(pid: i32, buffer: *mut std::ffi::c_void, buffersize: u32) -> i32;
     fn sysctl(
         name: *mut i32,
         namelen: u32,
@@ -434,28 +435,48 @@ pub fn process_parent_pid(pid: u32) -> io::Result<Option<u32>> {
 }
 
 /// True only for a live EmuTrim process running the persistent dashboard command.
-pub fn process_is_persistent_controller(pid: u32) -> io::Result<bool> {
-    let watch = ProcessWatch::open(pid)?;
-    let executable = std::env::current_exe()?.canonicalize()?;
-    let output = std::process::Command::new("ps")
-        .args(["-ww", "-p", &pid.to_string(), "-o", "command="])
-        .output()?;
-    if !output.status.success() {
+pub fn process_is_persistent_controller(pid: u32, captured_start: &str) -> io::Result<bool> {
+    let captured = ProcessWatch::recorded(pid, captured_start);
+    if !captured.same_process()? {
         return Ok(false);
     }
-    let command = String::from_utf8(output.stdout)
-        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "process command is not UTF-8"))?;
-    let mut fields = command.split_whitespace();
-    let Some(path) = fields.next() else {
-        return Ok(false);
-    };
-    let controller = std::path::Path::new(path).canonicalize().ok().as_deref()
-        == Some(executable.as_path())
-        && fields.collect::<Vec<_>>() == ["dashboard"];
-    if !watch.same_process()? {
+    let executable = std::env::current_exe()?.canonicalize()?;
+    let actual = process_executable(pid)?.canonicalize()?;
+    let args = process_args(pid)?;
+    let controller = is_persistent_controller(&actual, &executable, &args);
+    if !captured.same_process()? {
         return Ok(false);
     }
     Ok(controller)
+}
+
+fn is_persistent_controller(
+    actual: &std::path::Path,
+    expected: &std::path::Path,
+    args: &[String],
+) -> bool {
+    actual == expected && args.len() == 2 && args[1] == "dashboard"
+}
+
+/// Resolve executable identity from the kernel, independently of argv[0].
+fn process_executable(pid: u32) -> io::Result<PathBuf> {
+    let pid = i32::try_from(pid)
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "invalid process PID"))?;
+    let mut buffer = vec![0u8; 4096];
+    let length = unsafe { proc_pidpath(pid, buffer.as_mut_ptr().cast(), buffer.len() as u32) };
+    if length <= 0 || length as usize >= buffer.len() {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            "native executable identity unavailable",
+        ));
+    }
+    buffer.truncate(length as usize);
+    Ok(PathBuf::from(String::from_utf8(buffer).map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            "native executable identity is not UTF-8",
+        )
+    })?))
 }
 
 /// `emulator -kill <pid>` helpers, found natively: the process table is filtered by command
@@ -1029,6 +1050,32 @@ mod tests {
             "77"
         ));
         assert!(!is_shutdown_helper(&[], "77"));
+    }
+
+    #[test]
+    fn persistent_controller_requires_native_path_and_exact_dashboard_args() {
+        let args = |list: &[&str]| list.iter().map(|arg| arg.to_string()).collect::<Vec<_>>();
+        let executable = PathBuf::from("/Applications/Emu Trim/emutrim");
+        assert!(is_persistent_controller(
+            &executable,
+            &executable,
+            &args(&["spoofed", "dashboard"])
+        ));
+        assert!(!is_persistent_controller(
+            PathBuf::from("/Applications/Other/tool").as_path(),
+            &executable,
+            &args(&["/Applications/Emu Trim/emutrim", "dashboard"])
+        ));
+        assert!(!is_persistent_controller(
+            &executable,
+            &executable,
+            &args(&["/Applications/Emu Trim/emutrim", "dashboard", "--extra"])
+        ));
+        assert!(!is_persistent_controller(
+            &executable,
+            &executable,
+            &args(&["/Applications/Emu Trim/emutrim", "status"])
+        ));
     }
 
     #[test]

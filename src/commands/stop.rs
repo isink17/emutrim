@@ -12,6 +12,10 @@ const LIVE_CONSOLE_POLL: Duration = Duration::from_secs(1);
 
 trait ProcessLiveness {
     fn is_alive(&mut self) -> io::Result<bool>;
+    #[cfg(target_os = "macos")]
+    fn recorded_identity(&self) -> Option<&str> {
+        None
+    }
 }
 
 struct WatchedProcess<'a> {
@@ -49,6 +53,10 @@ impl ProcessLiveness for platform::ProcessWatch {
     fn is_alive(&mut self) -> io::Result<bool> {
         platform::ProcessWatch::is_alive(self)
     }
+    #[cfg(target_os = "macos")]
+    fn recorded_identity(&self) -> Option<&str> {
+        Some(self.start_time())
+    }
 }
 
 trait StopOps {
@@ -67,7 +75,7 @@ trait StopOps {
         false
     }
     fn process_parent_pid(&self, pid: u32) -> io::Result<Option<u32>>;
-    fn process_is_persistent_controller(&self, _pid: u32) -> io::Result<bool> {
+    fn process_is_persistent_controller(&self, _pid: u32, _start_time: &str) -> io::Result<bool> {
         Ok(false)
     }
     fn shutdown_helper_pids(&self, pid: u32, deadline: Instant) -> io::Result<Vec<u32>>;
@@ -119,8 +127,8 @@ impl StopOps for SystemStopOps {
         platform::process_parent_pid(pid)
     }
     #[cfg(target_os = "macos")]
-    fn process_is_persistent_controller(&self, pid: u32) -> io::Result<bool> {
-        platform::process_is_persistent_controller(pid)
+    fn process_is_persistent_controller(&self, pid: u32, start_time: &str) -> io::Result<bool> {
+        platform::process_is_persistent_controller(pid, start_time)
     }
     fn shutdown_helper_pids(&self, pid: u32, deadline: Instant) -> io::Result<Vec<u32>> {
         platform::shutdown_helper_pids(pid, deadline)
@@ -387,7 +395,15 @@ fn stop_authenticated(
                 "emulator process ancestry changed before shutdown; refusing stop",
             ));
         }
-        let role = if ops.process_is_persistent_controller(parent_pid)? {
+        let role = if ops.process_is_persistent_controller(
+            parent_pid,
+            parent.recorded_identity().ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "captured parent identity unavailable",
+                )
+            })?,
+        )? {
             ProcessRole::PersistentController
         } else {
             ProcessRole::CapturedParent
@@ -810,7 +826,11 @@ mod tests {
             Ok(self.parent_pid)
         }
 
-        fn process_is_persistent_controller(&self, _pid: u32) -> io::Result<bool> {
+        fn process_is_persistent_controller(
+            &self,
+            _pid: u32,
+            _start_time: &str,
+        ) -> io::Result<bool> {
             Ok(self.persistent_controller)
         }
 
@@ -898,6 +918,11 @@ mod tests {
                 .borrow_mut()
                 .pop_front()
                 .unwrap_or_else(|| self.ops.kills.borrow().is_empty()))
+        }
+
+        #[cfg(target_os = "macos")]
+        fn recorded_identity(&self) -> Option<&str> {
+            Some("native-v1:1.000000")
         }
     }
 
