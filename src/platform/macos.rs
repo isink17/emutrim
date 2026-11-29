@@ -433,6 +433,31 @@ pub fn process_parent_pid(pid: u32) -> io::Result<Option<u32>> {
     Ok((parent != 0 && parent != pid).then_some(parent))
 }
 
+/// True only for a live EmuTrim process running the persistent dashboard command.
+pub fn process_is_persistent_controller(pid: u32) -> io::Result<bool> {
+    let watch = ProcessWatch::open(pid)?;
+    let executable = std::env::current_exe()?.canonicalize()?;
+    let output = std::process::Command::new("ps")
+        .args(["-ww", "-p", &pid.to_string(), "-o", "command="])
+        .output()?;
+    if !output.status.success() {
+        return Ok(false);
+    }
+    let command = String::from_utf8(output.stdout)
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "process command is not UTF-8"))?;
+    let mut fields = command.split_whitespace();
+    let Some(path) = fields.next() else {
+        return Ok(false);
+    };
+    let controller = std::path::Path::new(path).canonicalize().ok().as_deref()
+        == Some(executable.as_path())
+        && fields.collect::<Vec<_>>() == ["dashboard"];
+    if !watch.same_process()? {
+        return Ok(false);
+    }
+    Ok(controller)
+}
+
 /// `emulator -kill <pid>` helpers, found natively: the process table is filtered by command
 /// name, then only those candidates' arguments are read. A live candidate whose arguments
 /// cannot be read counts as a helper, so an unreadable process never ends the wait.

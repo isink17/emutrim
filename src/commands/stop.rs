@@ -24,6 +24,7 @@ struct WatchedProcess<'a> {
 enum ProcessRole {
     ConsoleOwner,
     CapturedParent,
+    PersistentController,
     ShutdownHelper,
 }
 
@@ -66,6 +67,9 @@ trait StopOps {
         false
     }
     fn process_parent_pid(&self, pid: u32) -> io::Result<Option<u32>>;
+    fn process_is_persistent_controller(&self, _pid: u32) -> io::Result<bool> {
+        Ok(false)
+    }
     fn shutdown_helper_pids(&self, pid: u32, deadline: Instant) -> io::Result<Vec<u32>>;
     fn watch_process(&self, pid: u32) -> io::Result<Box<dyn ProcessLiveness + '_>>;
     fn avd_exists(&self, name: &str) -> bool;
@@ -113,6 +117,10 @@ impl StopOps for SystemStopOps {
     }
     fn process_parent_pid(&self, pid: u32) -> io::Result<Option<u32>> {
         platform::process_parent_pid(pid)
+    }
+    #[cfg(target_os = "macos")]
+    fn process_is_persistent_controller(&self, pid: u32) -> io::Result<bool> {
+        platform::process_is_persistent_controller(pid)
     }
     fn shutdown_helper_pids(&self, pid: u32, deadline: Instant) -> io::Result<Vec<u32>> {
         platform::shutdown_helper_pids(pid, deadline)
@@ -379,9 +387,14 @@ fn stop_authenticated(
                 "emulator process ancestry changed before shutdown; refusing stop",
             ));
         }
+        let role = if ops.process_is_persistent_controller(parent_pid)? {
+            ProcessRole::PersistentController
+        } else {
+            ProcessRole::CapturedParent
+        };
         processes.0.push(WatchedProcess {
             pid: parent_pid,
-            role: ProcessRole::CapturedParent,
+            role,
             watch: parent,
         });
     }
@@ -614,6 +627,10 @@ fn role_alive(states: &[(ProcessRole, u32, ProcessState)], role: ProcessRole) ->
 
 fn process_required_for_completion(role: ProcessRole, pid: u32) -> bool {
     #[cfg(target_os = "macos")]
+    if role == ProcessRole::PersistentController {
+        return false;
+    }
+    #[cfg(target_os = "macos")]
     if role == ProcessRole::CapturedParent {
         if pid == 1 {
             // QEMU is reparented to launchd after EmuTrim exits. PID 1 is not
@@ -646,6 +663,7 @@ impl ProcessRole {
         match self {
             Self::ConsoleOwner => "console-owner",
             Self::CapturedParent => "captured-parent",
+            Self::PersistentController => "persistent-controller",
             Self::ShutdownHelper => "shutdown-helper",
         }
     }
@@ -705,6 +723,7 @@ mod tests {
         shutdown_helpers: RefCell<VecDeque<Vec<u32>>>,
         helper_timeout: bool,
         parent_pid: Option<u32>,
+        persistent_controller: bool,
         parent_process_states: RefCell<VecDeque<bool>>,
         watched_pids: RefCell<Vec<u32>>,
         exists: HashSet<String>,
@@ -789,6 +808,10 @@ mod tests {
 
         fn process_parent_pid(&self, _pid: u32) -> io::Result<Option<u32>> {
             Ok(self.parent_pid)
+        }
+
+        fn process_is_persistent_controller(&self, _pid: u32) -> io::Result<bool> {
+            Ok(self.persistent_controller)
         }
 
         fn sparse_shutdown_polls(&self) -> bool {
@@ -1034,6 +1057,30 @@ mod tests {
                 current_pid
             ));
         }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn verified_persistent_controller_does_not_block_separate_cli_stop() {
+        let ops = FakeOps {
+            process_states: RefCell::new([true, true, false].into()),
+            names: HashMap::from([(5554, "Pixel".into())]),
+            parent_pid: Some(84),
+            persistent_controller: true,
+            parent_process_states: RefCell::new(std::iter::repeat_n(true, 20).collect()),
+            ..Default::default()
+        };
+        ops.kills.borrow_mut().push(5554);
+        owners(&ops, 5554, [Some(42), Some(42), None]);
+        let result = stop_authenticated(
+            5554,
+            "emulator-5554",
+            42,
+            "Pixel",
+            &ops,
+            Duration::from_secs(3),
+        );
+        assert!(result.is_ok(), "{result:?}");
     }
 
     fn owners(ops: &FakeOps, port: u16, sequence: impl IntoIterator<Item = Option<u32>>) {
