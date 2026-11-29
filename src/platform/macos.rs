@@ -1133,6 +1133,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires a separately built EmuTrim binary and exclusive dashboard port"]
     fn native_controller_inspection_classifies_real_dashboard_process() {
         use std::io::{Read, Write};
         use std::net::TcpStream;
@@ -1156,12 +1157,15 @@ mod tests {
                 .and_then(|pid| pid.parse().ok())
         }
 
-        let binary = std::env::current_exe()
-            .unwrap()
-            .ancestors()
-            .map(|directory| directory.join("emutrim"))
-            .find(|path| path.is_file())
-            .expect("debug EmuTrim binary beside test harness");
+        let binary = PathBuf::from(
+            std::env::var_os("EMUTRIM_TEST_BINARY")
+                .expect("EMUTRIM_TEST_BINARY must name the clean-built candidate binary"),
+        );
+        assert!(
+            binary.is_file(),
+            "test binary does not exist: {}",
+            binary.display()
+        );
         let expected = binary.canonicalize().unwrap();
         assert!(
             listener_pid().is_none(),
