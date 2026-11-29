@@ -440,9 +440,28 @@ pub fn process_is_persistent_controller(pid: u32, captured_start: &str) -> io::R
     if !captured.same_process()? {
         return Ok(false);
     }
-    let executable = std::env::current_exe()?.canonicalize()?;
-    let actual = process_executable(pid)?.canonicalize()?;
-    let args = process_args(pid)?;
+    let executable = std::env::current_exe()
+        .and_then(|path| path.canonicalize())
+        .map_err(|error| {
+            io::Error::new(error.kind(), format!("controller executable path: {error}"))
+        })?;
+    let actual = process_executable(pid)
+        .and_then(|path| path.canonicalize())
+        .map_err(|error| {
+            io::Error::new(
+                error.kind(),
+                format!("controller PID {pid} executable identity: {error}"),
+            )
+        })?;
+    if actual != executable {
+        return Ok(false);
+    }
+    let args = process_args(pid).map_err(|error| {
+        io::Error::new(
+            error.kind(),
+            format!("controller PID {pid} argument inspection (KERN_PROCARGS2): {error}"),
+        )
+    })?;
     let controller = is_persistent_controller(&actual, &executable, &args);
     if !captured.same_process()? {
         return Ok(false);
@@ -467,14 +486,14 @@ fn process_executable(pid: u32) -> io::Result<PathBuf> {
     if length <= 0 || length as usize >= buffer.len() {
         return Err(io::Error::new(
             io::ErrorKind::NotFound,
-            "native executable identity unavailable",
+            format!("proc_pidpath returned invalid length {length} for PID {pid}"),
         ));
     }
     buffer.truncate(length as usize);
     Ok(PathBuf::from(String::from_utf8(buffer).map_err(|_| {
         io::Error::new(
             io::ErrorKind::InvalidData,
-            "native executable identity is not UTF-8",
+            format!("proc_pidpath returned non-UTF-8 path for PID {pid}"),
         )
     })?))
 }
@@ -1076,6 +1095,17 @@ mod tests {
             &executable,
             &args(&["/Applications/Emu Trim/emutrim", "status"])
         ));
+    }
+
+    #[test]
+    fn native_controller_inspection_uses_real_process_identity_before_arguments() {
+        let mut child = Command::new("/bin/sleep").arg("30").spawn().unwrap();
+        let watch = ProcessWatch::open(child.id()).unwrap();
+        assert!(!process_is_persistent_controller(child.id(), watch.start_time()).unwrap());
+        assert!(!process_is_persistent_controller(child.id(), "native-v1:1.000001").unwrap());
+        child.kill().unwrap();
+        child.wait().unwrap();
+        assert!(!process_is_persistent_controller(child.id(), watch.start_time()).unwrap());
     }
 
     #[test]

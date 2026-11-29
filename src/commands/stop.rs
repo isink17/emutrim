@@ -398,7 +398,9 @@ fn stop_authenticated(
             ));
         }
         #[cfg(target_os = "macos")]
-        let role = if ops.process_is_persistent_controller(
+        let role = if parent_pid == 1 || parent_pid == std::process::id() {
+            ProcessRole::CapturedParent
+        } else if ops.process_is_persistent_controller(
             parent_pid,
             parent.recorded_identity().ok_or_else(|| {
                 io::Error::new(
@@ -747,6 +749,8 @@ mod tests {
         parent_pid: Option<u32>,
         #[cfg(target_os = "macos")]
         persistent_controller: bool,
+        #[cfg(target_os = "macos")]
+        controller_checks: RefCell<u32>,
         parent_process_states: RefCell<VecDeque<bool>>,
         watched_pids: RefCell<Vec<u32>>,
         exists: HashSet<String>,
@@ -839,6 +843,7 @@ mod tests {
             _pid: u32,
             _start_time: &str,
         ) -> io::Result<bool> {
+            *self.controller_checks.borrow_mut() += 1;
             Ok(self.persistent_controller)
         }
 
@@ -1114,6 +1119,30 @@ mod tests {
             Duration::from_secs(3),
         );
         assert!(result.is_ok(), "{result:?}");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn system_and_current_parent_exemptions_skip_controller_inspection() {
+        for parent_pid in [1, std::process::id()] {
+            let ops = FakeOps {
+                process_states: RefCell::new([true, true, false].into()),
+                names: HashMap::from([(5554, "Pixel".into())]),
+                parent_pid: Some(parent_pid),
+                ..Default::default()
+            };
+            owners(&ops, 5554, [Some(42), Some(42), None]);
+            stop_authenticated(
+                5554,
+                "emulator-5554",
+                42,
+                "Pixel",
+                &ops,
+                Duration::from_secs(3),
+            )
+            .unwrap();
+            assert_eq!(*ops.controller_checks.borrow(), 0);
+        }
     }
 
     fn owners(ops: &FakeOps, port: u16, sequence: impl IntoIterator<Item = Option<u32>>) {
