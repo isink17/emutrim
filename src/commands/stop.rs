@@ -28,6 +28,7 @@ struct WatchedProcess<'a> {
 enum ProcessRole {
     ConsoleOwner,
     CapturedParent,
+    #[cfg(target_os = "macos")]
     PersistentController,
     ShutdownHelper,
 }
@@ -75,6 +76,7 @@ trait StopOps {
         false
     }
     fn process_parent_pid(&self, pid: u32) -> io::Result<Option<u32>>;
+    #[cfg(target_os = "macos")]
     fn process_is_persistent_controller(&self, _pid: u32, _start_time: &str) -> io::Result<bool> {
         Ok(false)
     }
@@ -395,6 +397,7 @@ fn stop_authenticated(
                 "emulator process ancestry changed before shutdown; refusing stop",
             ));
         }
+        #[cfg(target_os = "macos")]
         let role = if ops.process_is_persistent_controller(
             parent_pid,
             parent.recorded_identity().ok_or_else(|| {
@@ -408,6 +411,8 @@ fn stop_authenticated(
         } else {
             ProcessRole::CapturedParent
         };
+        #[cfg(not(target_os = "macos"))]
+        let role = ProcessRole::CapturedParent;
         processes.0.push(WatchedProcess {
             pid: parent_pid,
             role,
@@ -679,6 +684,7 @@ impl ProcessRole {
         match self {
             Self::ConsoleOwner => "console-owner",
             Self::CapturedParent => "captured-parent",
+            #[cfg(target_os = "macos")]
             Self::PersistentController => "persistent-controller",
             Self::ShutdownHelper => "shutdown-helper",
         }
@@ -739,6 +745,7 @@ mod tests {
         shutdown_helpers: RefCell<VecDeque<Vec<u32>>>,
         helper_timeout: bool,
         parent_pid: Option<u32>,
+        #[cfg(target_os = "macos")]
         persistent_controller: bool,
         parent_process_states: RefCell<VecDeque<bool>>,
         watched_pids: RefCell<Vec<u32>>,
@@ -826,6 +833,7 @@ mod tests {
             Ok(self.parent_pid)
         }
 
+        #[cfg(target_os = "macos")]
         fn process_is_persistent_controller(
             &self,
             _pid: u32,
