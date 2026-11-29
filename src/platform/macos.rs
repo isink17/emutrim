@@ -436,15 +436,28 @@ pub fn process_parent_pid(pid: u32) -> io::Result<Option<u32>> {
 
 /// True only for a live EmuTrim process running the persistent dashboard command.
 pub fn process_is_persistent_controller(pid: u32, captured_start: &str) -> io::Result<bool> {
-    let captured = ProcessWatch::recorded(pid, captured_start);
-    if !captured.same_process()? {
-        return Ok(false);
-    }
     let executable = std::env::current_exe()
         .and_then(|path| path.canonicalize())
         .map_err(|error| {
             io::Error::new(error.kind(), format!("controller executable path: {error}"))
         })?;
+    process_is_persistent_controller_with_expected(pid, captured_start, &executable)
+}
+
+fn process_is_persistent_controller_with_expected(
+    pid: u32,
+    captured_start: &str,
+    executable: &std::path::Path,
+) -> io::Result<bool> {
+    let captured = ProcessWatch::recorded(pid, captured_start);
+    if !captured.same_process().map_err(|error| {
+        io::Error::new(
+            error.kind(),
+            format!("controller PID {pid} captured identity check: {error}"),
+        )
+    })? {
+        return Ok(false);
+    }
     let actual = process_executable(pid)
         .and_then(|path| path.canonicalize())
         .map_err(|error| {
@@ -463,7 +476,12 @@ pub fn process_is_persistent_controller(pid: u32, captured_start: &str) -> io::R
         )
     })?;
     let controller = is_persistent_controller(&actual, &executable, &args);
-    if !captured.same_process()? {
+    if !captured.same_process().map_err(|error| {
+        io::Error::new(
+            error.kind(),
+            format!("controller PID {pid} post-argument identity check: {error}"),
+        )
+    })? {
         return Ok(false);
     }
     Ok(controller)
@@ -1106,6 +1124,57 @@ mod tests {
         child.kill().unwrap();
         child.wait().unwrap();
         assert!(!process_is_persistent_controller(child.id(), watch.start_time()).unwrap());
+    }
+
+    #[test]
+    fn native_controller_inspection_classifies_real_dashboard_process() {
+        use std::io::{Read, Write};
+        use std::net::TcpStream;
+
+        let binary = std::env::current_exe()
+            .unwrap()
+            .ancestors()
+            .map(|directory| directory.join("emutrim"))
+            .find(|path| path.is_file())
+            .expect("debug EmuTrim binary beside test harness");
+        let expected = binary.canonicalize().unwrap();
+        let child = Command::new(&binary).arg("dashboard").spawn().unwrap();
+        struct ChildGuard(std::process::Child);
+        impl Drop for ChildGuard {
+            fn drop(&mut self) {
+                let _ = self.0.kill();
+                let _ = self.0.wait();
+            }
+        }
+        let child = ChildGuard(child);
+        let watch = ProcessWatch::open(child.0.id()).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while TcpStream::connect(("127.0.0.1", 8765)).is_err() {
+            assert!(
+                Instant::now() < deadline,
+                "dashboard did not become responsive"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(process_is_persistent_controller_with_expected(
+            child.0.id(),
+            watch.start_time(),
+            &expected
+        )
+        .unwrap());
+        assert!(!process_is_persistent_controller_with_expected(
+            child.0.id(),
+            "native-v1:1.000001",
+            &expected
+        )
+        .unwrap());
+        let mut request = TcpStream::connect(("127.0.0.1", 8765)).unwrap();
+        request
+            .write_all(b"GET / HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
+            .unwrap();
+        let mut response = String::new();
+        request.read_to_string(&mut response).unwrap();
+        assert!(response.starts_with("HTTP/1.1 200 OK"));
     }
 
     #[test]
