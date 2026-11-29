@@ -475,7 +475,7 @@ fn process_is_persistent_controller_with_expected(
             format!("controller PID {pid} argument inspection (KERN_PROCARGS2): {error}"),
         )
     })?;
-    let controller = is_persistent_controller(&actual, &executable, &args);
+    let controller = is_persistent_controller(&actual, executable, &args);
     if !captured.same_process().map_err(|error| {
         io::Error::new(
             error.kind(),
