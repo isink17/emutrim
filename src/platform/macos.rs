@@ -501,10 +501,19 @@ fn process_executable(pid: u32) -> io::Result<PathBuf> {
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "invalid process PID"))?;
     let mut buffer = vec![0u8; 4096];
     let length = unsafe { proc_pidpath(pid, buffer.as_mut_ptr().cast(), buffer.len() as u32) };
-    if length <= 0 || length as usize >= buffer.len() {
+    if length <= 0 {
         return Err(io::Error::new(
-            io::ErrorKind::NotFound,
-            format!("proc_pidpath returned invalid length {length} for PID {pid}"),
+            io::ErrorKind::Other,
+            format!(
+                "proc_pidpath failed for PID {pid}: {}",
+                io::Error::last_os_error()
+            ),
+        ));
+    }
+    if length as usize >= buffer.len() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("proc_pidpath returned truncated length {length} for PID {pid}"),
         ));
     }
     buffer.truncate(length as usize);
@@ -1131,6 +1140,18 @@ mod tests {
         use std::io::{Read, Write};
         use std::net::TcpStream;
 
+        fn listener_pid() -> Option<u32> {
+            let output = Command::new(LSOF)
+                .args(["-nP", "-a", "-iTCP:8765", "-sTCP:LISTEN", "-t"])
+                .output()
+                .unwrap();
+            String::from_utf8(output.stdout)
+                .unwrap()
+                .lines()
+                .next()
+                .and_then(|pid| pid.parse().ok())
+        }
+
         let binary = std::env::current_exe()
             .unwrap()
             .ancestors()
@@ -1138,6 +1159,10 @@ mod tests {
             .find(|path| path.is_file())
             .expect("debug EmuTrim binary beside test harness");
         let expected = binary.canonicalize().unwrap();
+        assert!(
+            listener_pid().is_none(),
+            "dashboard port 8765 already occupied"
+        );
         let child = Command::new(&binary).arg("dashboard").spawn().unwrap();
         struct ChildGuard(std::process::Child);
         impl Drop for ChildGuard {
@@ -1156,6 +1181,7 @@ mod tests {
             );
             std::thread::sleep(Duration::from_millis(20));
         }
+        assert_eq!(listener_pid(), Some(child.0.id()));
         assert!(process_is_persistent_controller_with_expected(
             child.0.id(),
             watch.start_time(),
@@ -1175,6 +1201,27 @@ mod tests {
         let mut response = String::new();
         request.read_to_string(&mut response).unwrap();
         assert!(response.starts_with("HTTP/1.1 200 OK"));
+
+        use std::os::unix::process::CommandExt;
+        let mut spoofed = Command::new(&binary);
+        spoofed.arg("dashboard").arg0("spoofed-emutrim");
+        let spoofed = ChildGuard(spoofed.spawn().unwrap());
+        let spoofed_watch = ProcessWatch::open(spoofed.0.id()).unwrap();
+        assert!(process_is_persistent_controller_with_expected(
+            spoofed.0.id(),
+            spoofed_watch.start_time(),
+            &expected
+        )
+        .unwrap());
+        let mut other = Command::new(&binary);
+        other.arg("dashboard").arg("--not-dashboard");
+        let other = ChildGuard(other.spawn().unwrap());
+        assert!(!process_is_persistent_controller_with_expected(
+            other.0.id(),
+            ProcessWatch::open(other.0.id()).unwrap().start_time(),
+            &expected
+        )
+        .unwrap_or(false));
     }
 
     #[test]
