@@ -1136,6 +1136,13 @@ mod tests {
     fn native_controller_inspection_classifies_real_dashboard_process() {
         use std::io::{Read, Write};
         use std::net::TcpStream;
+        use std::sync::{Mutex, OnceLock};
+
+        static DASHBOARD_TEST_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+        let _lock = DASHBOARD_TEST_LOCK
+            .get_or_init(|| Mutex::new(()))
+            .lock()
+            .unwrap();
 
         fn listener_pid() -> Option<u32> {
             let output = Command::new(LSOF)
@@ -1218,7 +1225,7 @@ mod tests {
             ProcessWatch::open(other.0.id()).unwrap().start_time(),
             &expected
         )
-        .unwrap_or(false));
+        .unwrap());
     }
 
     #[test]
