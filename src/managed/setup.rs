@@ -967,7 +967,7 @@ fn reject_reparse_ancestors(path: &Path) -> io::Result<()> {
     Ok(())
 }
 
-fn package_installed(layout: &Layout, package: &str) -> io::Result<bool> {
+pub(super) fn package_installed(layout: &Layout, package: &str) -> io::Result<bool> {
     let path = match package {
         "cmdline-tools;latest" => avdmanager_path(&layout.sdk),
         "platform-tools" => {

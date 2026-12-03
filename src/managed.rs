@@ -1354,6 +1354,37 @@ pub(crate) fn setup_named(layout: &Layout, name: &str, image: Option<&str>) -> i
     )
 }
 
+pub(crate) fn configured_images(layout: &Layout) -> io::Result<Vec<(String, bool)>> {
+    let bytes = fs::read(&layout.manifest)?;
+    let manifest: serde_json::Value = serde_json::from_slice(&bytes)
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+    let mut images = std::collections::BTreeSet::new();
+    if let Some(image) = manifest
+        .get("system_image")
+        .and_then(serde_json::Value::as_str)
+    {
+        images.insert(image.to_owned());
+    }
+    if let Some(values) = manifest
+        .get("avd_images")
+        .and_then(serde_json::Value::as_object)
+    {
+        values
+            .values()
+            .filter_map(serde_json::Value::as_str)
+            .for_each(|image| {
+                images.insert(image.to_owned());
+            });
+    }
+    images
+        .into_iter()
+        .map(|image| {
+            let installed = setup::package_installed(layout, &image)?;
+            Ok((image, installed))
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -791,6 +791,8 @@ const LIVE_SCRIPT: &str = r#"
     if (instance.serial) { if (!parts.serial.matches('code')) { const code = child('code'); parts.serial.replaceWith(code); parts.serial = code; } text(parts.serial, instance.serial); }
     else { if (parts.serial.matches('code')) { const replacement = parts.serial.parentElement; text(replacement, '—'); parts.serial = replacement; } else text(parts.serial, '—'); }
     text(parts.state, instance.lifecycle);
+    const lifecycleTone = {ready: 'good', stopped: 'neutral', failed: 'bad', unknown: 'bad'}[instance.lifecycle] || 'warn';
+    parts.state.className = `pill ${lifecycleTone}`;
     const status = row.querySelector('[data-control-status]');
     if (!instance.active_operation && row.dataset.operationUnavailable) {
       status.textContent = 'operation result unavailable';
@@ -867,12 +869,37 @@ const LIVE_SCRIPT: &str = r#"
     if (error) { error.hidden = !data.stale; error.textContent = data.stale ? 'The latest collection is stale; values may no longer be current.' : ''; }
     document.body.classList.toggle('stale', Boolean(data.stale));
   };
+  const pendingOperations = new Map();
+  const operationResults = document.querySelector('[data-operation-results]');
+  const showOperationResult = (entry, message, bad = false) => {
+    if (!operationResults) return;
+    const item = child('div', `operation-result ${bad ? 'bad' : 'good'}`);
+    item.textContent = `${entry.operation} ${entry.avd}: ${message}`;
+    operationResults.prepend(item);
+  };
+  const settleOperation = (operationId, result) => {
+    const entry = pendingOperations.get(operationId);
+    if (!entry || result.state === 'running' || result.state === 'queued') return;
+    pendingOperations.delete(operationId);
+    const row = entry.row && entry.row.isConnected ? entry.row : null;
+    if (row && row.dataset.operationId === operationId) {
+      delete row.dataset.pending;
+      delete row.dataset.operationId;
+      if (result.state === 'unavailable') row.dataset.operationUnavailable = '1';
+      const status = row.querySelector('[data-control-status]');
+      if (status) status.textContent = result.state === 'succeeded' ? 'operation succeeded' : result.state === 'unavailable' ? 'operation result unavailable' : (result.error || 'operation failed');
+      const addStatus = row.querySelector('[data-add-status]');
+      if (addStatus) addStatus.textContent = result.state === 'succeeded' ? 'Device added.' : result.state === 'unavailable' ? 'Add result unavailable.' : (result.error || 'Add failed');
+      row.querySelector('input')?.removeAttribute('disabled');
+      row.querySelector('button[type="submit"]')?.removeAttribute('disabled');
+    }
+    showOperationResult(entry, result.state === 'succeeded' ? 'succeeded' : result.state === 'unavailable' ? 'result unavailable' : (result.error || 'failed'), result.state !== 'succeeded');
+  };
   let refreshInFlight = false;
   let refreshQueued = false;
   let refreshTimer = null;
   let refreshSequence = 0;
-  const settlePending = () => Promise.all([...document.querySelectorAll('tr[data-pending][data-operation-id]')].map((row) => {
-    const operationId = row.dataset.operationId;
+  const settlePending = () => Promise.all([...pendingOperations].map(([operationId]) => {
     return fetch(`/api/operations/${encodeURIComponent(operationId)}`, {cache: 'no-store'})
       .then((response) => {
         if (response.status === 404) return {state: 'unavailable'};
@@ -880,34 +907,7 @@ const LIVE_SCRIPT: &str = r#"
         return response.json();
       })
       .then((result) => {
-        if (row.dataset.operationId !== operationId || !result) return;
-        if (result.state === 'unavailable') {
-          delete row.dataset.pending;
-          delete row.dataset.operationId;
-          row.dataset.operationUnavailable = '1';
-          const status = row.querySelector('[data-control-status]');
-          if (status) status.textContent = 'operation result unavailable';
-          refresh();
-          return;
-        }
-        if (!['succeeded', 'failed'].includes(result.state)) return;
-        delete row.dataset.pending;
-        delete row.dataset.operationId;
-        const status = row.querySelector('[data-control-status]');
-        if (status) status.textContent = result.state === 'succeeded' ? 'operation succeeded' : (result.error || 'operation failed');
-      }).catch(() => {});
-  }));
-  const settleAdd = () => Promise.all([...document.querySelectorAll('[data-add-device][data-operation-id]')].map((form) => {
-    const operationId = form.dataset.operationId;
-    return fetch(`/api/operations/${encodeURIComponent(operationId)}`, {cache: 'no-store'})
-      .then((response) => response.status === 404 ? {state: 'unavailable'} : response.ok ? response.json() : Promise.reject(new Error('operation result unavailable')))
-      .then((result) => {
-        if (form.dataset.operationId !== operationId || !result || !['succeeded', 'failed', 'unavailable'].includes(result.state)) return;
-        delete form.dataset.operationId;
-        const status = form.querySelector('[data-add-status]');
-        if (status) status.textContent = result.state === 'succeeded' ? 'Device added.' : result.state === 'unavailable' ? 'Add result unavailable.' : (result.error || 'Add failed');
-        form.querySelector('input').disabled = false;
-        form.querySelector('button[type="submit"]').disabled = false;
+        settleOperation(operationId, result);
       }).catch(() => {});
   }));
   const scheduleRefresh = () => {
@@ -921,7 +921,7 @@ const LIVE_SCRIPT: &str = r#"
     const sequence = ++refreshSequence;
     fetch('/api/fleet', { cache: 'no-store' })
     .then((response) => response.ok ? response.json() : Promise.reject(new Error('collection unavailable')))
-    .then((data) => { if (sequence === refreshSequence) update(data); return Promise.all([settlePending(), settleAdd()]); })
+    .then((data) => { if (sequence === refreshSequence) update(data); return settlePending(); })
     .catch(() => {
       const error = document.querySelector('[data-live-error]');
       if (error) { error.hidden = false; error.textContent = 'Live update failed; showing the last collected values.'; }
@@ -935,8 +935,8 @@ const LIVE_SCRIPT: &str = r#"
   };
   const imageSelect = document.querySelector('[data-add-device] select');
   if (imageSelect) fetch('/api/managed/images', {cache: 'no-store'}).then((response) => response.ok ? response.json() : Promise.reject(new Error('installed image list unavailable'))).then((data) => {
-    (data.images || []).forEach((image) => { const option = document.createElement('option'); option.value = image; option.textContent = image; imageSelect.append(option); });
-    imageSelect.disabled = !(data.images || []).length;
+    (data.images || []).forEach((image) => { const option = document.createElement('option'); option.value = image.name; option.textContent = image.installed ? image.name : `${image.name} (not installed)`; option.disabled = !image.installed; imageSelect.append(option); });
+    imageSelect.disabled = !(data.images || []).some((image) => image.installed);
   }).catch(() => { imageSelect.disabled = true; });
   refresh();
   document.addEventListener('click', (event) => {
@@ -961,9 +961,10 @@ const LIVE_SCRIPT: &str = r#"
       const data = await response.json();
       if (!response.ok) throw new Error(data.error || 'operation rejected');
       row.dataset.operationId = data.operation_id;
+      pendingOperations.set(data.operation_id, {row, avd: button.dataset.avd, operation});
       status.textContent = `${operation} started; progress is shown in the row.`;
       refresh();
-    }).catch((error) => { delete row.dataset.pending; status.textContent = error.message; refresh(); });
+    }).catch((error) => { delete row.dataset.pending; status.textContent = error.message; });
   });
   document.addEventListener('submit', (event) => {
     const form = event.target.closest('[data-add-device]');
@@ -979,7 +980,7 @@ const LIVE_SCRIPT: &str = r#"
     submit.disabled = true;
     status.textContent = 'Add requested…';
     fetch('/api/managed/avds', { method: 'POST', headers: {'Content-Type':'application/json', 'X-CSRF-Token': document.body.dataset.csrf}, body: JSON.stringify({name, image: image.value || undefined}) })
-      .then(async (response) => { const data = await response.json(); if (!response.ok) throw new Error(data.error || 'add rejected'); form.dataset.operationId = data.operation_id; status.textContent = 'Add started; waiting for setup result…'; input.value = ''; })
+      .then(async (response) => { const data = await response.json(); if (!response.ok) throw new Error(data.error || 'add rejected'); form.dataset.operationId = data.operation_id; pendingOperations.set(data.operation_id, {row: form, avd: name, operation: 'add'}); status.textContent = 'Add started; waiting for setup result…'; input.value = ''; })
       .catch((error) => { delete form.dataset.operationId; input.disabled = false; submit.disabled = false; status.textContent = error.message; refresh(); });
   });
 })();
@@ -1100,7 +1101,7 @@ fn render(snapshot: Option<&Snapshot>, now: Instant, now_unix: u64) -> String {
     } else {
         rows
     };
-    let table = format!("{add_form}<div class=\"scroll\"><table><thead><tr><th>AVD</th><th>Target</th><th>Lifecycle</th><th>Operation</th><th class=\"num\">CPU</th><th class=\"num\">Host memory</th><th class=\"num\">Guest RAM</th></tr></thead><tbody data-live-rows>{rows}</tbody></table></div>");
+    let table = format!("{add_form}<div data-operation-results aria-live=\"polite\"></div><div class=\"scroll\"><table><thead><tr><th>AVD</th><th>Target</th><th>Lifecycle</th><th>Operation</th><th class=\"num\">CPU</th><th class=\"num\">Host memory</th><th class=\"num\">Guest RAM</th></tr></thead><tbody data-live-rows>{rows}</tbody></table></div>");
     page(
         "",
         &format!(
@@ -1576,31 +1577,13 @@ fn safe_error(error: &str) -> String {
 }
 
 fn installed_images() -> String {
-    let mut images = BTreeSet::new();
-    if let Ok(layout) = Layout::resolve() {
-        if let Ok(bytes) = std::fs::read(layout.manifest) {
-            if let Ok(manifest) = serde_json::from_slice::<serde_json::Value>(&bytes) {
-                if let Some(image) = manifest
-                    .get("system_image")
-                    .and_then(serde_json::Value::as_str)
-                {
-                    images.insert(image.to_owned());
-                }
-                if let Some(values) = manifest
-                    .get("avd_images")
-                    .and_then(serde_json::Value::as_object)
-                {
-                    values
-                        .values()
-                        .filter_map(serde_json::Value::as_str)
-                        .for_each(|image| {
-                            images.insert(image.to_owned());
-                        });
-                }
-            }
-        }
-    }
-    serde_json::json!({"images": images.into_iter().collect::<Vec<_>>() }).to_string()
+    let images = Layout::resolve()
+        .and_then(|layout| managed::configured_images(&layout))
+        .unwrap_or_default()
+        .into_iter()
+        .map(|(name, installed)| serde_json::json!({"name": name, "installed": installed}))
+        .collect::<Vec<_>>();
+    serde_json::json!({"images": images}).to_string()
 }
 
 #[cfg(test)]
