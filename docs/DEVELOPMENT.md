@@ -4,7 +4,19 @@ Daily development runs on the local host. On Apple Silicon macOS the local check
 
 ## Development environment
 
-`scripts/dev-env.sh` keeps generated files in one ignored directory, `.emutrim-dev/`, at the root of the current worktree. It only sets environment variables for the invoking shell or command. It does not edit shell startup files, start ADB or an emulator, or delete anything.
+`scripts/dev-env.sh` keeps build, temporary, and per-worktree logs in one ignored directory, `.emutrim-dev/`, at the root of the current worktree. Managed runtime state can instead be shared explicitly. It only sets environment variables for the invoking shell or command. It does not edit shell startup files, start ADB or an emulator, or delete anything.
+
+Resolution precedence: explicit `EMUTRIM_HOME`, then explicit `EMUTRIM_RUNTIME_ROOT`, then the current worktree `.emutrim-dev`. The script tracks the value it generated, so repeated sourcing across worktrees and mode changes replaces only its previous generated value; a different user-supplied `EMUTRIM_HOME` remains authoritative.
+
+Shared local configuration:
+
+```sh
+export EMUTRIM_RUNTIME_ROOT=/path/to/emutrim-runtime
+export EMUTRIM_EVIDENCE_ROOT=/path/to/emutrim-evidence
+source scripts/dev-env.sh
+```
+
+Do not commit owner-specific paths. Use equivalent paths on other hosts. `EMUTRIM_DEV_ROOT`, `CARGO_TARGET_DIR`, and `TMPDIR` remain worktree-local even when `EMUTRIM_HOME` is shared. Persistent acceptance evidence belongs in `EMUTRIM_EVIDENCE_ROOT`, never only in `/tmp` or a disposable worktree.
 
 ```sh
 scripts/dev-env.sh                    # print paths and disk usage
@@ -14,14 +26,14 @@ source scripts/dev-env.sh             # bash/zsh: export into the current shell
 
 | Path | Variable | Contents |
 | --- | --- | --- |
-| `.emutrim-dev/` | `EMUTRIM_HOME`, `EMUTRIM_DEV_ROOT` | EmuTrim test-lab root |
-| `.emutrim-dev/managed/` | via `EMUTRIM_HOME` | Managed SDK, AVDs, emulator home, manifest. Created only by `emutrim managed setup` |
-| `.emutrim-dev/evidence/` | via `EMUTRIM_HOME` | Test evidence, listed by `emutrim devices` and never cleanup-eligible |
+| `.emutrim-dev/` | `EMUTRIM_DEV_ROOT` | Per-worktree build/temp/log root |
+| `EMUTRIM_HOME/managed/` | `EMUTRIM_HOME` | Shared or isolated managed SDK, AVDs, emulator home, manifest. Created only by `emutrim managed setup` |
+| `EMUTRIM_EVIDENCE_ROOT/` | `EMUTRIM_EVIDENCE_ROOT` | Persistent evidence independent of worktrees |
 | `.emutrim-dev/build/` | `CARGO_TARGET_DIR` | Cargo build output |
 | `.emutrim-dev/tmp/` | `TMPDIR` | Temporary files from cargo, rustc and tests |
 | `.emutrim-dev/logs/` | | Command transcripts you choose to keep |
 
-The variables are scoped to that shell or command. They do not change the production default (`~/.emutrim`).
+The variables are scoped to that shell or command. They do not change the production default (`~/.emutrim`) unless explicitly configured.
 
 The script deliberately leaves `ANDROID_HOME`, `ANDROID_SDK_ROOT`, `ANDROID_AVD_HOME` and `ANDROID_USER_HOME` unset:
 

@@ -11,6 +11,7 @@
 - Inspect callers and nearby tests before editing. Make the smallest coherent safe patch; preserve current architecture unless evidence requires change.
 - Use RTK-condensed output where the global integration provides it; re-run raw whenever exit codes, warnings, or failures need full fidelity. Keep agent prose terse (Caveman) and changes minimal (Ponytail), but never drop failures, test counts, SHAs, blockers, tests, or ownership checks.
 - Local development: run cargo through `scripts/dev-env.sh` so generated files stay in the ignored `.emutrim-dev/` (`docs/DEVELOPMENT.md`). Architecture: `docs/ARCHITECTURE.md`; test layers and qualification levels: `docs/TESTING.md`.
+- Shared runtime: explicit `EMUTRIM_HOME` wins, then `EMUTRIM_RUNTIME_ROOT`, then per-worktree `.emutrim-dev`. Keep `EMUTRIM_DEV_ROOT`, `CARGO_TARGET_DIR`, and `TMPDIR` per-worktree. Store persistent evidence through explicit `EMUTRIM_EVIDENCE_ROOT`; never make `/tmp` or a disposable worktree the only evidence copy.
 - Run targeted checks while iterating. For meaningful code changes, run applicable full checks before closeout: `cargo fmt --check`, `cargo test`, `cargo clippy --all-targets --all-features -- -D warnings`, `cargo build --release`.
 - Do not add dependencies, async runtimes, or frameworks without demonstrated need.
 
