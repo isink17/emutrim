@@ -264,7 +264,9 @@ fn render_escapes_untrusted_values_and_has_no_untrusted_controls_or_scripts() {
     assert!(html.contains("data-live-error"));
     assert!(LIVE_SCRIPT.contains("Live update failed; showing the last collected values."));
     assert!(!html.contains("<img"));
-    assert!(!html.contains("<form") && !html.contains("<button"));
+    assert!(html.contains("data-add-device"));
+    assert!(html.contains("Add device"));
+    assert!(html.contains("Remove device"));
     assert!(html.contains("last start <span class=\"pill bad\">failed</span> 10s ago"));
 }
 

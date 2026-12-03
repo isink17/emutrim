@@ -1342,6 +1342,17 @@ fn setup(layout: &Layout, request: setup::Request) -> io::Result<()> {
     setup::run(layout, &request)
 }
 
+/// Adds or repairs one managed AVD through the same locked setup path as the CLI.
+pub(crate) fn setup_named(layout: &Layout, name: &str) -> io::Result<()> {
+    setup(
+        layout,
+        setup::Request {
+            name: Some(name.to_owned()),
+            image: None,
+        },
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

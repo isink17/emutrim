@@ -20,7 +20,7 @@ Code: `src/lifecycle.rs`, `src/commands/{stop,reset,clear}.rs`, `src/managed/`, 
 
 - Unit tests, `cargo` checks, and `--help` never need a real ADB server or emulator. Use `src/adb/test_support.rs` and temporary directories.
 - Do not start ADB, launch an emulator, run `start`, `stop`, `slim`, `restore`, `reset --yes`, `clear --yes`, `managed setup`, or `managed clean --yes` unless the owner asked for that exact action in this session.
-- Runtime experiments use the disposable dev root from `scripts/dev-env.sh` (`EMUTRIM_HOME=.emutrim-dev`), never `~/.emutrim`, Android Studio SDKs, or user AVDs.
+- Runtime experiments use a disposable EmuTrim dev root from `scripts/dev-env.sh`; an explicitly owner-configured shared disposable root through `EMUTRIM_RUNTIME_ROOT` is allowed when its SDK, AVDs and manifest are verified, and must never be confused with `~/.emutrim`, Android Studio SDKs, or user AVDs.
 - Never delete evidence, AVDs, or managed payloads to get past a failure. Report the blocker with the exact command and output.
 - Keep acceptance evidence under the persistent configured evidence root, independent of all worktrees and `/tmp`.
 - Windows ET-4/ET-21/ET-22 runtime acceptance and WHPX diagnosis are Windows-only and need fresh owner authorization; see `emutrim-release-qualification`.

@@ -1,4 +1,4 @@
-//! Read-only loopback fleet dashboard over the ET-14 control status.
+//! Loopback fleet dashboard over the ET-14 control status; external AVDs remain read-only.
 //!
 //! A collector thread derives `control` status and samples host resources every
 //! `COLLECT_INTERVAL`; HTTP requests only render the latest snapshot, so a page never waits
@@ -190,6 +190,8 @@ fn execute_operation(job: OperationJob) {
             )
             .map(|_| ()),
             "reset" => control::reset(&job.avd, None, &crate::lifecycle::print_progress),
+            "remove" => control::clear(&job.avd).map(|_| ()),
+            "add" => managed::setup_named(&Layout::resolve()?, &job.avd).map_err(Into::into),
             _ => unreachable!(),
         }
     }));
@@ -666,9 +668,12 @@ fn instance_row(
         let buttons = instance.operations.iter().filter(|availability| matches!(availability.operation, control::Control::Start | control::Control::Stop | control::Control::Restart | control::Control::Reset)).map(|availability| format!(
             "<button class=\"control control-{}\" data-operation=\"{}\" data-avd=\"{}\" {}>{}</button>",
             kebab(&availability.operation), kebab(&availability.operation), esc(&instance.avd),
-            if availability.available { "" } else { "disabled" }, kebab(&availability.operation)
+            if availability.available { "" } else { "disabled" }, control_label(&kebab(&availability.operation))
         )).collect::<String>();
-        format!("<div class=\"controls\" data-controls>{buttons}</div><div class=\"control-status muted small\" data-control-status aria-live=\"polite\"></div>")
+        let remove =
+            matches!(instance.lifecycle, Lifecycle::Stopped) && instance.active_operation.is_none();
+        let remove = format!("<button class=\"control control-remove\" data-operation=\"remove\" data-avd=\"{}\" {}>Remove device</button>", esc(&instance.avd), if remove { "" } else { "disabled" });
+        format!("<div class=\"controls\" data-controls>{buttons}{remove}</div><div class=\"control-status muted small\" data-control-status aria-live=\"polite\"></div>")
     };
     format!(
         "<tr data-instance-key=\"{}\" class=\"{}\"><td><div class=\"avd\">{}</div><div class=\"tags\">{ownership}<span class=\"muted small\">API {}</span></div></td><td>{target}</td><td>{state}{reasons}</td><td>{controls}<div class=\"operation\">{}</div></td>{}<td class=\"num\">{}</td></tr>",
@@ -682,6 +687,13 @@ fn instance_row(
             .ram_mb
             .map_or_else(|| "<span class=\"muted\">—</span>".into(), |ram| format!("{ram} MB")),
     )
+}
+
+fn control_label(operation: &str) -> &str {
+    match operation {
+        "reset" => "Reset data",
+        other => other,
+    }
 }
 
 fn card(label: &str, value: &str, note: &str) -> String {
@@ -705,6 +717,7 @@ h1{font-size:1.5rem;letter-spacing:-.02em;margin:0}.brand{font:600 .72rem var(--
 .tags{display:flex;gap:6px;align-items:center;margin-top:4px;flex-wrap:wrap}.external td{background:color-mix(in srgb,var(--ext-bg) 48%,transparent)}tr.external td:first-child{box-shadow:inset 3px 0 var(--ext)}
 .pill{display:inline-block;border:1px solid currentColor;border-radius:3px;padding:1px 5px;font-size:.7rem;font-weight:600;white-space:nowrap}.pill.good{background:var(--good-bg);color:var(--good)}.pill.warn{background:var(--warn-bg);color:var(--warn)}.pill.bad{background:var(--bad-bg);color:var(--bad)}.pill.neutral{background:var(--raised);color:var(--muted)}.pill.ext{background:var(--ext-bg);color:var(--ext)}
 .controls{display:flex;gap:6px;flex-wrap:wrap;margin-bottom:4px}.control{min-height:30px;padding:4px 8px;border:1px solid var(--border);border-radius:4px;background:var(--surface);color:var(--text);font:600 .72rem var(--mono);cursor:pointer;text-transform:capitalize}.control:hover:not(:disabled),.control:focus-visible{border-color:var(--accent);color:var(--accent)}.control:disabled{opacity:.45;cursor:not-allowed}.control-reset{color:var(--bad)}
+.add-device{display:flex;align-items:center;gap:8px;flex-wrap:wrap;padding:10px 11px;border-bottom:1px solid var(--border)}.add-device input{min-height:30px;padding:4px 8px;border:1px solid var(--border);border-radius:4px;background:var(--surface);color:var(--text);font: .8rem var(--mono)}.add-device button{min-height:30px;padding:4px 8px;border:1px solid var(--accent);border-radius:4px;background:var(--accent);color:white;font-weight:600;cursor:pointer}
 .muted{color:var(--muted)}.small{font-size:.75rem}.na{color:var(--warn);border-bottom:1px dotted currentColor;cursor:help;font-size:.8rem}.reasons{margin:4px 0 0;padding-left:16px;color:var(--muted);font-size:.75rem}.empty{padding:24px;text-align:center;color:var(--muted)}footer{color:var(--muted);font-size:.75rem;margin-top:12px}td code{white-space:nowrap}
 @media(max-width:1100px){.cards{grid-template-columns:repeat(4,minmax(0,1fr))}}@media(max-width:640px){main{padding:16px 12px 32px}header{align-items:flex-start;flex-direction:column}.meta{text-align:left}.cards{grid-template-columns:repeat(2,minmax(0,1fr))}.value{font-size:1.15rem}}
 @media(prefers-reduced-motion:reduce){*{scroll-behavior:auto!important;transition:none!important;animation:none!important}}
@@ -751,6 +764,10 @@ const LIVE_SCRIPT: &str = r#"
     const status = child('div', 'control-status muted small');
     status.dataset.controlStatus = '';
     operation.append(status);
+    const remove = child('button', 'control control-remove');
+    remove.dataset.operation = 'remove';
+    remove.textContent = 'Remove device';
+    controls.append(remove);
     row.append(first, target, state, operation, child('td', 'num'), child('td', 'num'), child('td', 'num'));
     const tags = first.lastChild;
     tags.append(child('span'), child('span', 'muted small'));
@@ -784,7 +801,7 @@ const LIVE_SCRIPT: &str = r#"
           const button = child('button', `control control-${availability.operation}`);
           button.dataset.operation = availability.operation;
           button.dataset.avd = instance.avd;
-          button.textContent = availability.operation;
+          button.textContent = availability.operation === 'reset' ? 'Reset data' : availability.operation;
           controls.append(button);
         });
       }
@@ -794,6 +811,15 @@ const LIVE_SCRIPT: &str = r#"
         button.disabled = !availability || !availability.available || Boolean(row.dataset.pending);
         button.title = availability?.reason || '';
       });
+      let remove = controls.querySelector('[data-operation="remove"]');
+      if (!remove) {
+        remove = child('button', 'control control-remove');
+        remove.dataset.operation = 'remove';
+        remove.textContent = 'Remove device';
+        controls.append(remove);
+      }
+      remove.dataset.avd = instance.avd;
+      remove.disabled = instance.lifecycle !== 'stopped' || Boolean(row.dataset.pending) || Boolean(instance.active_operation);
     }
     if (row.dataset.pending) {
       status.textContent = 'operation in progress…';
@@ -867,6 +893,17 @@ const LIVE_SCRIPT: &str = r#"
         if (status) status.textContent = result.state === 'succeeded' ? 'operation succeeded' : (result.error || 'operation failed');
       }).catch(() => {});
   }));
+  const settleAdd = () => Promise.all([...document.querySelectorAll('[data-add-device][data-operation-id]')].map((form) => {
+    const operationId = form.dataset.operationId;
+    return fetch(`/api/operations/${encodeURIComponent(operationId)}`, {cache: 'no-store'})
+      .then((response) => response.ok ? response.json() : Promise.reject(new Error('operation result unavailable')))
+      .then((result) => {
+        if (form.dataset.operationId !== operationId || !result || !['succeeded', 'failed'].includes(result.state)) return;
+        delete form.dataset.operationId;
+        const status = form.querySelector('[data-add-status]');
+        if (status) status.textContent = result.state === 'succeeded' ? 'Device added.' : (result.error || 'Add failed');
+      }).catch(() => {});
+  }));
   const scheduleRefresh = () => {
     if (refreshTimer !== null) window.clearTimeout(refreshTimer);
     refreshTimer = window.setTimeout(() => { refreshTimer = null; refresh(); }, interval);
@@ -878,7 +915,7 @@ const LIVE_SCRIPT: &str = r#"
     const sequence = ++refreshSequence;
     fetch('/api/fleet', { cache: 'no-store' })
     .then((response) => response.ok ? response.json() : Promise.reject(new Error('collection unavailable')))
-    .then((data) => { if (sequence === refreshSequence) update(data); return settlePending(); })
+    .then((data) => { if (sequence === refreshSequence) update(data); return Promise.all([settlePending(), settleAdd()]); })
     .catch(() => {
       const error = document.querySelector('[data-live-error]');
       if (error) { error.hidden = false; error.textContent = 'Live update failed; showing the last collected values.'; }
@@ -896,8 +933,11 @@ const LIVE_SCRIPT: &str = r#"
     if (!button || button.disabled) return;
     const row = button.closest('tr');
     const operation = button.dataset.operation;
-    const destructive = operation === 'reset';
-    if (destructive && !window.confirm(`Reset ${button.dataset.avd}? This wipes guest data and cannot be undone.`)) return;
+    const destructive = operation === 'reset' || operation === 'remove';
+    const prompt = operation === 'remove'
+      ? `Remove ${button.dataset.avd}? This deletes its managed AVD data.`
+      : `Reset data for ${button.dataset.avd}? This wipes guest data and cannot be undone.`;
+    if (destructive && !window.confirm(prompt)) return;
     row.dataset.pending = '1';
     delete row.dataset.operationUnavailable;
     row.querySelectorAll('button').forEach((control) => { control.disabled = true; });
@@ -913,6 +953,21 @@ const LIVE_SCRIPT: &str = r#"
       status.textContent = `${operation} started; progress is shown in the row.`;
       refresh();
     }).catch((error) => { delete row.dataset.pending; status.textContent = error.message; refresh(); });
+  });
+  document.addEventListener('submit', (event) => {
+    const form = event.target.closest('[data-add-device]');
+    if (!form) return;
+    event.preventDefault();
+    const input = form.querySelector('input');
+    const status = form.querySelector('[data-add-status]');
+    const name = input.value.trim();
+    if (!name) { status.textContent = 'Enter a managed AVD name.'; return; }
+    input.disabled = true;
+    status.textContent = 'Add requested…';
+    fetch('/api/managed/avds', { method: 'POST', headers: {'Content-Type':'application/json', 'X-CSRF-Token': document.body.dataset.csrf}, body: JSON.stringify({name}) })
+      .then(async (response) => { const data = await response.json(); if (!response.ok) throw new Error(data.error || 'add rejected'); form.dataset.operationId = data.operation_id; status.textContent = 'Add started; waiting for setup result…'; input.value = ''; })
+      .catch((error) => { status.textContent = error.message; })
+      .finally(() => { input.disabled = false; refresh(); });
   });
 })();
 "#;
@@ -933,7 +988,7 @@ fn render(snapshot: Option<&Snapshot>, now: Instant, now_unix: u64) -> String {
         ));
     }
     let header = format!(
-        "<header><div><div class=\"brand\">EmuTrim</div><h1>Fleet</h1></div><div class=\"meta\">Read-only · loopback · <a href=\"/inventory\">Inventory</a> · <a href=\"/api/fleet\">JSON</a><br><span data-live-meta>Observed {} ({}s ago) · collection {} ms</span></div></header>",
+        "<header><div><div class=\"brand\">EmuTrim</div><h1>Fleet</h1></div><div class=\"meta\">Loopback · managed controls · external AVDs read-only · <a href=\"/inventory\">Inventory</a> · <a href=\"/api/fleet\">JSON</a><br><span data-live-meta>Observed {} ({}s ago) · collection {} ms</span></div></header>",
         clock(snapshot.collected_unix),
         age.as_secs(),
         snapshot.collection_ms
@@ -1025,11 +1080,14 @@ fn render(snapshot: Option<&Snapshot>, now: Instant, now_unix: u64) -> String {
         .iter()
         .map(|instance| instance_row(instance, &snapshot.processes, now_unix))
         .collect::<String>();
-    let table = if rows.is_empty() {
-        "<div class=\"empty\">No managed or external AVDs found.</div>".to_owned()
+    let add_form = "<form class=\"add-device\" data-add-device><label for=\"add-device-name\">Add managed device</label><input id=\"add-device-name\" name=\"name\" autocomplete=\"off\" maxlength=64 pattern=\"[A-Za-z0-9._-]+\" required><button type=\"submit\">Add device</button><span data-add-status class=\"muted small\" aria-live=\"polite\"></span></form>";
+    let rows = if rows.is_empty() {
+        "<tr><td class=\"empty\" colspan=\"7\">No managed or external AVDs found.</td></tr>"
+            .to_owned()
     } else {
-        format!("<div class=\"scroll\"><table><thead><tr><th>AVD</th><th>Target</th><th>Lifecycle</th><th>Operation</th><th class=\"num\">CPU</th><th class=\"num\">Host memory</th><th class=\"num\">Guest RAM</th></tr></thead><tbody data-live-rows>{rows}</tbody></table></div>")
+        rows
     };
+    let table = format!("{add_form}<div class=\"scroll\"><table><thead><tr><th>AVD</th><th>Target</th><th>Lifecycle</th><th>Operation</th><th class=\"num\">CPU</th><th class=\"num\">Host memory</th><th class=\"num\">Guest RAM</th></tr></thead><tbody data-live-rows>{rows}</tbody></table></div>");
     page(
         "",
         &format!(
@@ -1107,8 +1165,9 @@ fn respond(
     let request_host = hosts.first().copied().unwrap_or("");
     let request_origin = origins.first().copied().unwrap_or("");
     let request_csrf = csrf_tokens.first().copied();
-    let request_mutation =
-        request_path.starts_with("/api/instances/") && request_path.ends_with("/operations");
+    let request_mutation = (request_path.starts_with("/api/instances/")
+        && request_path.ends_with("/operations"))
+        || request_path == "/api/managed/avds";
     let csrf_valid = csrf_token().is_some_and(|token| request_csrf == Some(token));
     let body_authorized = matches!(
         request_host,
@@ -1162,7 +1221,8 @@ fn respond(
         host,
         "127.0.0.1" | "127.0.0.1:8765" | "localhost" | "localhost:8765"
     );
-    let mutation_path = path.starts_with("/api/instances/") && path.ends_with("/operations");
+    let mutation_path = (path.starts_with("/api/instances/") && path.ends_with("/operations"))
+        || path == "/api/managed/avds";
     let secure_headers = valid_host
         && (method == "GET"
             || !mutation_path
@@ -1303,13 +1363,16 @@ fn respond(
                             "application/json",
                             "{\"error\":\"invalid managed AVD name\"}".into(),
                         )
-                    } else if operation == "reset" && !confirmed {
+                    } else if matches!(operation, "reset" | "remove") && !confirmed {
                         (
                             "400 Bad Request",
                             "application/json",
                             "{\"error\":\"destructive operation requires confirmation\"}".into(),
                         )
-                    } else if !matches!(operation, "start" | "stop" | "restart" | "reset") {
+                    } else if !matches!(
+                        operation,
+                        "start" | "stop" | "restart" | "reset" | "remove"
+                    ) {
                         (
                             "400 Bad Request",
                             "application/json",
@@ -1323,6 +1386,7 @@ fn respond(
                             "stop" => Some(control::Control::Stop),
                             "restart" => Some(control::Control::Restart),
                             "reset" => Some(control::Control::Reset),
+                            "remove" => Some(control::Control::Clear),
                             _ => None,
                         };
                         let control = match control {
@@ -1385,6 +1449,70 @@ fn respond(
                                             )
                                         }
                                     }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            ("POST", "/api/managed/avds") => {
+                if content_type != Some("application/json") {
+                    return_json("403 Forbidden", "cross-origin or invalid CSRF token")
+                } else {
+                    let payload: serde_json::Value =
+                        serde_json::from_slice(&body).unwrap_or_default();
+                    let name = payload
+                        .get("name")
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or("");
+                    if name.is_empty()
+                        || name.contains('/')
+                        || name.contains('\\')
+                        || name.contains("..")
+                        || name.chars().any(char::is_control)
+                    {
+                        (
+                            "400 Bad Request",
+                            "application/json",
+                            "{\"error\":\"invalid managed AVD name\"}".into(),
+                        )
+                    } else {
+                        let name = name.to_owned();
+                        match operations
+                            .lock()
+                            .unwrap_or_else(|poison| poison.into_inner())
+                            .admit(name.clone())
+                        {
+                            Err(error) => return_json("409 Conflict", error),
+                            Ok(id) => {
+                                let job = OperationJob {
+                                    id: id.clone(),
+                                    avd: name,
+                                    operation: "add".into(),
+                                    manager: Arc::clone(operations),
+                                };
+                                if jobs.try_send(job).is_err() {
+                                    operations
+                                        .lock()
+                                        .unwrap_or_else(|poison| poison.into_inner())
+                                        .finish(
+                                            &id,
+                                            OperationState::Failed,
+                                            Some("operation worker unavailable".into()),
+                                        );
+                                    return_json(
+                                        "503 Service Unavailable",
+                                        "operation worker unavailable",
+                                    )
+                                } else {
+                                    (
+                                        "202 Accepted",
+                                        "application/json",
+                                        format!(
+                                            "{{\"accepted\":true,\"operation_id\":{}}}",
+                                            serde_json::to_string(&id).unwrap()
+                                        ),
+                                    )
                                 }
                             }
                         }
