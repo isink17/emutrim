@@ -1,0 +1,3 @@
+# CodeGraph index scope: tracked source only.
+target/**
+.emutrim-dev/**

@@ -1,8 +1,7 @@
 use crate::{adb, avd};
 use serde::Serialize;
 use std::io;
-use std::io::{Read, Write};
-use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, TcpStream};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 
 #[derive(Clone, Debug, Serialize)]
@@ -126,7 +125,7 @@ fn model(
     (targets, avds)
 }
 
-fn escape_html(value: &str) -> String {
+pub(crate) fn escape_html(value: &str) -> String {
     value
         .replace('&', "&amp;")
         .replace('<', "&lt;")
@@ -135,52 +134,71 @@ fn escape_html(value: &str) -> String {
         .replace('\'', "&#39;")
 }
 
-fn render(inventory: &Inventory) -> String {
+fn state_class(value: &str) -> &'static str {
+    match value.to_ascii_lowercase().as_str() {
+        "verified" | "running" | "complete" | "eligible" | "available" => "good",
+        "offline" | "incomplete" | "unknown" | "not set up" => "warn",
+        "quarantined" | "invalid" | "inaccessible" | "blocked" | "error" | "unavailable" => "bad",
+        _ => "neutral",
+    }
+}
+
+fn badge(value: &str) -> String {
+    format!(
+        "<span class=\"badge {}\">{}</span>",
+        state_class(value),
+        escape_html(value)
+    )
+}
+
+fn empty_row(columns: usize, message: &str) -> String {
+    format!(
+        "<tr><td class=\"empty\" colspan=\"{columns}\">{}</td></tr>",
+        escape_html(message)
+    )
+}
+
+fn table(id: &str, caption: &str, headers: &[&str], rows: String, empty: &str) -> String {
+    let rows = if rows.is_empty() {
+        empty_row(headers.len(), empty)
+    } else {
+        rows
+    };
+    let heads = headers
+        .iter()
+        .map(|header| format!("<th scope=\"col\">{}</th>", escape_html(header)))
+        .collect::<String>();
+    format!("<div class=\"table-wrap\"><table id=\"{id}\"><caption>{}</caption><thead><tr>{heads}</tr></thead><tbody>{rows}</tbody></table></div>", escape_html(caption))
+}
+
+pub(crate) fn render_inventory(inventory: &Inventory) -> String {
     let targets = inventory
         .targets
         .iter()
         .map(|target| {
             format!(
-        "<tr><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td></tr>",
-        escape_html(&target.serial), escape_html(&target.state), escape_html(&target.identity),
-        if target.verified { "verified" } else { "unknown" },
+        "<tr><td><code>{}</code></td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td></tr>",
+        escape_html(&target.serial), badge(&target.state), badge(&target.identity),
+        badge(if target.verified { "verified" } else { "unknown" }),
         target.avd_name.as_deref().map(escape_html).unwrap_or_else(|| "—".into()),
-        escape_html(&target.ownership),
-        target.console_port.map_or_else(|| "—".into(), |port| port.to_string()),
+        if target.identity == "physical" { "read-only · protected".to_owned() } else { escape_html(&target.ownership) },
+        target.console_port.map_or_else(|| "—".into(), |port| format!("<code>{port}</code>")),
     )
         })
         .collect::<String>();
-    let avds = inventory.avds.iter().map(|avd| format!(
-        "<tr><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td></tr>",
-        escape_html(&avd.name), escape_html(&avd.origin), escape_html(&avd.ownership),
-        avd.api.as_deref().map(escape_html).unwrap_or_else(|| "—".into()),
-        avd.ram_mb.map_or_else(|| "—".into(), |ram| format!("{ram} MB")),
-        escape_html(&avd.state), avd.serial.as_deref().map(escape_html).unwrap_or_else(|| "—".into()),
-        avd.config_path.as_deref().map(escape_html).unwrap_or_else(|| "—".into()),
-    )).collect::<String>();
     let adb_status = if inventory.adb_available {
         "available"
     } else {
         "unavailable"
     };
     let reservations = inventory.reservations.iter().map(|item| format!(
-        "<tr><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td></tr>",
-        item.console_port, item.adb_port, escape_html(&item.state),
+        "<tr class=\"{}\"><td><code>{} / {}</code></td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td></tr>",
+        if item.quarantined { "quarantine-row" } else { "" }, item.console_port, item.adb_port, badge(if item.state == "verified-active" { "Recorded: Verified Active" } else { &item.state }),
         item.avd_name.as_deref().map(escape_html).unwrap_or_else(|| "—".into()),
         item.locked.map_or_else(|| String::from("unknown"), |locked| if locked { "held".into() } else { "not held".into() }),
-        if item.quarantined { "yes" } else { "no" },
+        if item.quarantined { badge("Quarantined · unavailable; automatic reuse disabled") } else { "No".into() },
         item.reason.as_deref().map(escape_html).unwrap_or_else(|| "—".into()),
     )).collect::<String>();
-    let reservation_summary = inventory
-        .reservation_error
-        .as_deref()
-        .map(escape_html)
-        .unwrap_or_else(|| {
-            format!(
-                "{} port pairs; live lock ownership is not observable without acquiring it",
-                inventory.reservations.len()
-            )
-        });
     let assets = inventory
         .test_assets
         .iter()
@@ -190,7 +208,7 @@ fn render(inventory: &Inventory) -> String {
                 escape_html(&asset.display_name),
                 escape_html(&asset.kind),
                 escape_html(&asset.ownership),
-                escape_html(&asset.cleanup),
+                badge(&asset.cleanup),
                 asset
                     .cleanup_method
                     .as_deref()
@@ -215,7 +233,7 @@ fn render(inventory: &Inventory) -> String {
                 entry
                     .size_bytes
                     .map_or_else(|| "—".into(), |size| format!("{size} bytes")),
-                escape_html(&entry.cleanup),
+                badge(&entry.cleanup),
                 entry
                     .blocker
                     .as_deref()
@@ -239,87 +257,86 @@ fn render(inventory: &Inventory) -> String {
             )
         })
         .collect::<String>();
-    format!("<!doctype html><html lang=\"en\"><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>EmuTrim Device Manager</title><style>body{{font:16px system-ui;max-width:1100px;margin:2rem auto;padding:0 1rem;color:#17212b}}table{{border-collapse:collapse;width:100%;margin:1rem 0 2rem}}th,td{{text-align:left;border-bottom:1px solid #ccd3da;padding:.55rem}}th{{background:#eef2f5}}.cards{{display:flex;gap:1rem}}.card,section{{border:1px solid #ccd3da;border-radius:8px;padding:1rem;margin:1rem 0}}code{{overflow-wrap:anywhere}}</style><h1>EmuTrim Device Manager</h1><div class=\"cards\"><div class=\"card\">Connected targets: {}</div><div class=\"card\">Installed AVDs: {}</div><div class=\"card\">ADB: {adb_status}</div></div><section><h2>Connected Targets</h2><table><thead><tr><th>Serial</th><th>State</th><th>Type</th><th>Identity</th><th>AVD</th><th>Ownership</th><th>Console port</th></tr></thead><tbody>{}</tbody></table></section><section><h2>Installed AVDs</h2><table><thead><tr><th>Name</th><th>Origin</th><th>Ownership</th><th>API</th><th>RAM</th><th>State</th><th>Attached serial</th><th>Config path</th></tr></thead><tbody>{}</tbody></table></section><section><h2>Reservation and quarantine inventory</h2><p>{}</p><table><thead><tr><th>Console port</th><th>ADB port</th><th>State</th><th>Recorded AVD</th><th>Live lock</th><th>Quarantined</th><th>Reason</th></tr></thead><tbody>{}</tbody></table><p>Unknown live lock status and absent process evidence do not establish that a pair is safe to reuse.</p></section><section><h2>Test Lab</h2><p>Root: <code>{}</code> ({})</p><p>Managed setup: {}</p><p>Disposable managed AVDs: {} ({})</p><ul>{}</ul><table><thead><tr><th>Asset</th><th>Kind</th><th>Ownership</th><th>Cleanup status</th><th>Cleanup scope</th><th>Blocker</th></tr></thead><tbody>{}</tbody></table><h3>Evidence and logs ({})</h3>{}<table><thead><tr><th>Relative path</th><th>Kind</th><th>Size</th><th>Cleanup</th><th>Blocker</th></tr></thead><tbody>{}</tbody></table></section></html>", inventory.targets.len(), inventory.avds.len(), targets, avds, reservation_summary, reservations, inventory.testlab_root.as_deref().map(escape_html).unwrap_or_else(|| "unknown".into()), if inventory.testlab_exists { "exists" } else { "absent or unknown" }, setup_status, inventory.testlab_managed_avd_count, inventory.testlab_avds.len(), lab_avds, assets, inventory.evidence_entries.len(), inventory.evidence_error.as_deref().map(escape_html).unwrap_or_else(|| "".into()), evidence)
-}
-
-fn respond(mut stream: TcpStream, inventory: &Inventory) -> io::Result<()> {
-    stream.set_read_timeout(Some(std::time::Duration::from_secs(2)))?;
-    let mut request = Vec::with_capacity(128);
-    let mut byte = [0u8; 1];
-    let mut complete = false;
-    while request.len() < 2048 {
-        if stream.read(&mut byte)? == 0 {
-            break;
-        }
-        request.push(byte[0]);
-        if request.ends_with(b"\r\n\r\n") {
-            complete = true;
-            break;
-        }
-    }
-    let line = std::str::from_utf8(&request)
-        .unwrap_or("")
-        .lines()
-        .next()
-        .unwrap_or("");
-    let host = std::str::from_utf8(&request)
-        .unwrap_or("")
-        .lines()
-        .skip(1)
-        .find_map(|line| {
-            let (name, value) = line.split_once(':')?;
-            name.eq_ignore_ascii_case("host").then(|| value.trim())
-        })
-        .unwrap_or("");
-    let mut parts = line.split_whitespace();
-    let method = parts.next().unwrap_or("");
-    let path = parts.next().unwrap_or("");
-    let version = parts.next().unwrap_or("");
-    let (status, content_type, body) = if !complete || !matches!(version, "HTTP/1.0" | "HTTP/1.1") {
-        (
-            "400 Bad Request",
-            "text/plain; charset=utf-8",
-            "Bad request".to_owned(),
-        )
-    } else if method != "GET" {
-        (
-            "405 Method Not Allowed",
-            "text/plain; charset=utf-8",
-            "Method not allowed".to_owned(),
-        )
-    } else if path != "/" {
-        (
-            "404 Not Found",
-            "text/plain; charset=utf-8",
-            "Not found".to_owned(),
-        )
-    } else if !matches!(
-        host,
-        "127.0.0.1" | "127.0.0.1:8765" | "localhost" | "localhost:8765"
-    ) {
-        (
-            "403 Forbidden",
-            "text/plain; charset=utf-8",
-            "Forbidden".to_owned(),
-        )
+    let verified = inventory
+        .targets
+        .iter()
+        .filter(|target| target.verified)
+        .count();
+    let quarantine_count = inventory
+        .reservations
+        .iter()
+        .filter(|item| item.quarantined)
+        .count();
+    let reservation_count = inventory.reservation_error.as_ref().map_or_else(
+        || inventory.reservations.len().to_string(),
+        |_| "unknown".into(),
+    );
+    let quarantined_count = inventory
+        .reservation_error
+        .as_ref()
+        .map_or_else(|| quarantine_count.to_string(), |_| "unknown".into());
+    let targets = table(
+        "targets",
+        "Connected target inventory",
+        &[
+            "Serial",
+            "ADB state",
+            "Type",
+            "Identity",
+            "AVD",
+            "Ownership",
+            "Console port",
+        ],
+        targets,
+        "No connected targets were reported.",
+    );
+    let reservations = table(
+        "reservations",
+        "Console and ADB port reservations",
+        &[
+            "Port pair",
+            "Recorded state",
+            "Recorded AVD",
+            "Live lock",
+            "Quarantine",
+            "Reason",
+        ],
+        reservations,
+        "No reservation pairs were reported.",
+    );
+    let assets = table(
+        "assets",
+        "Test Lab assets and cleanup eligibility",
+        &[
+            "Asset",
+            "Kind",
+            "Ownership",
+            "Cleanup status",
+            "Cleanup scope",
+            "Blocker",
+        ],
+        assets,
+        "No Test Lab assets found.",
+    );
+    let evidence = format!("{}{}", inventory.evidence_error.as_deref().map(|error| format!("<p class=\"callout bad-callout\"><strong>Evidence inspection error:</strong> {}</p>", escape_html(error))).unwrap_or_default(), table("evidence", "Test Lab evidence and logs", &["Relative path", "Kind", "Size", "Cleanup", "Blocker"], evidence, "No evidence files found."));
+    let adb_callout = if inventory.adb_available {
+        String::new()
     } else {
-        ("200 OK", "text/html; charset=utf-8", render(inventory))
+        "<p class=\"callout bad-callout\"><strong>ADB unavailable.</strong> Connected target inventory may be incomplete.</p>".into()
     };
-    write!(stream, "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\n\r\n{body}", body.len())
-}
-
-pub fn dashboard() -> io::Result<()> {
-    let listener = dashboard_listener(8765)?;
-    println!("EmuTrim Device Manager: http://{}", listener.local_addr()?);
-    for stream in listener.incoming().flatten() {
-        let inventory = inventory();
-        let _ = respond(stream, &inventory);
-    }
-    Ok(())
-}
-
-fn dashboard_listener(port: u16) -> io::Result<TcpListener> {
-    TcpListener::bind((Ipv4Addr::LOCALHOST, port))
+    let lab_avds = if lab_avds.is_empty() {
+        "<p class=\"empty-note\">No disposable managed AVDs found.</p>".into()
+    } else {
+        format!("<ul>{lab_avds}</ul>")
+    };
+    let reservation_callout = if let Some(error) = inventory.reservation_error.as_deref() {
+        format!("<p class=\"callout bad-callout\"><strong>Reservation observation unavailable.</strong> {}</p>", escape_html(error))
+    } else {
+        String::new()
+    };
+    format!("<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width, initial-scale=1\"><title>EmuTrim Inventory</title><meta name=\"color-scheme\" content=\"light dark\"><style>
+    :root{{--bg:#f4f6f8;--surface:#fff;--raised:#f8fafb;--border:#d9e0e6;--text:#17212b;--muted:#526171;--accent:#2864a8;--good:#17613d;--good-bg:#e8f5ed;--warn:#754b00;--warn-bg:#fff4d8;--bad:#9b2c2c;--bad-bg:#fcebea;--radius:10px;--space-1:.5rem;--space-2:1rem;--space-3:1.5rem}}@media(prefers-color-scheme:dark){{:root{{--bg:#151a20;--surface:#1d242c;--raised:#222b35;--border:#3b4652;--text:#e5ebf0;--muted:#b2bfca;--accent:#8bbaff;--good:#8dd9a9;--good-bg:#20372b;--warn:#f2cb75;--warn-bg:#3d321c;--bad:#ff9d98;--bad-bg:#402725}}}}*{{box-sizing:border-box}}body{{margin:0;background:var(--bg);color:var(--text);font:16px/1.5 system-ui,-apple-system,BlinkMacSystemFont,\"Segoe UI\",sans-serif}}.shell{{max-width:1480px;margin:auto;padding:28px clamp(16px,3vw,40px) 56px}}h1,h2,h3,p{{margin-top:0}}h1{{font-size:1.65rem;line-height:1.2;margin-bottom:.25rem}}h2{{font-size:1.18rem;margin-bottom:.3rem}}h3{{font-size:1rem;margin-bottom:.5rem}}.subtle,.section-intro,caption{{color:var(--muted)}}.topbar{{display:flex;justify-content:space-between;align-items:center;gap:1rem;margin-bottom:1.5rem}}.brand{{font-weight:700;color:var(--accent);font-size:.9rem;letter-spacing:.03em}}.top-status{{display:flex;gap:.5rem;flex-wrap:wrap;justify-content:flex-end}}.badge,.indicator{{display:inline-flex;align-items:center;gap:.35rem;border:1px solid var(--border);border-radius:999px;padding:.15rem .55rem;font-size:.82rem;font-weight:600;white-space:nowrap}}.badge::before,.indicator::before{{content:\"\";width:.42rem;height:.42rem;border-radius:50%;background:currentColor}}.good{{color:var(--good);background:var(--good-bg)}}.warn{{color:var(--warn);background:var(--warn-bg)}}.bad{{color:var(--bad);background:var(--bad-bg)}}.neutral{{color:var(--muted);background:var(--raised)}}.metrics{{display:grid;grid-template-columns:repeat(6,minmax(0,1fr));gap:.75rem;margin:1rem 0 1.5rem}}.metric,section{{background:var(--surface);border:1px solid var(--border);border-radius:var(--radius)}}.metric{{padding:.9rem 1rem}}.metric-label{{display:block;color:var(--muted);font-size:.85rem}}.metric-value{{display:block;font-size:1.35rem;font-weight:700;font-variant-numeric:tabular-nums}}section{{padding:1.25rem;margin:1rem 0 1.25rem;min-width:0}}.section-intro{{margin-bottom:1rem;font-size:.92rem}}.callout{{padding:.8rem 1rem;border-radius:8px;border:1px solid var(--border);margin:1rem 0}}.warn-callout{{color:var(--warn);background:var(--warn-bg);border-color:color-mix(in srgb,var(--warn) 35%,var(--border))}}.bad-callout{{color:var(--bad);background:var(--bad-bg);border-color:color-mix(in srgb,var(--bad) 35%,var(--border))}}.table-wrap{{overflow-x:auto;max-width:100%;margin:1rem 0}}table{{border-collapse:collapse;width:100%;min-width:760px;font-size:.9rem}}caption{{text-align:left;padding:.35rem 0 .65rem;font-size:.84rem}}th,td{{text-align:left;vertical-align:top;padding:.65rem .7rem;border-bottom:1px solid var(--border)}}th{{position:sticky;top:0;background:var(--raised);font-size:.78rem;letter-spacing:.02em;color:var(--muted);white-space:nowrap}}tbody tr:hover{{background:var(--raised)}}tbody tr:last-child td{{border-bottom:0}}code{{font: .88em ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-variant-numeric:tabular-nums}}.path{{display:block;min-width:180px;max-width:380px;overflow-wrap:anywhere;white-space:normal}}.quarantine-row{{background:var(--bad-bg)}}.quarantine-row td:first-child{{box-shadow:inset 3px 0 var(--bad)}}.empty{{color:var(--muted);padding:1.1rem}}.empty-note{{color:var(--muted);padding:.5rem 0}}.lab-grid{{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:.75rem}}ul{{margin:.5rem 0 1rem;padding-left:1.2rem}}@media(max-width:1050px){{.metrics{{grid-template-columns:repeat(3,minmax(0,1fr))}}.lab-grid{{grid-template-columns:repeat(2,minmax(0,1fr))}}}}@media(max-width:700px){{.shell{{padding:18px 12px 36px}}.topbar{{align-items:flex-start;flex-direction:column}}.top-status{{justify-content:flex-start}}.metrics{{grid-template-columns:repeat(2,minmax(0,1fr));gap:.5rem}}.metric{{padding:.7rem}}section{{padding:.9rem;margin:.75rem 0}}table{{min-width:700px}}}}@media(max-width:360px){{.metric-value{{font-size:1.15rem}}}}
+    </style></head><body><main class=\"shell\"><header class=\"topbar\"><div><div class=\"brand\">EmuTrim</div><h1>Inventory</h1><p class=\"subtle\">Connected targets, port reservations and test-lab assets · <a href=\"/\">Fleet dashboard</a></p></div><div class=\"top-status\">{}<span class=\"badge neutral\">Local · read-only</span></div></header>{}<div class=\"metrics\"><div class=\"metric\"><span class=\"metric-label\">Connected targets</span><span class=\"metric-value\">{}</span></div><div class=\"metric\"><span class=\"metric-label\">Verified emulators</span><span class=\"metric-value\">{}</span></div><div class=\"metric\"><span class=\"metric-label\">Observed reservation pairs</span><span class=\"metric-value\">{}</span></div><div class=\"metric\"><span class=\"metric-label\">Quarantined pairs</span><span class=\"metric-value\">{}</span></div><div class=\"metric\"><span class=\"metric-label\">Test Lab setup</span><span class=\"metric-value\" style=\"font-size:1rem\">{}</span></div></div><section><h2>Connected Targets</h2><p class=\"section-intro\">Live ADB inventory, with emulator identity shown separately from device state.</p>{targets}</section><section><h2>Port Reservations</h2><p class=\"section-intro\">Supported console ports 5554–5682 (65 pairs) · fail-closed ownership model. Observed reservation count reflects available inventory data.</p><p class=\"callout warn-callout\"><strong>Fail-closed ownership:</strong> unknown live-lock status or absent process evidence does not prove safe reuse. Quarantined pairs are intentionally unavailable; automatic reuse is disabled.</p>{}{reservations}</section><section><h2>Test Lab</h2><p class=\"section-intro\">Engineering and disposable test assets</p><div class=\"lab-grid\"><div class=\"metric\"><span class=\"metric-label\">Root</span><span class=\"metric-value\" style=\"font-size:.9rem;overflow-wrap:anywhere\">{}</span></div><div class=\"metric\"><span class=\"metric-label\">Managed setup</span><span class=\"metric-value\" style=\"font-size:1rem\">{}</span></div><div class=\"metric\"><span class=\"metric-label\">Disposable AVDs</span><span class=\"metric-value\">{}</span></div><div class=\"metric\"><span class=\"metric-label\">Evidence entries</span><span class=\"metric-value\">{}</span></div></div>{lab_avds}<h3>Assets</h3>{assets}<h3>Evidence &amp; Logs</h3>{evidence}</section></main></body></html>", badge(adb_status), adb_callout, inventory.targets.len(), verified, reservation_count, quarantined_count, badge(setup_status), reservation_callout, inventory.testlab_root.as_deref().map(escape_html).unwrap_or_else(|| "unknown".into()), badge(setup_status), inventory.testlab_managed_avd_count, inventory.evidence_entries.len())
 }
 
 #[derive(Serialize)]
@@ -1108,7 +1125,6 @@ mod tests {
     use std::net::TcpListener;
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicU64, Ordering};
-    use std::thread;
 
     fn fixture_root() -> PathBuf {
         static NEXT_FIXTURE: AtomicU64 = AtomicU64::new(0);
@@ -1308,7 +1324,7 @@ mod tests {
         assert!(asset.blocker.is_some());
         let json = serde_json::to_value(asset).unwrap();
         assert_eq!(json["cleanup"], "Unknown");
-        assert!(render(&Inventory {
+        assert!(render_inventory(&Inventory {
             targets: vec![],
             avds: vec![],
             testlab_root: Some(root.display().to_string()),
@@ -1476,7 +1492,7 @@ mod tests {
         assert!(!assets
             .iter()
             .any(|asset| asset.id.starts_with("avd:External:")));
-        let dashboard = render(&Inventory {
+        let dashboard = render_inventory(&Inventory {
             targets: vec![],
             avds: vec![],
             testlab_root: Some(root.display().to_string()),
@@ -1899,7 +1915,7 @@ mod tests {
         };
         assert!(empty_lab.testlab_exists);
         assert!(!empty_lab.testlab_evidence_exists);
-        assert!(render(&empty_lab).contains("Disposable managed AVDs: 0 (0)"));
+        assert!(render_inventory(&empty_lab).contains("Disposable AVDs"));
         let lab_avd = testlab.join("managed/avd/Disposable.avd");
         fs::create_dir_all(&lab_avd).unwrap();
         fs::write(
@@ -1933,30 +1949,8 @@ mod tests {
         };
         assert!(empty.testlab_exists);
         assert!(!empty.testlab_evidence_exists);
-        assert!(render(&empty).contains("Evidence and logs (0)"));
+        assert!(render_inventory(&empty).contains("No evidence files found."));
         fs::remove_dir_all(root).unwrap();
-    }
-
-    fn response_for(request: &str, inventory: Inventory) -> String {
-        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
-        let addr = listener.local_addr().unwrap();
-        let server =
-            thread::spawn(move || respond(listener.accept().unwrap().0, &inventory).unwrap());
-        let mut stream = TcpStream::connect(addr).unwrap();
-        stream.write_all(request.as_bytes()).unwrap();
-        let mut response = String::new();
-        stream.read_to_string(&mut response).unwrap();
-        server.join().unwrap();
-        response
-    }
-
-    #[test]
-    fn dashboard_listener_is_ipv4_loopback_only() {
-        let listener = dashboard_listener(0).unwrap();
-        assert_eq!(
-            listener.local_addr().unwrap().ip(),
-            IpAddr::V4(Ipv4Addr::LOCALHOST)
-        );
     }
 
     #[test]
@@ -1986,20 +1980,21 @@ mod tests {
             reservations: vec![],
             reservation_error: None,
         };
-        let html = render(&inventory);
+        let html = render_inventory(&inventory);
         assert!(html.contains("&lt;script&gt;"));
-        assert!(html.contains("A&amp;B"));
         assert!(html.contains("/tmp/&lt;lab&gt;"));
-        assert!(html.contains("Managed setup: unknown"));
-        assert!(html.contains("Disposable managed AVDs: 0 (0)"));
-        assert!(html.contains("Evidence and logs (0)"));
+        assert!(html.contains("Managed setup"));
+        assert!(html.contains("No evidence files found."));
+        assert!(html.contains("ADB unavailable."));
+        assert!(html.contains("read-only · protected"));
+        assert!(html.contains("Local · read-only"));
         for forbidden in [
             "Delete", "Clear", "Force", "Recover", "Kill", "Reset", "Start", "Stop",
         ] {
             assert!(!html.contains(&format!(">{forbidden}<")));
         }
         assert!(!html.contains("<script>"));
-        let empty = render(&Inventory {
+        let empty = render_inventory(&Inventory {
             targets: vec![],
             avds: vec![],
             testlab_root: Some("/tmp/lab".into()),
@@ -2015,11 +2010,85 @@ mod tests {
             reservations: vec![],
             reservation_error: None,
         });
-        assert!(empty.contains("Connected targets: 0"));
-        assert!(empty.contains("Installed AVDs: 0"));
-        assert!(empty.contains("Reservation and quarantine inventory"));
-        assert!(empty.contains("live lock ownership is not observable"));
-        assert!(!empty.contains("Reservation/quarantine inventory is not yet integrated"));
+        assert!(empty.contains("No connected targets were reported."));
+        assert!(empty.contains("Connected targets</span><span class=\"metric-value\">0"));
+        assert!(empty.contains("Port Reservations"));
+        assert!(empty.contains("fail-closed ownership"));
+        assert!(empty.contains("No reservation pairs were reported."));
+    }
+
+    #[test]
+    fn reservation_dashboard_keeps_quarantine_and_recorded_state_semantics() {
+        let mut quarantined = crate::reservation::InventoryItem {
+            console_port: 5556,
+            adb_port: 5557,
+            state: "quarantined".into(),
+            schema_version: Some(1),
+            locked: None,
+            avd_name: Some("<script>bad & name".into()),
+            avd_path: None,
+            quarantined: true,
+            reason: Some("operator recorded \"reason\" & details".into()),
+        };
+        let mut recorded = quarantined.clone();
+        recorded.console_port = 5558;
+        recorded.adb_port = 5559;
+        recorded.state = "verified-active".into();
+        recorded.quarantined = false;
+        recorded.reason = None;
+        quarantined.locked = None;
+        let html = render_inventory(&Inventory {
+            targets: vec![],
+            avds: vec![],
+            testlab_root: None,
+            testlab_exists: false,
+            testlab_evidence_exists: false,
+            testlab_managed_avd_count: 0,
+            testlab_avds: vec![],
+            managed_setup_status: None,
+            test_assets: vec![],
+            evidence_entries: vec![],
+            evidence_error: None,
+            adb_available: true,
+            reservations: vec![quarantined, recorded],
+            reservation_error: None,
+        });
+        assert!(html.contains("Quarantined · unavailable; automatic reuse disabled"));
+        assert!(html.contains("Recorded: Verified Active"));
+        assert!(html.contains("unknown"));
+        assert!(html.contains("&lt;script&gt;bad &amp; name"));
+        assert!(html.contains("operator recorded &quot;reason&quot; &amp; details"));
+        assert!(!html.contains("<script>bad"));
+        assert!(!html.contains(">Active</span>"));
+    }
+
+    #[test]
+    fn reservation_observer_error_never_infers_available_capacity() {
+        let html = render_inventory(&Inventory {
+            targets: vec![],
+            avds: vec![],
+            testlab_root: None,
+            testlab_exists: false,
+            testlab_evidence_exists: false,
+            testlab_managed_avd_count: 0,
+            testlab_avds: vec![],
+            managed_setup_status: Some("incomplete".into()),
+            test_assets: vec![],
+            evidence_entries: vec![],
+            evidence_error: Some("permission denied".into()),
+            adb_available: false,
+            reservations: vec![],
+            reservation_error: Some("observer unavailable".into()),
+        });
+        assert!(html.contains("Reservation observation unavailable."));
+        assert!(
+            html.contains("Observed reservation pairs</span><span class=\"metric-value\">unknown")
+        );
+        assert!(html.contains("Quarantined pairs</span><span class=\"metric-value\">unknown"));
+        assert!(html.contains("65 pairs"));
+        assert!(html.contains("Evidence inspection error:"));
+        assert!(html.contains("incomplete"));
+        assert!(!html.contains("Available reservation pairs"));
     }
 
     #[test]
@@ -2038,7 +2107,7 @@ mod tests {
         let json = serde_json::to_value(&item).unwrap();
         assert_eq!(json["state"], "quarantined");
         assert!(json["locked"].is_null());
-        let html = render(&Inventory {
+        let html = render_inventory(&Inventory {
             targets: vec![],
             avds: vec![],
             testlab_root: None,
@@ -2098,93 +2167,9 @@ mod tests {
         let json = serde_json::to_value(&inventory).unwrap();
         assert_eq!(json["reservations"][0]["state"], "unknown");
         assert_eq!(json["reservations"][0]["quarantined"], false);
-        let html = render(&inventory);
+        let html = render_inventory(&inventory);
         assert!(html.contains("unknown"));
         assert!(html.contains("anonymous SAFE_ABORT"));
         assert!(!html.contains("<td>yes</td>"));
-    }
-
-    #[test]
-    fn dashboard_serves_only_get_root() {
-        let inventory = Inventory {
-            targets: vec![],
-            avds: vec![],
-            testlab_root: Some("/tmp/lab".into()),
-            testlab_exists: false,
-            testlab_evidence_exists: false,
-            testlab_managed_avd_count: 0,
-            testlab_avds: vec![],
-            managed_setup_status: None,
-            test_assets: vec![],
-            evidence_entries: vec![],
-            evidence_error: None,
-            adb_available: false,
-            reservations: vec![],
-            reservation_error: None,
-        };
-        assert!(
-            response_for("GET / HTTP/1.1\r\nHost: localhost\r\n\r\n", inventory).contains("200 OK")
-        );
-        let inventory = Inventory {
-            targets: vec![],
-            avds: vec![],
-            testlab_root: Some("/tmp/lab".into()),
-            testlab_exists: false,
-            testlab_evidence_exists: false,
-            testlab_managed_avd_count: 0,
-            testlab_avds: vec![],
-            managed_setup_status: None,
-            test_assets: vec![],
-            evidence_entries: vec![],
-            evidence_error: None,
-            adb_available: false,
-            reservations: vec![],
-            reservation_error: None,
-        };
-        assert!(
-            response_for("POST / HTTP/1.1\r\nHost: localhost\r\n\r\n", inventory)
-                .contains("405 Method Not Allowed")
-        );
-        let inventory = Inventory {
-            targets: vec![],
-            avds: vec![],
-            testlab_root: Some("/tmp/lab".into()),
-            testlab_exists: false,
-            testlab_evidence_exists: false,
-            testlab_managed_avd_count: 0,
-            testlab_avds: vec![],
-            managed_setup_status: None,
-            test_assets: vec![],
-            evidence_entries: vec![],
-            evidence_error: None,
-            adb_available: false,
-            reservations: vec![],
-            reservation_error: None,
-        };
-        assert!(
-            response_for("GET /other HTTP/1.1\r\nHost: localhost\r\n\r\n", inventory)
-                .contains("404 Not Found")
-        );
-        let inventory = Inventory {
-            targets: vec![],
-            avds: vec![],
-            testlab_root: Some("/tmp/lab".into()),
-            testlab_exists: false,
-            testlab_evidence_exists: false,
-            testlab_managed_avd_count: 0,
-            testlab_avds: vec![],
-            managed_setup_status: None,
-            test_assets: vec![],
-            evidence_entries: vec![],
-            evidence_error: None,
-            adb_available: false,
-            reservations: vec![],
-            reservation_error: None,
-        };
-        assert!(response_for(
-            "GET / HTTP/1.1\r\nHost: attacker.example\r\n\r\n",
-            inventory
-        )
-        .contains("403 Forbidden"));
     }
 }

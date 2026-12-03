@@ -691,3 +691,43 @@ fn restore_refuses_mutation_before_boot_completion() {
         .iter()
         .any(|cmd| mutating(cmd)));
 }
+
+#[test]
+fn state_record_is_synced_before_rename_and_before_first_mutation() {
+    let (server, guest) = server(Guest::new());
+    slim(server.addr(), "emulator-5554", &options(false)).unwrap();
+    let guest = guest.lock().unwrap();
+    let position =
+        |predicate: &dyn Fn(&String) -> bool| guest.commands.iter().position(predicate).unwrap();
+    let write = position(&|cmd| cmd.starts_with("printf %s "));
+    let rename = position(&|cmd| cmd.starts_with("mv "));
+    let first_mutation = position(&|cmd| mutating(cmd));
+    let syncs: Vec<_> = guest
+        .commands
+        .iter()
+        .enumerate()
+        .filter(|(_, cmd)| *cmd == "sync")
+        .map(|(index, _)| index)
+        .collect();
+    assert!(syncs.iter().any(|&sync| write < sync && sync < rename));
+    assert!(syncs
+        .iter()
+        .any(|&sync| rename < sync && sync < first_mutation));
+}
+
+#[test]
+fn restore_syncs_state_removal() {
+    let (server, guest) = server(Guest::new());
+    slim(server.addr(), "emulator-5554", &options(false)).unwrap();
+    restore(server.addr(), "emulator-5554").unwrap();
+    let guest = guest.lock().unwrap();
+    let removal = guest
+        .commands
+        .iter()
+        .rposition(|cmd| cmd == &format!("rm -f {STATE_PATH}"))
+        .unwrap();
+    assert_eq!(
+        guest.commands.get(removal + 1).map(String::as_str),
+        Some("sync")
+    );
+}
