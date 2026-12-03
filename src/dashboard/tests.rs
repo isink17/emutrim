@@ -467,6 +467,16 @@ fn server_routes_only_loopback_get_requests() {
         None
     )
     .contains("413 Payload Too Large"));
+    let add_invalid = response_for(
+        &format!("POST /api/managed/avds HTTP/1.1\r\nHost: localhost\r\nOrigin: http://localhost:8765\r\nX-CSRF-Token: {}\r\nContent-Type: application/json\r\nContent-Length: 21\r\n\r\n{{\"name\":\"../invalid\"}}", csrf_token().unwrap()),
+        None,
+    );
+    assert!(add_invalid.contains("400 Bad Request"));
+    let remove_unconfirmed = response_for(
+        &format!("POST /api/instances/A/operations HTTP/1.1\r\nHost: localhost\r\nOrigin: http://localhost:8765\r\nX-CSRF-Token: {}\r\nContent-Type: application/json\r\nContent-Length: 22\r\n\r\n{{\"operation\":\"remove\"}}", csrf_token().unwrap()),
+        None,
+    );
+    assert!(remove_unconfirmed.contains("destructive operation requires confirmation"));
 }
 
 #[test]

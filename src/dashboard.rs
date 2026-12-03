@@ -160,6 +160,7 @@ struct OperationJob {
     id: String,
     avd: String,
     operation: String,
+    image: Option<String>,
     manager: Operations,
 }
 
@@ -191,7 +192,8 @@ fn execute_operation(job: OperationJob) {
             .map(|_| ()),
             "reset" => control::reset(&job.avd, None, &crate::lifecycle::print_progress),
             "remove" => control::clear(&job.avd).map(|_| ()),
-            "add" => managed::setup_named(&Layout::resolve()?, &job.avd).map_err(Into::into),
+            "add" => managed::setup_named(&Layout::resolve()?, &job.avd, job.image.as_deref())
+                .map_err(Into::into),
             _ => unreachable!(),
         }
     }));
@@ -670,9 +672,11 @@ fn instance_row(
             kebab(&availability.operation), kebab(&availability.operation), esc(&instance.avd),
             if availability.available { "" } else { "disabled" }, control_label(&kebab(&availability.operation))
         )).collect::<String>();
-        let remove =
-            matches!(instance.lifecycle, Lifecycle::Stopped) && instance.active_operation.is_none();
-        let remove = format!("<button class=\"control control-remove\" data-operation=\"remove\" data-avd=\"{}\" {}>Remove device</button>", esc(&instance.avd), if remove { "" } else { "disabled" });
+        let remove = instance
+            .operations
+            .iter()
+            .find(|availability| availability.operation == control::Control::Clear);
+        let remove = format!("<button class=\"control control-remove\" data-operation=\"remove\" data-avd=\"{}\" {} title=\"{}\">Remove device</button>", esc(&instance.avd), if remove.is_some_and(|availability| availability.available) { "" } else { "disabled" }, esc(remove.and_then(|availability| availability.reason.as_deref()).unwrap_or("")));
         format!("<div class=\"controls\" data-controls>{buttons}{remove}</div><div class=\"control-status muted small\" data-control-status aria-live=\"polite\"></div>")
     };
     format!(
@@ -796,18 +800,16 @@ const LIVE_SCRIPT: &str = r#"
       controls?.remove();
       row.querySelector('[data-control-status]')?.remove();
     } else if (controls) {
-      if (!controls.children.length) {
-        (instance.operations || []).filter((availability) => ['start', 'stop', 'restart', 'reset'].includes(availability.operation)).forEach((availability) => {
-          const button = child('button', `control control-${availability.operation}`);
-          button.dataset.operation = availability.operation;
-          button.dataset.avd = instance.avd;
-          button.textContent = availability.operation === 'reset' ? 'Reset data' : availability.operation;
-          controls.append(button);
-        });
-      }
-      controls.querySelectorAll('button').forEach((button) => {
-        const operation = button.dataset.operation;
+      ['start', 'stop', 'restart', 'reset'].forEach((operation) => {
         const availability = (instance.operations || []).find((item) => item.operation === operation);
+        let button = controls.querySelector(`[data-operation="${operation}"]`);
+        if (!button) {
+          button = child('button', `control control-${operation}`);
+          button.dataset.operation = operation;
+          button.textContent = operation === 'reset' ? 'Reset data' : operation;
+          controls.append(button);
+        }
+        button.dataset.avd = instance.avd;
         button.disabled = !availability || !availability.available || Boolean(row.dataset.pending);
         button.title = availability?.reason || '';
       });
@@ -819,7 +821,9 @@ const LIVE_SCRIPT: &str = r#"
         controls.append(remove);
       }
       remove.dataset.avd = instance.avd;
-      remove.disabled = instance.lifecycle !== 'stopped' || Boolean(row.dataset.pending) || Boolean(instance.active_operation);
+      const clearAvailability = (instance.operations || []).find((item) => item.operation === 'clear');
+      remove.disabled = !clearAvailability || !clearAvailability.available || Boolean(row.dataset.pending);
+      remove.title = clearAvailability?.reason || '';
     }
     if (row.dataset.pending) {
       status.textContent = 'operation in progress…';
@@ -896,12 +900,14 @@ const LIVE_SCRIPT: &str = r#"
   const settleAdd = () => Promise.all([...document.querySelectorAll('[data-add-device][data-operation-id]')].map((form) => {
     const operationId = form.dataset.operationId;
     return fetch(`/api/operations/${encodeURIComponent(operationId)}`, {cache: 'no-store'})
-      .then((response) => response.ok ? response.json() : Promise.reject(new Error('operation result unavailable')))
+      .then((response) => response.status === 404 ? {state: 'unavailable'} : response.ok ? response.json() : Promise.reject(new Error('operation result unavailable')))
       .then((result) => {
-        if (form.dataset.operationId !== operationId || !result || !['succeeded', 'failed'].includes(result.state)) return;
+        if (form.dataset.operationId !== operationId || !result || !['succeeded', 'failed', 'unavailable'].includes(result.state)) return;
         delete form.dataset.operationId;
         const status = form.querySelector('[data-add-status]');
-        if (status) status.textContent = result.state === 'succeeded' ? 'Device added.' : (result.error || 'Add failed');
+        if (status) status.textContent = result.state === 'succeeded' ? 'Device added.' : result.state === 'unavailable' ? 'Add result unavailable.' : (result.error || 'Add failed');
+        form.querySelector('input').disabled = false;
+        form.querySelector('button[type="submit"]').disabled = false;
       }).catch(() => {});
   }));
   const scheduleRefresh = () => {
@@ -927,6 +933,11 @@ const LIVE_SCRIPT: &str = r#"
       else scheduleRefresh();
     });
   };
+  const imageSelect = document.querySelector('[data-add-device] select');
+  if (imageSelect) fetch('/api/managed/images', {cache: 'no-store'}).then((response) => response.ok ? response.json() : Promise.reject(new Error('installed image list unavailable'))).then((data) => {
+    (data.images || []).forEach((image) => { const option = document.createElement('option'); option.value = image; option.textContent = image; imageSelect.append(option); });
+    imageSelect.disabled = !(data.images || []).length;
+  }).catch(() => { imageSelect.disabled = true; });
   refresh();
   document.addEventListener('click', (event) => {
     const button = event.target.closest('[data-operation]');
@@ -959,15 +970,17 @@ const LIVE_SCRIPT: &str = r#"
     if (!form) return;
     event.preventDefault();
     const input = form.querySelector('input');
+    const image = form.querySelector('select');
+    const submit = form.querySelector('button[type="submit"]');
     const status = form.querySelector('[data-add-status]');
     const name = input.value.trim();
     if (!name) { status.textContent = 'Enter a managed AVD name.'; return; }
     input.disabled = true;
+    submit.disabled = true;
     status.textContent = 'Add requested…';
-    fetch('/api/managed/avds', { method: 'POST', headers: {'Content-Type':'application/json', 'X-CSRF-Token': document.body.dataset.csrf}, body: JSON.stringify({name}) })
+    fetch('/api/managed/avds', { method: 'POST', headers: {'Content-Type':'application/json', 'X-CSRF-Token': document.body.dataset.csrf}, body: JSON.stringify({name, image: image.value || undefined}) })
       .then(async (response) => { const data = await response.json(); if (!response.ok) throw new Error(data.error || 'add rejected'); form.dataset.operationId = data.operation_id; status.textContent = 'Add started; waiting for setup result…'; input.value = ''; })
-      .catch((error) => { status.textContent = error.message; })
-      .finally(() => { input.disabled = false; refresh(); });
+      .catch((error) => { delete form.dataset.operationId; input.disabled = false; submit.disabled = false; status.textContent = error.message; refresh(); });
   });
 })();
 "#;
@@ -1080,7 +1093,7 @@ fn render(snapshot: Option<&Snapshot>, now: Instant, now_unix: u64) -> String {
         .iter()
         .map(|instance| instance_row(instance, &snapshot.processes, now_unix))
         .collect::<String>();
-    let add_form = "<form class=\"add-device\" data-add-device><label for=\"add-device-name\">Add managed device</label><input id=\"add-device-name\" name=\"name\" autocomplete=\"off\" maxlength=64 pattern=\"[A-Za-z0-9._-]+\" required><button type=\"submit\">Add device</button><span data-add-status class=\"muted small\" aria-live=\"polite\"></span></form>";
+    let add_form = "<form class=\"add-device\" data-add-device><label for=\"add-device-name\">Add managed device</label><input id=\"add-device-name\" name=\"name\" autocomplete=\"off\" maxlength=64 pattern=\"[A-Za-z0-9._-]+\" required><select aria-label=\"Installed system image\"><option value=\"\">Installed default image</option></select><button type=\"submit\">Add device</button><span data-add-status class=\"muted small\" aria-live=\"polite\"></span></form>";
     let rows = if rows.is_empty() {
         "<tr><td class=\"empty\" colspan=\"7\">No managed or external AVDs found.</td></tr>"
             .to_owned()
@@ -1321,6 +1334,7 @@ fn respond(
                     "{\"error\":\"collecting the first observation\"}".to_owned(),
                 ),
             },
+            ("GET", "/api/managed/images") => ("200 OK", "application/json", installed_images()),
             ("GET", "/inventory") => (
                 "200 OK",
                 "text/html; charset=utf-8",
@@ -1415,6 +1429,7 @@ fn respond(
                                             id: id.clone(),
                                             avd: name,
                                             operation,
+                                            image: None,
                                             manager: Arc::clone(operations),
                                         };
                                         if let Err(error) = jobs.try_send(job) {
@@ -1478,17 +1493,23 @@ fn respond(
                         )
                     } else {
                         let name = name.to_owned();
-                        match operations
-                            .lock()
-                            .unwrap_or_else(|poison| poison.into_inner())
-                            .admit(name.clone())
-                        {
+                        let admission = {
+                            let mut manager = operations
+                                .lock()
+                                .unwrap_or_else(|poison| poison.into_inner());
+                            manager.admit(name.clone())
+                        };
+                        match admission {
                             Err(error) => return_json("409 Conflict", error),
                             Ok(id) => {
                                 let job = OperationJob {
                                     id: id.clone(),
                                     avd: name,
                                     operation: "add".into(),
+                                    image: payload
+                                        .get("image")
+                                        .and_then(serde_json::Value::as_str)
+                                        .map(str::to_owned),
                                     manager: Arc::clone(operations),
                                 };
                                 if jobs.try_send(job).is_err() {
@@ -1552,6 +1573,34 @@ fn safe_error(error: &str) -> String {
     } else {
         error.to_owned()
     }
+}
+
+fn installed_images() -> String {
+    let mut images = BTreeSet::new();
+    if let Ok(layout) = Layout::resolve() {
+        if let Ok(bytes) = std::fs::read(layout.manifest) {
+            if let Ok(manifest) = serde_json::from_slice::<serde_json::Value>(&bytes) {
+                if let Some(image) = manifest
+                    .get("system_image")
+                    .and_then(serde_json::Value::as_str)
+                {
+                    images.insert(image.to_owned());
+                }
+                if let Some(values) = manifest
+                    .get("avd_images")
+                    .and_then(serde_json::Value::as_object)
+                {
+                    values
+                        .values()
+                        .filter_map(serde_json::Value::as_str)
+                        .for_each(|image| {
+                            images.insert(image.to_owned());
+                        });
+                }
+            }
+        }
+    }
+    serde_json::json!({"images": images.into_iter().collect::<Vec<_>>() }).to_string()
 }
 
 #[cfg(test)]

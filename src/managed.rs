@@ -1339,17 +1339,18 @@ fn process_table(_: &Path) -> io::Result<String> {
 }
 
 fn setup(layout: &Layout, request: setup::Request) -> io::Result<()> {
-    setup::run(layout, &request)
+    setup::run(layout, &request, true)
 }
 
 /// Adds or repairs one managed AVD through the same locked setup path as the CLI.
-pub(crate) fn setup_named(layout: &Layout, name: &str) -> io::Result<()> {
-    setup(
+pub(crate) fn setup_named(layout: &Layout, name: &str, image: Option<&str>) -> io::Result<()> {
+    setup::run(
         layout,
-        setup::Request {
+        &setup::Request {
             name: Some(name.to_owned()),
-            image: None,
+            image: image.map(str::to_owned),
         },
+        false,
     )
 }
 

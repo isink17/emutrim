@@ -468,7 +468,7 @@ pub(super) struct Request {
     pub(super) image: Option<String>,
 }
 
-pub(super) fn run(layout: &Layout, request: &Request) -> io::Result<()> {
+pub(super) fn run(layout: &Layout, request: &Request, allow_install: bool) -> io::Result<()> {
     let host = Host::current()?;
     // Only the root may exist before locking; clean holds the lock while it deletes the tree.
     reject_reparse_ancestors(&layout.root)?;
@@ -490,6 +490,23 @@ pub(super) fn run(layout: &Layout, request: &Request) -> io::Result<()> {
     for package in &required {
         if !packages.contains(package) {
             packages.push(package.clone());
+        }
+    }
+    if !allow_install {
+        let mut missing = Vec::new();
+        for package in &required {
+            if !package_installed(layout, package)? {
+                missing.push(package.clone());
+            }
+        }
+        if !missing.is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!(
+                    "dashboard add requires installed managed SDK packages: {}; run `emutrim managed setup` explicitly first",
+                    missing.join(", ")
+                ),
+            ));
         }
     }
     manifest["system_image"] = plan.default_image.manifest_package().into();
@@ -1493,7 +1510,7 @@ printf 'path=%s\n' "$path" > "$(dirname "$path")/$name.ini"
         let script = FAKE_AVDMANAGER.replace("[ -n \"$FAIL\" ]", "true");
         let (_root, layout) = fake_sdk("failed creation", &script);
         let before = fs::read(&layout.manifest).unwrap();
-        let error = run(&layout, &named("Second", None)).unwrap_err();
+        let error = run(&layout, &named("Second", None), true).unwrap_err();
         assert!(error.to_string().contains("avdmanager failed"), "{error}");
         assert_eq!(fs::read(&layout.manifest).unwrap(), before);
         assert!(!layout.avd.join("Second.avd").exists());
@@ -1504,7 +1521,7 @@ printf 'path=%s\n' "$path" > "$(dirname "$path")/$name.ini"
         );
         // The failed name stays free for a retry.
         let (_retry_root, retry) = fake_sdk("retry creation", FAKE_AVDMANAGER);
-        run(&retry, &named("Second", None)).unwrap();
+        run(&retry, &named("Second", None), true).unwrap();
     }
 
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
@@ -1512,7 +1529,7 @@ printf 'path=%s\n' "$path" > "$(dirname "$path")/$name.ini"
     fn added_avd_shares_installed_sdk_and_is_registered_after_creation() {
         let (_root, layout) = fake_sdk("added avd", FAKE_AVDMANAGER);
         let sdk_before = crate::managed::disk_usage(&layout.sdk).unwrap();
-        run(&layout, &named("Second", None)).unwrap();
+        run(&layout, &named("Second", None), true).unwrap();
         let manifest: serde_json::Value =
             serde_json::from_slice(&fs::read(&layout.manifest).unwrap()).unwrap();
         assert_eq!(manifest["avds"], serde_json::json!(["Existing", "Second"]));
@@ -1523,7 +1540,7 @@ printf 'path=%s\n' "$path" > "$(dirname "$path")/$name.ini"
             fs::read(layout.avd.join("Existing.avd/userdata.img")).unwrap(),
             b"keep"
         );
-        let error = run(&layout, &named("Second", None)).unwrap_err();
+        let error = run(&layout, &named("Second", None), true).unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::AlreadyExists);
         assert!(crate::managed::resolve_managed_avd(&layout, "Second").is_ok());
         assert!(crate::managed::resolve_managed_avd(&layout, "Existing").is_ok());
@@ -1536,7 +1553,7 @@ printf 'path=%s\n' "$path" > "$(dirname "$path")/$name.ini"
         let layout = fixture_layout(root.to_path_buf());
         fs::create_dir_all(&layout.root).unwrap();
         let held = crate::managed::lock_manifest(&layout).unwrap();
-        let error = run(&layout, &Request::default()).unwrap_err();
+        let error = run(&layout, &Request::default(), true).unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
         assert!(!layout.managed.exists());
         drop(held);
@@ -1548,12 +1565,12 @@ printf 'path=%s\n' "$path" > "$(dirname "$path")/$name.ini"
         let (_root, layout) = fake_sdk("locked setup", FAKE_AVDMANAGER);
         let before = fs::read(&layout.manifest).unwrap();
         let held = crate::managed::lock_manifest(&layout).unwrap();
-        let error = run(&layout, &named("Second", None)).unwrap_err();
+        let error = run(&layout, &named("Second", None), true).unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
         assert_eq!(fs::read(&layout.manifest).unwrap(), before);
         assert!(!layout.avd.join("Second.avd").exists());
         drop(held);
-        run(&layout, &named("Second", None)).unwrap();
+        run(&layout, &named("Second", None), true).unwrap();
     }
 
     #[test]
