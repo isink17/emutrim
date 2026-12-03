@@ -259,6 +259,8 @@ fn render_escapes_untrusted_values_and_has_no_untrusted_controls_or_scripts() {
     assert!(LIVE_SCRIPT.contains("refreshQueued"));
     assert!(LIVE_SCRIPT.contains("const makeRow = () =>"));
     assert!(LIVE_SCRIPT.contains("const updateRow = (row, instance, usage) =>"));
+    assert!(LIVE_SCRIPT.contains("const pendingOperations = new Map()"));
+    assert!(LIVE_SCRIPT.contains("image.installed ? image.name"));
     assert!(!LIVE_SCRIPT.contains("row.innerHTML"));
     assert!(!LIVE_SCRIPT.contains("row.contains(document.activeElement)"));
     assert!(html.contains("data-live-error"));

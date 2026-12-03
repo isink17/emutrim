@@ -40,7 +40,7 @@ function harness() {
   let nextTimer = 1;
   const requests = [];
   const handlers = {};
-  const fleet = (available = false, instances = true) => ({ counts: {}, fleet: { instances: instances ? [{ avd: 'A', ownership: 'managed', api: '35', lifecycle: 'stopped', operations: ['start', 'stop', 'restart', 'reset', 'clear'].map((operation) => ({ operation, available })) }] : [] }, fleet_usage: {}, instance_usage: [], collected_unix: 0, age_ms: 0, collection_ms: 0, stale: false });
+  const fleet = (available = false, instances = true, lifecycle = 'stopped') => ({ counts: {}, fleet: { instances: instances ? [{ avd: 'A', ownership: 'managed', api: '35', lifecycle, operations: ['start', 'stop', 'restart', 'reset', 'clear'].map((operation) => ({ operation, available })) }] : [] }, fleet_usage: {}, instance_usage: [], collected_unix: 0, age_ms: 0, collection_ms: 0, stale: false });
   const fetch = (url, options) => new Promise((resolve) => requests.push({ url, options, resolve }));
   const button = node('button'); button.dataset = { operation: 'remove', avd: 'A' }; button.closest = () => row; controls.append(button);
   row.dataset = { instanceKey: 'managed|A' };
@@ -67,7 +67,7 @@ function harness() {
   return {
     requests, timers, row, button, handlers,
     tick() { const [id, timer] = timers.entries().next().value || []; if (id) { timers.delete(id); timer.fn(); } },
-    resolveFleet(available = initialFleet, instances = true) { requests.shift().resolve({ ok: true, status: 200, json: async () => fleet(available, instances) }); initialFleet = available; },
+    resolveFleet(available = initialFleet, instances = true, lifecycle = 'stopped') { requests.shift().resolve({ ok: true, status: 200, json: async () => fleet(available, instances, lifecycle) }); initialFleet = available; },
     results,
     resolve(url, response) { const index = requests.findIndex((request) => request.url === url); assert.notEqual(index, -1, `missing request ${url}`); requests.splice(index, 1)[0].resolve(response); },
   };
@@ -104,6 +104,13 @@ test('live reconciliation creates the complete managed control set', async () =>
   h.resolveFleet(true);
   await flush();
   assert.equal(h.row.children[3].children[0].children.length, 6);
+});
+
+test('live reconciliation updates lifecycle pill tone classes', async () => {
+  const h = harness();
+  h.resolveFleet(true, true, 'ready');
+  await flush();
+  assert.equal(h.row.children[2].children[0].className, 'pill good');
 });
 
 test('404 result releases pending state after the row disappears', async () => {
