@@ -16,6 +16,9 @@ else
     _emutrim_script="$0"
 fi
 
+# Scratch variables never carry state across a later source in the same shell.
+unset _emutrim_runtime_root _emutrim_evidence_root _emutrim_home
+
 if ! _emutrim_root="$(git -C "$(dirname "$_emutrim_script")" rev-parse --show-toplevel)"; then
     echo "dev-env: cannot locate the EmuTrim worktree" >&2
     [ "$_emutrim_sourced" = 1 ] && return 1
@@ -29,6 +32,9 @@ _emutrim_dev_root="$_emutrim_root/.emutrim-dev"
 _emutrim_previous_generated_home="${EMUTRIM_DEV_ENV_GENERATED_HOME:-}"
 _emutrim_current_home="${EMUTRIM_HOME:-}"
 _emutrim_explicit_home="${EMUTRIM_DEV_ENV_EXPLICIT_HOME:-0}"
+_emutrim_previous_generated_evidence="${EMUTRIM_DEV_ENV_GENERATED_EVIDENCE:-}"
+_emutrim_current_evidence="${EMUTRIM_EVIDENCE_ROOT:-}"
+_emutrim_explicit_evidence="${EMUTRIM_DEV_ENV_EXPLICIT_EVIDENCE:-0}"
 if [ -n "$_emutrim_current_home" ] && { [ "$_emutrim_explicit_home" = 1 ] || [ "$_emutrim_current_home" != "$_emutrim_previous_generated_home" ]; }; then
     _emutrim_explicit_home=1
 elif [ -z "$_emutrim_current_home" ]; then
@@ -66,12 +72,19 @@ if ! _emutrim_home="$(_emutrim_absolute_dir "$_emutrim_home")" || \
     [ "$_emutrim_sourced" = 1 ] && return 1
     exit 1
 fi
-if [ -n "${EMUTRIM_RUNTIME_ROOT:-}" ] && ! _emutrim_runtime_root="$(_emutrim_absolute_dir "$EMUTRIM_RUNTIME_ROOT")"; then
+if [ "$_emutrim_explicit_home" = 1 ]; then
+    : "lower-priority runtime root is ignored"
+elif [ -n "${EMUTRIM_RUNTIME_ROOT:-}" ] && ! _emutrim_runtime_root="$(_emutrim_absolute_dir "$EMUTRIM_RUNTIME_ROOT")"; then
     [ "$_emutrim_sourced" = 1 ] && return 1
     exit 1
 fi
-if [ -n "${EMUTRIM_EVIDENCE_ROOT:-}" ]; then
-    if ! _emutrim_evidence_root="$(_emutrim_absolute_dir "$EMUTRIM_EVIDENCE_ROOT")"; then
+if [ -n "$_emutrim_current_evidence" ] && { [ "$_emutrim_explicit_evidence" = 1 ] || [ "$_emutrim_current_evidence" != "$_emutrim_previous_generated_evidence" ]; }; then
+    _emutrim_explicit_evidence=1
+elif [ -z "$_emutrim_current_evidence" ]; then
+    _emutrim_explicit_evidence=0
+fi
+if [ "$_emutrim_explicit_evidence" = 1 ]; then
+    if ! _emutrim_evidence_root="$(_emutrim_absolute_dir "$_emutrim_current_evidence")"; then
         [ "$_emutrim_sourced" = 1 ] && return 1
         exit 1
     fi
@@ -96,6 +109,8 @@ if [ -n "${_emutrim_runtime_root:-}" ]; then
 fi
 export EMUTRIM_DEV_ENV_GENERATED_HOME="$_emutrim_home"
 export EMUTRIM_DEV_ENV_EXPLICIT_HOME="$_emutrim_explicit_home"
+export EMUTRIM_DEV_ENV_GENERATED_EVIDENCE="$_emutrim_evidence_root"
+export EMUTRIM_DEV_ENV_EXPLICIT_EVIDENCE="$_emutrim_explicit_evidence"
 export CARGO_TARGET_DIR="$_emutrim_build"
 export TMPDIR="$_emutrim_tmp/"
 export EMUTRIM_EVIDENCE_ROOT="$_emutrim_evidence_root"

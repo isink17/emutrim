@@ -72,7 +72,7 @@ if EMUTRIM_EVIDENCE_ROOT="$blocked" bash -c 'unset EMUTRIM_HOME EMUTRIM_RUNTIME_
     exit 1
 fi
 
-if env EMUTRIM_HOME=/old/home EMUTRIM_RUNTIME_ROOT="relative" EMUTRIM_EVIDENCE_ROOT=/old/evidence \
+if env -u EMUTRIM_HOME EMUTRIM_RUNTIME_ROOT="relative" EMUTRIM_EVIDENCE_ROOT="$case_root/old-evidence" \
     bash -c 'source "$1"' bash "$one/scripts/dev-env.sh" 2>/dev/null; then
     printf '%s\n' 'assertion failed: relative shared path unexpectedly succeeded' >&2
     exit 1
@@ -88,6 +88,18 @@ preserved=$(EMUTRIM_HOME="$old_home" EMUTRIM_RUNTIME_ROOT="$old_home" EMUTRIM_EV
     bash -c 'before="$EMUTRIM_HOME|$EMUTRIM_RUNTIME_ROOT|$EMUTRIM_EVIDENCE_ROOT|$EMUTRIM_DEV_ENV_GENERATED_HOME|$CARGO_TARGET_DIR|$TMPDIR"; source "$1" >/dev/null 2>&1 || :; printf "%s|%s\n" "$before" "$EMUTRIM_HOME|$EMUTRIM_RUNTIME_ROOT|$EMUTRIM_EVIDENCE_ROOT|$EMUTRIM_DEV_ENV_GENERATED_HOME|$CARGO_TARGET_DIR|$TMPDIR"' \
     bash "$one/scripts/dev-env.sh")
 assert_eq "$preserved" "$old_home|$old_home|$blocked|$old_home|$old_build|$old_tmp|$old_home|$old_home|$blocked|$old_home|$old_build|$old_tmp"
+
+transition=$(EMUTRIM_RUNTIME_ROOT="$shared" bash -c 'unset EMUTRIM_HOME EMUTRIM_EVIDENCE_ROOT EMUTRIM_DEV_ENV_GENERATED_HOME EMUTRIM_DEV_ENV_GENERATED_EVIDENCE; source "$1"; first="$EMUTRIM_HOME|$EMUTRIM_EVIDENCE_ROOT"; unset EMUTRIM_RUNTIME_ROOT; source "$2"; second="$EMUTRIM_HOME|$EMUTRIM_EVIDENCE_ROOT"; source "$1"; printf "%s\n%s\n%s\n" "$first" "$second" "$EMUTRIM_HOME|$EMUTRIM_EVIDENCE_ROOT"' bash "$one/scripts/dev-env.sh" "$two/scripts/dev-env.sh")
+assert_eq "$(printf '%s\n' "$transition" | sed -n '1p')" "$shared_root|$one_root/.emutrim-dev/evidence"
+assert_eq "$(printf '%s\n' "$transition" | sed -n '2p')" "$two_root/.emutrim-dev|$two_root/.emutrim-dev/evidence"
+assert_eq "$(printf '%s\n' "$transition" | sed -n '3p')" "$one_root/.emutrim-dev|$one_root/.emutrim-dev/evidence"
+
+explicit_evidence="$case_root/persistent evidence"
+explicit_evidence_result=$(EMUTRIM_EVIDENCE_ROOT="$explicit_evidence" bash -c 'unset EMUTRIM_HOME EMUTRIM_RUNTIME_ROOT EMUTRIM_DEV_ENV_GENERATED_EVIDENCE EMUTRIM_DEV_ENV_EXPLICIT_EVIDENCE; source "$1"; cd "$2"; source "$1"; printf "%s\n" "$EMUTRIM_EVIDENCE_ROOT"' bash "$one/scripts/dev-env.sh" "$two")
+case "$explicit_evidence_result" in
+    */persistent\ evidence) ;;
+    *) printf 'assertion failed: explicit evidence did not persist: <%s>\n' "$explicit_evidence_result" >&2; exit 1 ;;
+esac
 
 evidence_repeat=$(bash -c 'unset EMUTRIM_HOME EMUTRIM_RUNTIME_ROOT EMUTRIM_EVIDENCE_ROOT; source "$1"; first="$EMUTRIM_EVIDENCE_ROOT"; cd "$2"; source "$1"; printf "%s\n%s\n" "$first" "$EMUTRIM_EVIDENCE_ROOT"' bash "$one/scripts/dev-env.sh" "$two")
 assert_eq "$(printf '%s\n' "$evidence_repeat" | sed -n '1p')" "$one_root/.emutrim-dev/evidence"
