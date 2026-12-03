@@ -9,12 +9,13 @@ const script = source.match(/const LIVE_SCRIPT: &str = r#"([\s\S]*?)"#;/)[1];
 
 function harness(withAdd = false) {
   const node = (tag) => ({
-    tagName: tag, className: '', dataset: {}, children: [], parentElement: null,
+    tagName: tag, className: '', dataset: {}, children: [], parentElement: null, isConnected: true,
     textContent: '', disabled: false,
     append(...items) { items.forEach((item) => { item.parentElement = this; this.children.push(item); }); },
     prepend(...items) { items.reverse().forEach((item) => { item.parentElement = this; this.children.unshift(item); }); },
     replaceWith(item) { if (!this.parentElement) return; const index = this.parentElement.children.indexOf(this); item.parentElement = this.parentElement; this.parentElement.children[index] = item; },
     remove() { if (this.parentElement) this.parentElement.children = this.parentElement.children.filter((item) => item !== this); },
+    removeAttribute(name) { if (name === 'disabled') this.disabled = false; },
     matches(selector) { return selector === 'code' && this.tagName === 'code'; },
     querySelector(selector) {
       const dataKey = selector.startsWith('[') ? selector.slice(1, -1).replace('data-', '').replace(/-([a-z])/g, (_, letter) => letter.toUpperCase()) : '';
@@ -44,7 +45,7 @@ function harness(withAdd = false) {
   const fetch = (url, options) => new Promise((resolve) => requests.push({ url, options, resolve }));
   const button = node('button'); button.dataset = { operation: 'remove', avd: 'A' }; button.closest = () => row; controls.append(button);
   row.dataset = { instanceKey: 'managed|A' };
-  const rows = { children: [row], replaceChildren(...items) { this.children = items.flatMap((item) => item.tagName === 'fragment' ? item.children : [item]); } };
+  const rows = { children: [row], replaceChildren(...items) { this.children.forEach((item) => { item.isConnected = false; }); this.children = items.flatMap((item) => item.tagName === 'fragment' ? item.children : [item]); this.children.forEach((item) => { item.isConnected = true; }); } };
   let initialFleet = false;
   const imageSelect = node('select');
   const document = {
@@ -137,6 +138,24 @@ test('404 result releases pending state after the row disappears', async () => {
   h.resolve('/api/operations/old', response(404, { error: 'unknown operation' }));
   await flush();
   assert.match(h.results.children[0].textContent, /result unavailable/);
+});
+
+test('accepted operation remains pending through running until success', async () => {
+  const h = harness();
+  h.handlers.click({ target: { closest: () => h.button } });
+  h.resolve('/api/instances/A/operations', response(202, { operation_id: 'accepted-1' }));
+  await flush();
+  h.resolveFleet();
+  await flush();
+  h.resolve('/api/operations/accepted-1', response(200, { state: 'running' }));
+  await flush();
+  assert.equal(h.results.children.length, 0);
+  h.tick();
+  h.resolveFleet();
+  await flush();
+  h.resolve('/api/operations/accepted-1', response(200, { state: 'succeeded' }));
+  await flush();
+  assert.match(h.results.children[0].textContent, /succeeded/);
 });
 
 test('remove result survives fleet row disappearance', async () => {

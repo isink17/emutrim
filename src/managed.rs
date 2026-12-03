@@ -1379,6 +1379,12 @@ pub(crate) fn configured_images(layout: &Layout) -> io::Result<Vec<(String, bool
     images
         .into_iter()
         .map(|image| {
+            if !setup::valid_host_image(&image)? {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "managed manifest contains an ineligible system image",
+                ));
+            }
             let installed = setup::package_installed(layout, &image)?;
             Ok((image, installed))
         })

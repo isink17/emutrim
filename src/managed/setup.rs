@@ -11,13 +11,13 @@ const MAC_AVD: &str = "EmuTrim_Mac_Acceptance_20260927";
 const WINDOWS_AVD: &str = "EmuTrim_Managed";
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum Host {
+pub(super) enum Host {
     WindowsX64,
     MacArm64,
 }
 
 impl Host {
-    fn current() -> io::Result<Self> {
+    pub(super) fn current() -> io::Result<Self> {
         host_for(cfg!(windows), cfg!(target_os = "macos"), env::consts::ARCH).ok_or_else(|| {
             io::Error::new(
                 io::ErrorKind::Unsupported,
@@ -65,7 +65,7 @@ struct SystemImage {
 }
 
 impl SystemImage {
-    fn manifest_package(&self) -> String {
+    pub(super) fn manifest_package(&self) -> String {
         format!("system-images;{};{};{}", self.platform, self.tag, self.abi)
     }
 
@@ -706,6 +706,11 @@ fn host_image(package: &str, host: Host) -> Option<SystemImage> {
         .into_iter()
         .find(|image| image.manifest_package() == package || image.cli_package() == package)
         .filter(|image| image.abi == host.abi())
+}
+
+pub(super) fn valid_host_image(package: &str) -> io::Result<bool> {
+    let host = Host::current()?;
+    Ok(host_image(package, host).is_some_and(|image| image.manifest_package() == package))
 }
 
 fn string_array(value: &serde_json::Value) -> Option<Vec<String>> {

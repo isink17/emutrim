@@ -879,7 +879,8 @@ const LIVE_SCRIPT: &str = r#"
   };
   const settleOperation = (operationId, result) => {
     const entry = pendingOperations.get(operationId);
-    if (!entry || result.state === 'running' || result.state === 'queued') return;
+    const terminal = result && ['succeeded', 'failed', 'unavailable'].includes(result.state);
+    if (!entry || !terminal) return;
     pendingOperations.delete(operationId);
     const row = entry.row && entry.row.isConnected ? entry.row : null;
     if (row && row.dataset.operationId === operationId) {
