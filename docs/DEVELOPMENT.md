@@ -6,7 +6,7 @@ Daily development runs on the local host. On Apple Silicon macOS the local check
 
 `scripts/dev-env.sh` keeps build, temporary, and per-worktree logs in one ignored directory, `.emutrim-dev/`, at the root of the current worktree. Managed runtime state can instead be shared explicitly. It only sets environment variables for the invoking shell or command. It does not edit shell startup files, start ADB or an emulator, or delete anything.
 
-Resolution precedence: explicit `EMUTRIM_HOME`, then explicit `EMUTRIM_RUNTIME_ROOT`, then the current worktree `.emutrim-dev`. The script tracks the value it generated, so repeated sourcing across worktrees and mode changes replaces only its previous generated value; a different user-supplied `EMUTRIM_HOME` remains authoritative.
+Resolution precedence: explicit `EMUTRIM_HOME`, then explicit `EMUTRIM_RUNTIME_ROOT`, then the current worktree `.emutrim-dev`. Shared paths must be absolute. Existing paths must be readable directories; missing paths are created. Validation and canonicalization happen before exports, so a failed source preserves the caller's exported state. The script tracks the value it generated, so repeated sourcing across worktrees and mode changes replaces only its previous generated value. Same-value explicit assignment is inherently ambiguous after a prior generated value; use `EMUTRIM_DEV_ENV_EXPLICIT_HOME=1` or unset `EMUTRIM_HOME` before switching modes.
 
 Shared local configuration:
 
@@ -15,6 +15,8 @@ export EMUTRIM_RUNTIME_ROOT=/path/to/emutrim-runtime
 export EMUTRIM_EVIDENCE_ROOT=/path/to/emutrim-evidence
 source scripts/dev-env.sh
 ```
+
+Developer activation is owner-local only: set `EMUTRIM_RUNTIME_ROOT` and `EMUTRIM_EVIDENCE_ROOT` to the owner's persistent runtime and evidence directories in an untracked shell command or local file. Do not hardcode personal paths in tracked files or edit global shell configuration. `EMUTRIM_EVIDENCE_ROOT` is the developer/acceptance evidence sink; it does not replace the Rust `devices` inventory's existing evidence discovery and reporting semantics.
 
 Do not commit owner-specific paths. Use equivalent paths on other hosts. `EMUTRIM_DEV_ROOT`, `CARGO_TARGET_DIR`, and `TMPDIR` remain worktree-local even when `EMUTRIM_HOME` is shared. Persistent acceptance evidence belongs in `EMUTRIM_EVIDENCE_ROOT`, never only in `/tmp` or a disposable worktree.
 

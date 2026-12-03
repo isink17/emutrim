@@ -12,6 +12,8 @@ export EMUTRIM_EVIDENCE_ROOT=/path/to/emutrim-evidence
 source scripts/dev-env.sh
 ```
 
+Both values must be absolute. This development-only activation layer is separate from the Rust inventory evidence root. It does not alter production defaults, reservation authority, or inventory discovery.
+
 The managed payload uses `managed/sdk`, `managed/avd`, `managed/tmp`, and the
 authoritative `managed/manifest.json` created by managed setup. Integration
 logs belong in the worktree's `.emutrim-dev/logs`; persistent evidence belongs in
