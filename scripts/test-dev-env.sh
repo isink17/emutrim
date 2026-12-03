@@ -26,6 +26,16 @@ make_worktree() {
     cp "$source_script" "$root/scripts/dev-env.sh"
 }
 
+make_linked_worktree() {
+    local root="$1" linked="$2"
+    git init -q "$root"
+    mkdir -p "$root/scripts"
+    cp "$source_script" "$root/scripts/dev-env.sh"
+    git -C "$root" add scripts/dev-env.sh
+    git -C "$root" -c user.name=test -c user.email=test@example.invalid commit -qm init
+    git -C "$root" worktree add -q -b linked "$linked"
+}
+
 one="$case_root/one with spaces"
 two="$case_root/two with spaces"
 make_worktree "$one"
@@ -54,6 +64,17 @@ first=$(printf '%s\n' "$both" | sed -n '1p')
 second=$(printf '%s\n' "$both" | sed -n '2p')
 assert_eq "$first" "$shared_root|$one_root/.emutrim-dev|$one_root/.emutrim-dev/tmp/"
 assert_eq "$second" "$shared_root|$two_root/.emutrim-dev|$two_root/.emutrim-dev/tmp/"
+
+linked_base="$case_root/linked base"
+linked="$case_root/linked checkout"
+linked_evidence="$case_root/linked evidence"
+linked_evidence_root=$(mkdir -p "$linked_evidence" && cd -P "$linked_evidence" && pwd)
+make_linked_worktree "$linked_base" "$linked"
+linked_base_root=$(git -C "$linked_base" rev-parse --show-toplevel)
+linked_root=$(git -C "$linked" rev-parse --show-toplevel)
+linked_result=$(EMUTRIM_RUNTIME_ROOT="$shared" EMUTRIM_EVIDENCE_ROOT="$linked_evidence" bash -c 'unset EMUTRIM_HOME EMUTRIM_DEV_ENV_GENERATED_HOME EMUTRIM_DEV_ENV_GENERATED_EVIDENCE EMUTRIM_DEV_ENV_EXPLICIT_EVIDENCE; source "$1"; first="$EMUTRIM_HOME|$EMUTRIM_EVIDENCE_ROOT|$EMUTRIM_DEV_ROOT"; source "$2"; printf "%s\n%s\n" "$first" "$EMUTRIM_HOME|$EMUTRIM_EVIDENCE_ROOT|$EMUTRIM_DEV_ROOT"' bash "$linked_base/scripts/dev-env.sh" "$linked/scripts/dev-env.sh")
+assert_eq "$(printf '%s\n' "$linked_result" | sed -n '1p')" "$shared_root|$linked_evidence_root|$linked_base_root/.emutrim-dev"
+assert_eq "$(printf '%s\n' "$linked_result" | sed -n '2p')" "$shared_root|$linked_evidence_root|$linked_root/.emutrim-dev"
 
 explicit="$case_root/explicit home"
 explicit_result=$(EMUTRIM_HOME="$explicit" EMUTRIM_RUNTIME_ROOT="$shared" bash -c 'unset EMUTRIM_DEV_ENV_GENERATED_HOME; source "$1"; printf "%s\n" "$EMUTRIM_HOME"' bash "$one/scripts/dev-env.sh")
