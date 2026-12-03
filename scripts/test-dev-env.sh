@@ -3,7 +3,13 @@ set -euo pipefail
 
 script_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 source_script="$script_dir/dev-env.sh"
-case_root=$(mktemp -d "${TMPDIR:-/tmp}/emutrim-dev-env.XXXXXX")
+# Harness must not let caller configuration become fixture configuration.
+unset EMUTRIM_HOME EMUTRIM_RUNTIME_ROOT EMUTRIM_EVIDENCE_ROOT \
+    EMUTRIM_DEV_ROOT EMUTRIM_DEV_ENV_GENERATED_HOME EMUTRIM_DEV_ENV_EXPLICIT_HOME \
+    EMUTRIM_DEV_ENV_GENERATED_EVIDENCE EMUTRIM_DEV_ENV_EXPLICIT_EVIDENCE \
+    CARGO_TARGET_DIR TMPDIR
+
+case_root=$(mktemp -d /tmp/emutrim-dev-env.XXXXXX)
 trap 'rm -rf "$case_root"' EXIT
 
 assert_eq() {
