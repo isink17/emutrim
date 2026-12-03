@@ -189,6 +189,7 @@ struct KinfoProc([u8; KINFO_PROC_SIZE]);
 
 extern "C" {
     fn getuid() -> u32;
+    fn proc_pidpath(pid: i32, buffer: *mut std::ffi::c_void, buffersize: u32) -> i32;
     fn sysctl(
         name: *mut i32,
         namelen: u32,
@@ -431,6 +432,94 @@ fn parent_pid(pid: u32) -> io::Result<u32> {
 pub fn process_parent_pid(pid: u32) -> io::Result<Option<u32>> {
     let parent = parent_pid(pid)?;
     Ok((parent != 0 && parent != pid).then_some(parent))
+}
+
+/// True only for a live EmuTrim process running the persistent dashboard command.
+pub fn process_is_persistent_controller(pid: u32, captured_start: &str) -> io::Result<bool> {
+    let executable = std::env::current_exe()
+        .and_then(|path| path.canonicalize())
+        .map_err(|error| {
+            io::Error::new(error.kind(), format!("controller executable path: {error}"))
+        })?;
+    process_is_persistent_controller_with_expected(pid, captured_start, &executable)
+}
+
+fn process_is_persistent_controller_with_expected(
+    pid: u32,
+    captured_start: &str,
+    executable: &std::path::Path,
+) -> io::Result<bool> {
+    let captured = ProcessWatch::recorded(pid, captured_start);
+    if !captured.same_process().map_err(|error| {
+        io::Error::new(
+            error.kind(),
+            format!("controller PID {pid} captured identity check: {error}"),
+        )
+    })? {
+        return Ok(false);
+    }
+    let actual = process_executable(pid)
+        .and_then(|path| path.canonicalize())
+        .map_err(|error| {
+            io::Error::new(
+                error.kind(),
+                format!("controller PID {pid} executable identity: {error}"),
+            )
+        })?;
+    if actual != executable {
+        return Ok(false);
+    }
+    let args = process_args(pid).map_err(|error| {
+        io::Error::new(
+            error.kind(),
+            format!("controller PID {pid} argument inspection (KERN_PROCARGS2): {error}"),
+        )
+    })?;
+    let controller = is_persistent_controller(&actual, executable, &args);
+    if !captured.same_process().map_err(|error| {
+        io::Error::new(
+            error.kind(),
+            format!("controller PID {pid} post-argument identity check: {error}"),
+        )
+    })? {
+        return Ok(false);
+    }
+    Ok(controller)
+}
+
+fn is_persistent_controller(
+    actual: &std::path::Path,
+    expected: &std::path::Path,
+    args: &[String],
+) -> bool {
+    actual == expected && args.len() == 2 && args[1] == "dashboard"
+}
+
+/// Resolve executable identity from the kernel, independently of argv[0].
+fn process_executable(pid: u32) -> io::Result<PathBuf> {
+    let pid = i32::try_from(pid)
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "invalid process PID"))?;
+    let mut buffer = vec![0u8; 4096];
+    let length = unsafe { proc_pidpath(pid, buffer.as_mut_ptr().cast(), buffer.len() as u32) };
+    if length <= 0 {
+        return Err(io::Error::other(format!(
+            "proc_pidpath failed for PID {pid}: {}",
+            io::Error::last_os_error()
+        )));
+    }
+    if length as usize >= buffer.len() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("proc_pidpath returned truncated length {length} for PID {pid}"),
+        ));
+    }
+    buffer.truncate(length as usize);
+    Ok(PathBuf::from(String::from_utf8(buffer).map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("proc_pidpath returned non-UTF-8 path for PID {pid}"),
+        )
+    })?))
 }
 
 /// `emulator -kill <pid>` helpers, found natively: the process table is filtered by command
@@ -1004,6 +1093,113 @@ mod tests {
             "77"
         ));
         assert!(!is_shutdown_helper(&[], "77"));
+    }
+
+    #[test]
+    fn persistent_controller_requires_native_path_and_exact_dashboard_args() {
+        let args = |list: &[&str]| list.iter().map(|arg| arg.to_string()).collect::<Vec<_>>();
+        let executable = PathBuf::from("/Applications/Emu Trim/emutrim");
+        assert!(is_persistent_controller(
+            &executable,
+            &executable,
+            &args(&["spoofed", "dashboard"])
+        ));
+        assert!(!is_persistent_controller(
+            PathBuf::from("/Applications/Other/tool").as_path(),
+            &executable,
+            &args(&["/Applications/Emu Trim/emutrim", "dashboard"])
+        ));
+        assert!(!is_persistent_controller(
+            &executable,
+            &executable,
+            &args(&["/Applications/Emu Trim/emutrim", "dashboard", "--extra"])
+        ));
+        assert!(!is_persistent_controller(
+            &executable,
+            &executable,
+            &args(&["/Applications/Emu Trim/emutrim", "status"])
+        ));
+    }
+
+    #[test]
+    fn native_controller_inspection_uses_real_process_identity_before_arguments() {
+        let mut child = Command::new("/bin/sleep").arg("30").spawn().unwrap();
+        let watch = ProcessWatch::open(child.id()).unwrap();
+        assert!(!process_is_persistent_controller(child.id(), watch.start_time()).unwrap());
+        assert!(!process_is_persistent_controller(child.id(), "native-v1:1.000001").unwrap());
+        child.kill().unwrap();
+        child.wait().unwrap();
+        assert!(!process_is_persistent_controller(child.id(), watch.start_time()).unwrap());
+    }
+
+    #[test]
+    #[ignore = "requires a separately built EmuTrim binary"]
+    fn native_controller_inspection_classifies_real_dashboard_process() {
+        let binary = PathBuf::from(
+            std::env::var_os("EMUTRIM_TEST_BINARY")
+                .expect("EMUTRIM_TEST_BINARY must name the clean-built candidate binary"),
+        );
+        assert!(
+            binary.is_file(),
+            "test binary does not exist: {}",
+            binary.display()
+        );
+        let expected = binary.canonicalize().unwrap();
+        let child = Command::new(&binary).arg("dashboard").spawn().unwrap();
+        struct ChildGuard(std::process::Child);
+        impl Drop for ChildGuard {
+            fn drop(&mut self) {
+                let _ = self.0.kill();
+                let _ = self.0.wait();
+            }
+        }
+        let child = ChildGuard(child);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let watch = loop {
+            match ProcessWatch::open(child.0.id()) {
+                Ok(watch) => break watch,
+                Err(error) if Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(20));
+                    let _ = error;
+                }
+                Err(error) => panic!("dashboard process identity unavailable: {error}"),
+            }
+        };
+        let args = process_args(child.0.id()).expect("KERN_PROCARGS2 dashboard inspection");
+        assert_eq!(args.get(1).map(String::as_str), Some("dashboard"));
+        assert!(process_is_persistent_controller_with_expected(
+            child.0.id(),
+            watch.start_time(),
+            &expected
+        )
+        .unwrap());
+        assert!(!process_is_persistent_controller_with_expected(
+            child.0.id(),
+            "native-v1:1.000001",
+            &expected
+        )
+        .unwrap());
+
+        use std::os::unix::process::CommandExt;
+        let mut spoofed = Command::new(&binary);
+        spoofed.arg("dashboard").arg0("spoofed-emutrim");
+        let spoofed = ChildGuard(spoofed.spawn().unwrap());
+        let spoofed_watch = ProcessWatch::open(spoofed.0.id()).unwrap();
+        assert!(process_is_persistent_controller_with_expected(
+            spoofed.0.id(),
+            spoofed_watch.start_time(),
+            &expected
+        )
+        .unwrap());
+        let mut other = Command::new(&binary);
+        other.arg("dashboard").arg("--not-dashboard");
+        let other = ChildGuard(other.spawn().unwrap());
+        assert!(!process_is_persistent_controller_with_expected(
+            other.0.id(),
+            ProcessWatch::open(other.0.id()).unwrap().start_time(),
+            &expected
+        )
+        .unwrap());
     }
 
     #[test]

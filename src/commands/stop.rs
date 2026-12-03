@@ -12,6 +12,10 @@ const LIVE_CONSOLE_POLL: Duration = Duration::from_secs(1);
 
 trait ProcessLiveness {
     fn is_alive(&mut self) -> io::Result<bool>;
+    #[cfg(target_os = "macos")]
+    fn recorded_identity(&self) -> Option<&str> {
+        None
+    }
 }
 
 struct WatchedProcess<'a> {
@@ -24,6 +28,8 @@ struct WatchedProcess<'a> {
 enum ProcessRole {
     ConsoleOwner,
     CapturedParent,
+    #[cfg(target_os = "macos")]
+    PersistentController,
     ShutdownHelper,
 }
 
@@ -48,6 +54,10 @@ impl ProcessLiveness for platform::ProcessWatch {
     fn is_alive(&mut self) -> io::Result<bool> {
         platform::ProcessWatch::is_alive(self)
     }
+    #[cfg(target_os = "macos")]
+    fn recorded_identity(&self) -> Option<&str> {
+        Some(self.start_time())
+    }
 }
 
 trait StopOps {
@@ -66,6 +76,10 @@ trait StopOps {
         false
     }
     fn process_parent_pid(&self, pid: u32) -> io::Result<Option<u32>>;
+    #[cfg(target_os = "macos")]
+    fn process_is_persistent_controller(&self, _pid: u32, _start_time: &str) -> io::Result<bool> {
+        Ok(false)
+    }
     fn shutdown_helper_pids(&self, pid: u32, deadline: Instant) -> io::Result<Vec<u32>>;
     fn watch_process(&self, pid: u32) -> io::Result<Box<dyn ProcessLiveness + '_>>;
     fn avd_exists(&self, name: &str) -> bool;
@@ -113,6 +127,10 @@ impl StopOps for SystemStopOps {
     }
     fn process_parent_pid(&self, pid: u32) -> io::Result<Option<u32>> {
         platform::process_parent_pid(pid)
+    }
+    #[cfg(target_os = "macos")]
+    fn process_is_persistent_controller(&self, pid: u32, start_time: &str) -> io::Result<bool> {
+        platform::process_is_persistent_controller(pid, start_time)
     }
     fn shutdown_helper_pids(&self, pid: u32, deadline: Instant) -> io::Result<Vec<u32>> {
         platform::shutdown_helper_pids(pid, deadline)
@@ -379,9 +397,27 @@ fn stop_authenticated(
                 "emulator process ancestry changed before shutdown; refusing stop",
             ));
         }
+        #[cfg(target_os = "macos")]
+        let role = if parent_pid == 1 || parent_pid == std::process::id() {
+            ProcessRole::CapturedParent
+        } else if ops.process_is_persistent_controller(
+            parent_pid,
+            parent.recorded_identity().ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "captured parent identity unavailable",
+                )
+            })?,
+        )? {
+            ProcessRole::PersistentController
+        } else {
+            ProcessRole::CapturedParent
+        };
+        #[cfg(not(target_os = "macos"))]
+        let role = ProcessRole::CapturedParent;
         processes.0.push(WatchedProcess {
             pid: parent_pid,
-            role: ProcessRole::CapturedParent,
+            role,
             watch: parent,
         });
     }
@@ -614,6 +650,10 @@ fn role_alive(states: &[(ProcessRole, u32, ProcessState)], role: ProcessRole) ->
 
 fn process_required_for_completion(role: ProcessRole, pid: u32) -> bool {
     #[cfg(target_os = "macos")]
+    if role == ProcessRole::PersistentController {
+        return false;
+    }
+    #[cfg(target_os = "macos")]
     if role == ProcessRole::CapturedParent {
         if pid == 1 {
             // QEMU is reparented to launchd after EmuTrim exits. PID 1 is not
@@ -646,6 +686,8 @@ impl ProcessRole {
         match self {
             Self::ConsoleOwner => "console-owner",
             Self::CapturedParent => "captured-parent",
+            #[cfg(target_os = "macos")]
+            Self::PersistentController => "persistent-controller",
             Self::ShutdownHelper => "shutdown-helper",
         }
     }
@@ -705,6 +747,10 @@ mod tests {
         shutdown_helpers: RefCell<VecDeque<Vec<u32>>>,
         helper_timeout: bool,
         parent_pid: Option<u32>,
+        #[cfg(target_os = "macos")]
+        persistent_controller: bool,
+        #[cfg(target_os = "macos")]
+        controller_checks: RefCell<u32>,
         parent_process_states: RefCell<VecDeque<bool>>,
         watched_pids: RefCell<Vec<u32>>,
         exists: HashSet<String>,
@@ -791,6 +837,16 @@ mod tests {
             Ok(self.parent_pid)
         }
 
+        #[cfg(target_os = "macos")]
+        fn process_is_persistent_controller(
+            &self,
+            _pid: u32,
+            _start_time: &str,
+        ) -> io::Result<bool> {
+            *self.controller_checks.borrow_mut() += 1;
+            Ok(self.persistent_controller)
+        }
+
         fn sparse_shutdown_polls(&self) -> bool {
             self.sparse_polls
         }
@@ -875,6 +931,11 @@ mod tests {
                 .borrow_mut()
                 .pop_front()
                 .unwrap_or_else(|| self.ops.kills.borrow().is_empty()))
+        }
+
+        #[cfg(target_os = "macos")]
+        fn recorded_identity(&self) -> Option<&str> {
+            Some("native-v1:1.000000")
         }
     }
 
@@ -1033,6 +1094,54 @@ mod tests {
                 ProcessRole::CapturedParent,
                 current_pid
             ));
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn verified_persistent_controller_does_not_block_separate_cli_stop() {
+        let ops = FakeOps {
+            process_states: RefCell::new([true, true, false].into()),
+            names: HashMap::from([(5554, "Pixel".into())]),
+            parent_pid: Some(84),
+            persistent_controller: true,
+            parent_process_states: RefCell::new(std::iter::repeat_n(true, 20).collect()),
+            ..Default::default()
+        };
+        ops.kills.borrow_mut().push(5554);
+        owners(&ops, 5554, [Some(42), Some(42), None]);
+        let result = stop_authenticated(
+            5554,
+            "emulator-5554",
+            42,
+            "Pixel",
+            &ops,
+            Duration::from_secs(3),
+        );
+        assert!(result.is_ok(), "{result:?}");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn system_and_current_parent_exemptions_skip_controller_inspection() {
+        for parent_pid in [1, std::process::id()] {
+            let ops = FakeOps {
+                process_states: RefCell::new([true, true, false].into()),
+                names: HashMap::from([(5554, "Pixel".into())]),
+                parent_pid: Some(parent_pid),
+                ..Default::default()
+            };
+            owners(&ops, 5554, [Some(42), Some(42), None]);
+            stop_authenticated(
+                5554,
+                "emulator-5554",
+                42,
+                "Pixel",
+                &ops,
+                Duration::from_secs(3),
+            )
+            .unwrap();
+            assert_eq!(*ops.controller_checks.borrow(), 0);
         }
     }
 
