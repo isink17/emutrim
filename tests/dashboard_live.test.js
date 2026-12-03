@@ -7,7 +7,7 @@ const vm = require('node:vm');
 const source = fs.readFileSync(path.join(__dirname, '..', 'src/dashboard.rs'), 'utf8');
 const script = source.match(/const LIVE_SCRIPT: &str = r#"([\s\S]*?)"#;/)[1];
 
-function harness() {
+function harness(withAdd = false) {
   const node = (tag) => ({
     tagName: tag, className: '', dataset: {}, children: [], parentElement: null,
     textContent: '', disabled: false,
@@ -46,11 +46,12 @@ function harness() {
   row.dataset = { instanceKey: 'managed|A' };
   const rows = { children: [row], replaceChildren(...items) { this.children = items.flatMap((item) => item.tagName === 'fragment' ? item.children : [item]); } };
   let initialFleet = false;
+  const imageSelect = node('select');
   const document = {
     body: { dataset: { csrf: 'token' }, classList: { add() {}, toggle() {} } },
     createElement: node,
     createDocumentFragment: () => node('fragment'),
-    querySelector: (selector) => selector === '[data-live-error]' ? { hidden: true, textContent: '' } : selector === '[data-live-rows]' ? rows : selector === '[data-operation-results]' ? results : null,
+    querySelector: (selector) => selector === '[data-live-error]' ? { hidden: true, textContent: '' } : selector === '[data-live-rows]' ? rows : selector === '[data-operation-results]' ? results : withAdd && selector === '[data-add-device] select' ? imageSelect : null,
     querySelectorAll: (selector) => selector === 'tr[data-pending][data-operation-id]' && row.dataset.pending ? [row] : [],
     addEventListener: (name, handler) => { handlers[name] = handler; },
   };
@@ -68,7 +69,7 @@ function harness() {
     requests, timers, row, button, handlers,
     tick() { const [id, timer] = timers.entries().next().value || []; if (id) { timers.delete(id); timer.fn(); } },
     resolveFleet(available = initialFleet, instances = true, lifecycle = 'stopped') { requests.shift().resolve({ ok: true, status: 200, json: async () => fleet(available, instances, lifecycle) }); initialFleet = available; },
-    results,
+    results, imageSelect,
     resolve(url, response) { const index = requests.findIndex((request) => request.url === url); assert.notEqual(index, -1, `missing request ${url}`); requests.splice(index, 1)[0].resolve(response); },
   };
 }
@@ -111,6 +112,19 @@ test('live reconciliation updates lifecycle pill tone classes', async () => {
   h.resolveFleet(true, true, 'ready');
   await flush();
   assert.equal(h.row.children[2].children[0].className, 'pill good');
+});
+
+test('image selector disables configured images that are not installed', async () => {
+  const h = harness(true);
+  h.resolve('/api/managed/images', response(200, {images: [
+    {name: 'system-images;android-37;google_apis;arm64-v8a', installed: true},
+    {name: 'system-images;android-38;google_apis;arm64-v8a', installed: false},
+  ]}));
+  h.resolveFleet();
+  await flush();
+  assert.equal(h.imageSelect.children.length, 2);
+  assert.equal(h.imageSelect.children[0].disabled, false);
+  assert.equal(h.imageSelect.children[1].disabled, true);
 });
 
 test('404 result releases pending state after the row disappears', async () => {
