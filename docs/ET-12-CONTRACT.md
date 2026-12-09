@@ -71,7 +71,10 @@ and will be quarantined rather than reused on later acquisition.
 The supported pool has 65 pairs. Held or post-intent pairs are skipped;
 socket-occupied pairs can return to pre-intent `SAFE_ABORT` and be skipped.
 Malformed or unsafe namespace state stops launch. Exhaustion returns an
-explicit fail-closed error. Windows remains on its existing allocation path;
+explicit fail-closed error that counts the skipped pairs by proven reason
+(quarantined, locked by another reservation holder, socket-occupied, and on
+Windows post-intent) and states that quarantined reservations were not
+reclaimed automatically. Windows remains on its existing allocation path;
 ET-22 still owns Windows qualification.
 
 Implementation status: integration is implemented and lifecycle/acquisition
@@ -126,6 +129,20 @@ Linux: intent/spawn error payloads were only matched with wildcards in the
 shared state-order test. The intent test now reads and asserts the persistence
 error, and a focused test reads and asserts the spawn error, without lint
 allowances.
+
+## Owner decision (2026-11-23): macOS retirement after a proven stop
+
+This supersedes the deferral below for one path only. `VERIFIED_ACTIVE` now
+records the verified console owner (`macos_process`: PID and `ps` start
+time). `stop` takes the pair lock before shutdown and writes `RETIRED` only
+after that exact owner has exited (a zombie counts as exited; a different
+start time means PID reuse), neither port has a TCP listener, and both
+loopback ports bind. Acquisition reuses such a `RETIRED` record under the same
+lock. It skips a `VERIFIED_ACTIVE` record with a recorded owner without
+rewriting it, and leaves `QUARANTINED` untouched. Crashes, failed stops,
+legacy records without an owner, and every other post-intent state keep the
+earlier fail-closed behaviour. Complete descendant quiescence is still not
+proven; the accepted proof is port quiescence plus exit of the exact owner.
 
 ## Deferred boundary: retirement and reconciliation
 
@@ -191,7 +208,10 @@ as a runtime override.
 The implementation initializes the current master schema's persistent
 reservation records and a manifest registering each lock file's device/inode.
 It validates directory/file ownership, modes, ACLs and inode identity, rejects
-unsupported storage, and refuses incomplete or malformed initialization. Each
+unsupported storage, and refuses incomplete or malformed initialization. Darwin
+assigns `st_dev` at mount time, so the persisted device number goes stale after
+a reboot; registered identity is the persisted inode on the live volume of the
+namespace root, which must match its parent's volume. Each
 acquisition opens and locks the registered persistent lock inode before reading
 state or probing both loopback sockets. It never unlinks or replaces that inode.
 Socket probes close before Emulator could bind.
