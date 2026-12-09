@@ -1,6 +1,8 @@
 /target
 .DS_Store
 /.codegraph/
+/tmp-ai/
+/.worktrees/
 
 # Local development artifacts (scripts/dev-env.sh)
 /.emutrim-dev/
