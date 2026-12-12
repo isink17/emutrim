@@ -667,17 +667,22 @@ fn instance_row(
     let controls = if external {
         "<span class=\"muted small\">read-only</span>".to_owned()
     } else {
-        let buttons = instance.operations.iter().filter(|availability| matches!(availability.operation, control::Control::Start | control::Control::Stop | control::Control::Restart | control::Control::Reset)).map(|availability| format!(
-            "<button class=\"control control-{}\" data-operation=\"{}\" data-avd=\"{}\" {}>{}</button>",
+        let buttons = instance.operations.iter().filter(|availability| matches!(availability.operation, control::Control::Start | control::Control::Stop | control::Control::Restart)).map(|availability| format!(
+            "<button class=\"control control-{}\" data-operation=\"{}\" data-avd=\"{}\" {} title=\"{}\">{}</button>",
             kebab(&availability.operation), kebab(&availability.operation), esc(&instance.avd),
-            if availability.available { "" } else { "disabled" }, control_label(&kebab(&availability.operation))
+            if availability.available { "" } else { "disabled" }, esc(availability.reason.as_deref().unwrap_or("")), control_label(&kebab(&availability.operation))
         )).collect::<String>();
+        let reset = instance
+            .operations
+            .iter()
+            .find(|availability| availability.operation == control::Control::Reset);
+        let reset = format!("<button class=\"control control-reset\" data-operation=\"reset\" data-avd=\"{}\" {} title=\"{}\">Reset data</button>", esc(&instance.avd), if reset.is_some_and(|availability| availability.available) { "" } else { "disabled" }, esc(reset.and_then(|availability| availability.reason.as_deref()).unwrap_or("")));
         let remove = instance
             .operations
             .iter()
             .find(|availability| availability.operation == control::Control::Clear);
         let remove = format!("<button class=\"control control-remove\" data-operation=\"remove\" data-avd=\"{}\" {} title=\"{}\">Remove device</button>", esc(&instance.avd), if remove.is_some_and(|availability| availability.available) { "" } else { "disabled" }, esc(remove.and_then(|availability| availability.reason.as_deref()).unwrap_or("")));
-        format!("<div class=\"controls\" data-controls>{buttons}{remove}</div><div class=\"control-status muted small\" data-control-status aria-live=\"polite\"></div>")
+        format!("<div class=\"controls\" data-controls>{buttons}<div class=\"secondary-controls\">{reset}{remove}</div></div><div class=\"control-status muted small\" data-control-status aria-live=\"polite\"></div>")
     };
     format!(
         "<tr data-instance-key=\"{}\" class=\"{}\"><td><div class=\"avd\">{}</div><div class=\"tags\">{ownership}<span class=\"muted small\">API {}</span></div></td><td>{target}</td><td>{state}{reasons}</td><td>{controls}<div class=\"operation\">{}</div></td>{}<td class=\"num\">{}</td></tr>",
@@ -709,20 +714,24 @@ fn card(label: &str, value: &str, note: &str) -> String {
 }
 
 const STYLE: &str = r#"
-:root{--bg:#f6f7f9;--surface:#fff;--raised:#eef1f4;--border:#d7dde4;--text:#17212b;--muted:#586675;--accent:#155bb5;--good:#17643f;--good-bg:#e5f3eb;--warn:#765000;--warn-bg:#fff3d5;--bad:#a12626;--bad-bg:#fbe9e8;--ext:#5b6470;--ext-bg:#e9edf1;--mono:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace}
-@media(prefers-color-scheme:dark){:root{--bg:#11161c;--surface:#171d24;--raised:#202831;--border:#34404c;--text:#e8edf2;--muted:#a4b0bc;--accent:#8dbbff;--good:#79d2a0;--good-bg:#193528;--warn:#f2cb75;--warn-bg:#3b3018;--bad:#ff9d98;--bad-bg:#3e2020;--ext:#c1cbd5;--ext-bg:#29313a}}
+:root{color-scheme:light dark;--bg:#f6f7f9;--surface:#fff;--raised:#eef1f4;--border:#d7dde4;--text:#17212b;--muted:#586675;--accent:#155bb5;--good:#17643f;--good-bg:#e5f3eb;--warn:#765000;--warn-bg:#fff3d5;--bad:#a12626;--bad-bg:#fbe9e8;--ext:#5b6470;--ext-bg:#e9edf1;--mono:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace}
+@media(prefers-color-scheme:dark){:root:not([data-theme="light"]):not([data-theme="dark"]),:root[data-theme="dark"]{--bg:#11161c;--surface:#171d24;--raised:#202831;--border:#34404c;--text:#e8edf2;--muted:#a4b0bc;--accent:#8dbbff;--good:#79d2a0;--good-bg:#193528;--warn:#f2cb75;--warn-bg:#3b3018;--bad:#ff9d98;--bad-bg:#3e2020;--ext:#c1cbd5;--ext-bg:#29313a}}
+:root[data-theme="dark"]{--bg:#11161c;--surface:#171d24;--raised:#202831;--border:#34404c;--text:#e8edf2;--muted:#a4b0bc;--accent:#8dbbff;--good:#79d2a0;--good-bg:#193528;--warn:#f2cb75;--warn-bg:#3b3018;--bad:#ff9d98;--bad-bg:#3e2020;--ext:#c1cbd5;--ext-bg:#29313a}
 *{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--text);font:14px/1.45 system-ui,-apple-system,"Segoe UI",sans-serif}a{color:var(--accent);text-underline-offset:3px}a:focus-visible{outline:2px solid var(--accent);outline-offset:3px}
 main{max-width:1440px;margin:auto;padding:24px clamp(16px,3vw,40px) 44px}header{display:flex;justify-content:space-between;align-items:flex-end;gap:16px;flex-wrap:wrap;margin-bottom:18px;border-bottom:1px solid var(--border);padding-bottom:14px}
 h1{font-size:1.5rem;letter-spacing:-.02em;margin:0}.brand{font:600 .72rem var(--mono);letter-spacing:.1em;color:var(--accent);text-transform:uppercase;margin-bottom:3px}.meta{color:var(--muted);font-size:.78rem;text-align:right}.meta code{font-size:.78rem}
 .cards{display:grid;grid-template-columns:repeat(7,minmax(0,1fr));gap:8px;margin-bottom:16px}.card{background:var(--surface);border:1px solid var(--border);border-radius:5px;padding:9px 10px;min-width:0}.label{color:var(--muted);font-size:.7rem;text-transform:uppercase;letter-spacing:.06em;font-weight:600}.value{font:600 1.35rem var(--mono);margin:3px 0;font-variant-numeric:tabular-nums;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}.note{color:var(--muted);font-size:.72rem;line-height:1.35}.bar{height:3px;background:var(--raised);margin-top:7px;overflow:hidden}.bar>i{display:block;height:100%;background:var(--accent)}
 .callout{border-radius:4px;padding:8px 11px;margin:0 0 12px;border:1px solid var(--border)}.callout.bad{background:var(--bad-bg);color:var(--bad)}.callout.warn{background:var(--warn-bg);color:var(--warn)}section{background:var(--surface);border:1px solid var(--border);border-radius:5px;overflow:hidden}
 .live-error[hidden]{display:none}
+.notice-list{display:grid;gap:6px;margin-bottom:12px}.notice-list:empty{display:none}.notice-list .callout{margin:0}.theme-picker{display:inline-flex;align-items:center;gap:5px;margin-left:10px}.theme-picker select{border:1px solid var(--border);border-radius:4px;padding:3px 6px;background:var(--surface);color:var(--text);font:inherit}
 .scroll{overflow-x:auto}table{width:100%;border-collapse:collapse;min-width:900px}th{font-size:.69rem;text-transform:uppercase;letter-spacing:.06em;color:var(--muted);text-align:left;background:var(--raised);padding:8px 11px}td{padding:10px 11px;border-top:1px solid var(--border);vertical-align:top}.num{text-align:right;font-family:var(--mono);font-variant-numeric:tabular-nums;white-space:nowrap}th.num{text-align:right}code{font:.85em var(--mono)}.avd{font-weight:600;font-family:var(--mono)}
 .tags{display:flex;gap:6px;align-items:center;margin-top:4px;flex-wrap:wrap}.external td{background:color-mix(in srgb,var(--ext-bg) 48%,transparent)}tr.external td:first-child{box-shadow:inset 3px 0 var(--ext)}
 .pill{display:inline-block;border:1px solid currentColor;border-radius:3px;padding:1px 5px;font-size:.7rem;font-weight:600;white-space:nowrap}.pill.good{background:var(--good-bg);color:var(--good)}.pill.warn{background:var(--warn-bg);color:var(--warn)}.pill.bad{background:var(--bad-bg);color:var(--bad)}.pill.neutral{background:var(--raised);color:var(--muted)}.pill.ext{background:var(--ext-bg);color:var(--ext)}
 .controls{display:flex;gap:6px;flex-wrap:wrap;margin-bottom:4px}.control{min-height:30px;padding:4px 8px;border:1px solid var(--border);border-radius:4px;background:var(--surface);color:var(--text);font:600 .72rem var(--mono);cursor:pointer;text-transform:capitalize}.control:hover:not(:disabled),.control:focus-visible{border-color:var(--accent);color:var(--accent)}.control:disabled{opacity:.45;cursor:not-allowed}.control-reset{color:var(--bad)}
 .add-device{display:flex;align-items:center;gap:8px;flex-wrap:wrap;padding:10px 11px;border-bottom:1px solid var(--border)}.add-device input{min-height:30px;padding:4px 8px;border:1px solid var(--border);border-radius:4px;background:var(--surface);color:var(--text);font: .8rem var(--mono)}.add-device button{min-height:30px;padding:4px 8px;border:1px solid var(--accent);border-radius:4px;background:var(--accent);color:white;font-weight:600;cursor:pointer}
+.secondary-controls{border-top:1px solid var(--border);padding-top:5px;margin-top:5px}.secondary-controls .control{font-size:.68rem}.operation-results{max-height:150px;overflow:auto;padding:0 10px}.operation-result{padding:6px 0;border-bottom:1px solid var(--border);font-size:.78rem}.operation-result.good{color:var(--good)}.operation-result.bad{color:var(--bad)}dialog{max-width:min(440px,calc(100vw - 32px));border:1px solid var(--border);border-radius:6px;background:var(--surface);color:var(--text);box-shadow:0 18px 60px #0005}dialog::backdrop{background:#0008}dialog .add-device{display:block;padding:0;border:0}dialog .add-device label{display:block;margin:10px 0 4px;font-size:.8rem}dialog .add-device input,dialog .add-device select{display:block;width:100%;min-height:34px}dialog .dialog-actions{display:flex;justify-content:flex-end;gap:8px;margin-top:18px}.dialog-actions button{min-height:34px;padding:5px 12px;border:1px solid var(--border);border-radius:4px;background:var(--surface);color:var(--text);font:600 .8rem system-ui;cursor:pointer}.dialog-actions .confirm{background:var(--bad);border-color:var(--bad);color:white}
 .muted{color:var(--muted)}.small{font-size:.75rem}.na{color:var(--warn);border-bottom:1px dotted currentColor;cursor:help;font-size:.8rem}.reasons{margin:4px 0 0;padding-left:16px;color:var(--muted);font-size:.75rem}.empty{padding:24px;text-align:center;color:var(--muted)}footer{color:var(--muted);font-size:.75rem;margin-top:12px}td code{white-space:nowrap}
+.inventory{font-size:15px}.inventory .shell{max-width:1480px;padding:24px clamp(16px,3vw,40px) 44px}.inventory .topbar{align-items:center;margin-bottom:20px}.inventory .brand{font:600 .72rem var(--mono);letter-spacing:.1em;text-transform:uppercase}.inventory .metrics{display:grid;grid-template-columns:repeat(5,minmax(0,1fr));gap:8px;margin:12px 0 18px}.inventory .metric{padding:10px 12px}.inventory .metric-label{display:block;color:var(--muted);font-size:.75rem}.inventory .metric-value{display:block;font:600 1.15rem var(--mono);font-variant-numeric:tabular-nums;overflow-wrap:anywhere}.inventory .metric-value.compact{font-size:.9rem}.inventory .metric-value.path-value{font-size:.85rem;overflow-wrap:anywhere}.inventory section{padding:18px;margin:12px 0;overflow:visible}.inventory .section-intro{color:var(--muted);margin:0 0 12px}.inventory .callout{padding:9px 12px;margin:10px 0}.inventory .warn-callout{color:var(--warn);background:var(--warn-bg)}.inventory .bad-callout{color:var(--bad);background:var(--bad-bg)}.inventory .table-wrap{overflow-x:auto;max-width:100%;margin:12px 0}.inventory table{width:100%;min-width:760px;border-collapse:collapse;font-size:.88rem}.inventory caption{text-align:left;padding:5px 0 10px;color:var(--muted)}.inventory th,.inventory td{text-align:left;vertical-align:top;padding:9px 10px;border-bottom:1px solid var(--border)}.inventory th{background:var(--raised);font-size:.74rem;letter-spacing:.03em;color:var(--muted);white-space:nowrap}.inventory .badge{display:inline-flex;align-items:center;gap:5px;border:1px solid var(--border);border-radius:999px;padding:2px 8px;font-size:.76rem;font-weight:600;white-space:normal}.inventory .badge::before{content:"";width:6px;height:6px;flex:none;border-radius:50%;background:currentColor}.inventory .lab-grid{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:8px}.inventory .empty-note{color:var(--muted);padding:8px 0}.inventory .path{display:block;min-width:180px;max-width:380px;overflow-wrap:anywhere;white-space:normal}
 @media(max-width:1100px){.cards{grid-template-columns:repeat(4,minmax(0,1fr))}}@media(max-width:640px){main{padding:16px 12px 32px}header{align-items:flex-start;flex-direction:column}.meta{text-align:left}.cards{grid-template-columns:repeat(2,minmax(0,1fr))}.value{font-size:1.15rem}}
 @media(prefers-reduced-motion:reduce){*{scroll-behavior:auto!important;transition:none!important;animation:none!important}}
 "#;
@@ -736,7 +745,13 @@ fn page(title_suffix: &str, body: &str) -> String {
 
 const LIVE_SCRIPT: &str = r#"
 (() => {
+  const savedTheme = localStorage.getItem('emutrim-theme');
+  if (!document.querySelector('[data-live-rows]')) {
+    if (savedTheme === 'light' || savedTheme === 'dark') document.documentElement.dataset.theme = savedTheme;
+    return;
+  }
   const interval = 3000;
+  const lifecycleTone = {ready: 'good', stopped: 'neutral', failed: 'bad', unknown: 'bad'};
   const esc = (value) => String(value ?? '').replace(/[&<>\"']/g, (char) => ({'&':'&amp;','<':'&lt;','>':'&gt;','\"':'&quot;',"'":'&#39;'}[char]));
   const card = (name) => document.querySelector(`[data-card="${name}"] .value`);
   const setCard = (name, value) => { const node = card(name); if (node) node.textContent = value; };
@@ -752,8 +767,9 @@ const LIVE_SCRIPT: &str = r#"
     const tags = cells[0].querySelector('.tags');
     const pill = cells[2].querySelector('.pill');
     return {
-      avd, ownership: tags.children[0], api: tags.children[1], serial: cells[1].querySelector('code') || cells[1],
+      avd, ownership: tags.children[0], api: tags.children[1], serial: cells[1], target: cells[1],
       state: pill, operation: cells[3].querySelector('.operation'), cpu: cells[4], memory: cells[5], ram: cells[6],
+      reasons: cells[2].querySelector('.reasons'),
     };
   };
   const makeRow = () => {
@@ -762,8 +778,8 @@ const LIVE_SCRIPT: &str = r#"
     const target = child('td');
     const state = child('td'); state.append(child('span', 'pill'));
     const operation = child('td');
-    const controls = child('div', 'controls');
-    controls.dataset.controls = '';
+    const controls = child('div', 'controls'); controls.dataset.controls = '';
+    const secondary = child('div', 'secondary-controls');
     operation.append(controls, child('div', 'operation'));
     const status = child('div', 'control-status muted small');
     status.dataset.controlStatus = '';
@@ -771,7 +787,7 @@ const LIVE_SCRIPT: &str = r#"
     const remove = child('button', 'control control-remove');
     remove.dataset.operation = 'remove';
     remove.textContent = 'Remove device';
-    controls.append(remove);
+    secondary.append(remove); controls.append(secondary);
     row.append(first, target, state, operation, child('td', 'num'), child('td', 'num'), child('td', 'num'));
     const tags = first.lastChild;
     tags.append(child('span'), child('span', 'muted small'));
@@ -781,18 +797,27 @@ const LIVE_SCRIPT: &str = r#"
     const own = instance.ownership === 'managed';
     const parts = rowParts(row);
     const value = usage || {};
-    const cpu = !own ? 'not measured' : value.cpu_percent == null ? 'unavailable' : `${value.cpu_percent.toFixed(1)}%`;
-    const memory = !own ? 'not measured' : value.resident_bytes == null ? 'unavailable' : `${Math.round(value.resident_bytes / 1048576)} MiB`;
+    const cpu = !own ? 'not measured' : instance.process_pids.length === 0 ? '—' : value.cpu_percent == null ? 'unavailable' : `${value.cpu_percent.toFixed(1)}%`;
+    const memory = !own ? 'not measured' : instance.process_pids.length === 0 ? '—' : value.resident_bytes == null ? 'unavailable' : `${Math.round(value.resident_bytes / 1048576)} MiB`;
     if (row.className !== (own ? '' : 'external')) row.className = own ? '' : 'external';
     text(parts.avd, instance.avd);
     text(parts.ownership, own ? 'managed' : 'external · read-only');
     if (parts.ownership.className !== `pill ${own ? 'neutral' : 'ext'}`) parts.ownership.className = `pill ${own ? 'neutral' : 'ext'}`;
     text(parts.api, `API ${instance.api || '?'}`);
-    if (instance.serial) { if (!parts.serial.matches('code')) { const code = child('code'); parts.serial.replaceWith(code); parts.serial = code; } text(parts.serial, instance.serial); }
-    else { if (parts.serial.matches('code')) { const replacement = parts.serial.parentElement; text(replacement, '—'); parts.serial = replacement; } else text(parts.serial, '—'); }
-    text(parts.state, instance.lifecycle);
-    const lifecycleTone = {ready: 'good', stopped: 'neutral', failed: 'bad', unknown: 'bad'}[instance.lifecycle] || 'warn';
-    parts.state.className = `pill ${lifecycleTone}`;
+    parts.target.replaceChildren();
+    if (instance.serial) { const serial = child('code'); text(serial, instance.serial); parts.target.append(serial); }
+    else { const unavailable = child('span', 'muted'); text(unavailable, '—'); parts.target.append(unavailable); }
+    if (instance.console_port != null) { const console = child('div', 'muted small'); text(console, `console ${instance.console_port}`); parts.target.append(console); }
+    const stateCell = row.children[2]; stateCell.replaceChildren();
+    const lifecycle = instance.lifecycle || 'unknown';
+    const state = child('span', `pill ${lifecycleTone[lifecycle] || 'warn'}`); text(state, lifecycle); stateCell.append(state);
+    if (instance.observed && instance.observed !== lifecycle) { const observed = child('span', 'muted small'); text(observed, `observed ${instance.observed}`); stateCell.append(observed); }
+    if (instance.pending_reset) { const reset = child('span', 'pill warn'); text(reset, 'reset pending'); stateCell.append(reset); }
+    if (instance.reasons?.length && !( !own && instance.reasons.length === 1)) {
+      const list = child('ul', 'reasons');
+      instance.reasons.filter((reason) => reason !== 'external AVDs are read-only').forEach((reason) => { const item = child('li'); text(item, reason); list.append(item); });
+      if (list.children.length) stateCell.append(list);
+    }
     const status = row.querySelector('[data-control-status]');
     if (!instance.active_operation && row.dataset.operationUnavailable) {
       status.textContent = 'operation result unavailable';
@@ -802,25 +827,32 @@ const LIVE_SCRIPT: &str = r#"
       controls?.remove();
       row.querySelector('[data-control-status]')?.remove();
     } else if (controls) {
-      ['start', 'stop', 'restart', 'reset'].forEach((operation) => {
+      ['start', 'stop', 'restart'].forEach((operation) => {
         const availability = (instance.operations || []).find((item) => item.operation === operation);
         let button = controls.querySelector(`[data-operation="${operation}"]`);
         if (!button) {
           button = child('button', `control control-${operation}`);
           button.dataset.operation = operation;
           button.textContent = operation === 'reset' ? 'Reset data' : operation;
-          controls.append(button);
+          controls.insertBefore(button, controls.querySelector('.secondary-controls'));
         }
         button.dataset.avd = instance.avd;
         button.disabled = !availability || !availability.available || Boolean(row.dataset.pending);
         button.title = availability?.reason || '';
       });
+      const secondary = controls.querySelector('.secondary-controls');
+      let reset = controls.querySelector('[data-operation="reset"]');
+      if (!reset) { reset = child('button', 'control control-reset'); reset.dataset.operation = 'reset'; reset.textContent = 'Reset data'; secondary.append(reset); }
+      reset.dataset.avd = instance.avd;
+      const resetAvailability = (instance.operations || []).find((item) => item.operation === 'reset');
+      reset.disabled = !resetAvailability || !resetAvailability.available || Boolean(row.dataset.pending);
+      reset.title = resetAvailability?.reason || '';
       let remove = controls.querySelector('[data-operation="remove"]');
       if (!remove) {
         remove = child('button', 'control control-remove');
         remove.dataset.operation = 'remove';
         remove.textContent = 'Remove device';
-        controls.append(remove);
+        secondary.append(remove);
       }
       remove.dataset.avd = instance.avd;
       const clearAvailability = (instance.operations || []).find((item) => item.operation === 'clear');
@@ -836,19 +868,41 @@ const LIVE_SCRIPT: &str = r#"
     parts.operation.textContent = instance.active_operation
       ? 'operation in progress…'
       : instance.last_operation
-        ? `${instance.last_operation.operation} ${instance.last_operation.result}`
+        ? `${instance.last_operation.operation} ${instance.last_operation.result}${instance.last_operation.finished_unix ? ` · ${ago(Math.max(0, Math.floor(Date.now()/1000)-instance.last_operation.finished_unix))}` : ''}`
         : '—';
+    const pids = instance.process_pids?.length ? ` · PID ${instance.process_pids.join(', ')}` : '';
+    parts.memory.title = own && value.unavailable ? value.unavailable.join?.('; ') || value.unavailable : own ? `Managed process memory${pids}` : 'External AVD resources are not inspected';
+    parts.cpu.title = own && value.unavailable ? value.unavailable.join?.('; ') || value.unavailable : own ? `Managed process CPU${pids}` : 'External AVD resources are not inspected';
     text(parts.cpu, cpu); text(parts.memory, memory); text(parts.ram, instance.ram_mb == null ? '—' : `${instance.ram_mb} MB`);
   };
   const update = (data) => {
+    if (data.error) data.error = String(data.error);
     const counts = data.counts || {};
     setCard('Running', counts.running ?? 'unavailable');
+    const runningNote = document.querySelector('[data-card="Running"] .note'); if (runningNote) runningNote.textContent = counts.managed == null ? 'managed count unavailable' : `of ${counts.managed} managed`;
     setCard('Transitioning', counts.transitioning ?? 'unavailable');
     setCard('Stopped', counts.stopped ?? 'unavailable');
+    const stoppedNote = document.querySelector('[data-card="Stopped"] .note'); if (stoppedNote) stoppedNote.textContent = counts.attention == null ? 'attention count unavailable' : `${counts.attention} need attention`;
     setCard('External', counts.external ?? 'unavailable');
+    const externalNote = document.querySelector('[data-card="External"] .note'); if (externalNote) externalNote.textContent = counts.external_running == null ? 'read-only · running count unavailable' : `${counts.external_running} running · read-only`;
+    const limit = data.fleet?.limit;
+    setCard('Concurrency', limit ? `${limit.in_use}/${limit.effective}` : 'unavailable');
+    const limitNote = document.querySelector('[data-card="Concurrency"] .note'); if (limitNote) limitNote.textContent = limit ? `${limit.effective ? Math.min(100, Math.floor(limit.in_use * 100 / limit.effective)) : 0}% of limit · ceiling ${limit.ceiling}` : 'instance limit unavailable';
     const usage = data.fleet_usage || {};
     setCard('Fleet CPU', usage.cpu_percent == null ? 'unavailable' : `${usage.cpu_percent.toFixed(1)}%`);
     setCard('Host memory', usage.resident_bytes == null ? 'unavailable' : `${Math.round(usage.resident_bytes / 1048576)} MiB`);
+    const cpuNote = document.querySelector('[data-card="Fleet CPU"] .note'); if (cpuNote) cpuNote.textContent = data.logical_cores == null ? '100% = one core' : `100% = one core · host ${data.logical_cores} cores`;
+    const memoryNote = document.querySelector('[data-card="Host memory"] .note'); if (memoryNote) memoryNote.textContent = usage.processes == null ? 'resident · process count unavailable' : `resident · ${usage.processes} managed processes`;
+    const notices = document.querySelector('[data-live-notices]');
+    if (notices) {
+      notices.replaceChildren();
+      const notice = (kind, title, detail) => { const item = child('p', `callout ${kind}`); const strong = child('strong'); text(strong, `${title} `); item.append(strong); item.append(document.createTextNode(detail)); notices.append(item); };
+      if (data.error) notice('bad', 'Fleet status unavailable.', data.error);
+      if (data.fleet && !data.fleet.adb_available) notice('bad', 'ADB unavailable.', 'Instance states that need ADB are reported unknown.');
+      (data.fleet?.errors || []).forEach((error) => notice('bad', 'Incomplete observation.', error));
+      if (data.stale) notice('warn', 'Stale observation.', `Collected ${Math.floor(data.age_ms / 1000)}s ago; values may no longer be current.`);
+    }
+    if (data.error || !data.fleet) document.querySelector('[data-live-rows]')?.replaceChildren();
     const rows = document.querySelector('[data-live-rows]');
     if (rows && data.fleet) {
       const existing = new Map([...rows.children].map((row) => [row.dataset.instanceKey, row]));
@@ -861,20 +915,22 @@ const LIVE_SCRIPT: &str = r#"
       updateRow(row, instance, item && item.usage);
       fragment.append(row);
     });
+      if (!data.fleet.instances.length) { const empty = child('tr'); const cell = child('td', 'empty'); cell.setAttribute('colspan', '7'); text(cell, 'No managed or external AVDs found.'); empty.append(cell); fragment.append(empty); }
       rows.replaceChildren(fragment);
     }
     const meta = document.querySelector('[data-live-meta]');
-    if (meta) meta.textContent = `Observed ${new Date(data.collected_unix * 1000).toISOString().slice(11, 19)} UTC (${ago(Math.floor(data.age_ms / 1000))}) · collection ${data.collection_ms} ms`;
+    if (meta && data.collected_unix != null) meta.textContent = `Observed ${new Date(data.collected_unix * 1000).toISOString().slice(11, 19)} UTC (${ago(Math.floor(data.age_ms / 1000))}) · collection ${data.collection_ms} ms`;
     const error = document.querySelector('[data-live-error]');
-    if (error) { error.hidden = !data.stale; error.textContent = data.stale ? 'The latest collection is stale; values may no longer be current.' : ''; }
+    if (error) { error.hidden = true; error.textContent = ''; }
     document.body.classList.toggle('stale', Boolean(data.stale));
   };
   const pendingOperations = new Map();
   const operationResults = document.querySelector('[data-operation-results]');
   const showOperationResult = (entry, message, bad = false) => {
     if (!operationResults) return;
+    while (operationResults.children.length >= 20) operationResults.children[operationResults.children.length - 1].remove();
     const item = child('div', `operation-result ${bad ? 'bad' : 'good'}`);
-    item.textContent = `${entry.operation} ${entry.avd}: ${message}`;
+    item.textContent = `${entry.operation} ${entry.avd} · ${new Date().toLocaleTimeString()}: ${message}`;
     operationResults.prepend(item);
   };
   const settleOperation = (operationId, result) => {
@@ -939,22 +995,49 @@ const LIVE_SCRIPT: &str = r#"
     (data.images || []).forEach((image) => { const option = document.createElement('option'); option.value = image.name; option.textContent = image.installed ? image.name : `${image.name} (not installed)`; option.disabled = !image.installed; imageSelect.append(option); });
     imageSelect.disabled = !(data.images || []).some((image) => image.installed);
   }).catch(() => { imageSelect.disabled = true; });
-  refresh();
-  document.addEventListener('click', (event) => {
-    const button = event.target.closest('[data-operation]');
-    if (!button || button.disabled) return;
-    const row = button.closest('tr');
-    const operation = button.dataset.operation;
-    const destructive = operation === 'reset' || operation === 'remove';
-    const prompt = operation === 'remove'
-      ? `Remove ${button.dataset.avd}? This deletes its managed AVD data.`
-      : `Reset data for ${button.dataset.avd}? This wipes guest data and cannot be undone.`;
-    if (destructive && !window.confirm(prompt)) return;
+  const addOpen = document.querySelector('[data-add-open]');
+  const addDialog = document.querySelector('[data-add-dialog]');
+  if (addOpen && addDialog) {
+    addOpen.addEventListener('click', () => { addDialog.showModal(); addDialog.querySelector('input')?.focus(); });
+    addDialog.querySelector('[data-add-cancel]')?.addEventListener('click', () => addDialog.close('cancel'));
+    addDialog.addEventListener('close', () => { if (addDialog.returnValue !== 'submit') addOpen.focus(); });
+  }
+  const theme = document.querySelector('select[data-theme]');
+  if (theme) {
+    const saved = localStorage.getItem('emutrim-theme');
+    if (['system', 'light', 'dark'].includes(saved)) theme.value = saved;
+    if (theme.value !== 'system') document.documentElement.dataset.theme = theme.value;
+    theme.addEventListener('change', () => {
+      if (theme.value === 'system') { delete document.documentElement.dataset.theme; localStorage.removeItem('emutrim-theme'); }
+      else { document.documentElement.dataset.theme = theme.value; localStorage.setItem('emutrim-theme', theme.value); }
+    });
+  }
+  const dialog = document.querySelector('[data-confirm-dialog]');
+  const dialogText = document.querySelector('[data-confirm-text]');
+  let confirmedAction = null;
+  const finishDialog = (confirmed) => {
+    if (!confirmedAction) return;
+    const {button, row, operation} = confirmedAction;
+    confirmedAction = null;
+    if (confirmed) runOperation(button, row, operation, true);
+    else window.setTimeout(() => {
+      const target = [...document.querySelectorAll('[data-operation]')].find((control) => control.dataset.operation === operation && control.dataset.avd === button.dataset.avd);
+      (target || button).focus();
+    }, 0);
+  };
+  if (dialog) {
+    dialog.addEventListener('close', () => finishDialog(dialog.returnValue === 'confirm'));
+    dialog.addEventListener('cancel', (event) => { event.preventDefault(); dialog.close('cancel'); finishDialog(false); });
+    dialog.querySelector('[data-dialog-cancel]')?.addEventListener('click', () => { dialog.close('cancel'); finishDialog(false); });
+    dialog.querySelector('[data-dialog-confirm]')?.addEventListener('click', () => { dialog.close('confirm'); finishDialog(true); });
+  }
+  const runOperation = (button, row, operation, destructive) => {
+    row ||= {dataset: {}, querySelectorAll: () => [], querySelector: () => null, isConnected: false};
     row.dataset.pending = '1';
     delete row.dataset.operationUnavailable;
     row.querySelectorAll('button').forEach((control) => { control.disabled = true; });
     const status = row.querySelector('[data-control-status]');
-    status.textContent = `${operation} requested…`;
+    if (status) status.textContent = `${operation} requested…`;
     fetch(`/api/instances/${encodeURIComponent(button.dataset.avd)}/operations`, {
       method: 'POST', headers: {'Content-Type':'application/json', 'X-CSRF-Token': document.body.dataset.csrf},
       body: JSON.stringify({operation, confirm: destructive})
@@ -963,14 +1046,31 @@ const LIVE_SCRIPT: &str = r#"
       if (!response.ok) throw new Error(data.error || 'operation rejected');
       row.dataset.operationId = data.operation_id;
       pendingOperations.set(data.operation_id, {row, avd: button.dataset.avd, operation});
-      status.textContent = `${operation} started; progress is shown in the row.`;
+      if (status) status.textContent = `${operation} started; progress is shown in the row.`;
       refresh();
-    }).catch((error) => { delete row.dataset.pending; status.textContent = error.message; });
+    }).catch((error) => { delete row.dataset.pending; if (status) status.textContent = error.message; });
+  };
+  refresh();
+  document.addEventListener('click', (event) => {
+    const button = event.target.closest('[data-operation]');
+    if (!button || button.disabled) return;
+    const row = button.closest('tr');
+    const operation = button.dataset.operation;
+    const destructive = operation === 'reset' || operation === 'remove';
+    if (destructive) {
+      confirmedAction = {button, row, operation};
+      dialogText.textContent = operation === 'remove'
+        ? `Remove ${button.dataset.avd}? This permanently deletes its managed AVD data.`
+        : `Reset data for ${button.dataset.avd}? This permanently wipes guest data.`;
+      dialog.returnValue = 'cancel'; dialog.showModal(); dialog.querySelector('[data-dialog-cancel]')?.focus(); return;
+    }
+    runOperation(button, row, operation, false);
   });
   document.addEventListener('submit', (event) => {
     const form = event.target.closest('[data-add-device]');
     if (!form) return;
     event.preventDefault();
+    if (addDialog?.open) addDialog.close('submit');
     const input = form.querySelector('input');
     const image = form.querySelector('select');
     const submit = form.querySelector('button[type="submit"]');
@@ -989,9 +1089,28 @@ const LIVE_SCRIPT: &str = r#"
 
 fn render(snapshot: Option<&Snapshot>, now: Instant, now_unix: u64) -> String {
     let Some(snapshot) = snapshot else {
+        let header = "<header><div><div class=\"brand\">EmuTrim</div><h1>Fleet</h1></div><div class=\"meta\">Loopback · managed controls · external AVDs read-only · <a href=\"/inventory\">Inventory</a> · <a href=\"/api/fleet\">JSON</a><br><span data-live-meta>Collecting first observation…</span></div></header>";
+        let notices = "<p class=\"callout warn\">Collecting the first observation…</p>";
+        let cards = [
+            "Running",
+            "Transitioning",
+            "Stopped",
+            "External",
+            "Concurrency",
+            "Fleet CPU",
+            "Host memory",
+        ]
+        .iter()
+        .map(|name| card(name, "unavailable", "waiting for first observation"))
+        .collect::<String>();
         return page(
             "",
-            "<header><div><div class=\"brand\">EmuTrim</div><h1>Fleet</h1></div></header><p class=\"callout warn\">Collecting the first observation…</p>",
+            &dashboard_shell(
+                header,
+                notices,
+                &cards,
+                "<tr><td class=\"empty\" colspan=\"7\">Collecting the first observation…</td></tr>",
+            ),
         );
     };
     let age = now.saturating_duration_since(snapshot.collected_at);
@@ -1011,13 +1130,31 @@ fn render(snapshot: Option<&Snapshot>, now: Instant, now_unix: u64) -> String {
     let fleet = match &snapshot.fleet {
         Ok(fleet) => fleet,
         Err(error) => {
+            notices.push_str(&format!(
+                "<p class=\"callout bad\"><strong>Fleet status unavailable.</strong> {}</p>",
+                esc(error)
+            ));
+            let cards = [
+                "Running",
+                "Transitioning",
+                "Stopped",
+                "External",
+                "Concurrency",
+                "Fleet CPU",
+                "Host memory",
+            ]
+            .iter()
+            .map(|name| card(name, "unavailable", "fleet status unavailable"))
+            .collect::<String>();
             return page(
                 " · error",
-                &format!(
-                    "{header}{notices}<p class=\"callout bad\"><strong>Fleet status unavailable.</strong> {}</p>",
-                    esc(error)
+                &dashboard_shell(
+                    &header,
+                    &notices,
+                    &cards,
+                    "<tr><td class=\"empty\" colspan=\"7\">Fleet status unavailable.</td></tr>",
                 ),
-            )
+            );
         }
     };
     for error in &fleet.errors {
@@ -1095,21 +1232,19 @@ fn render(snapshot: Option<&Snapshot>, now: Instant, now_unix: u64) -> String {
         .iter()
         .map(|instance| instance_row(instance, &snapshot.processes, now_unix))
         .collect::<String>();
-    let add_form = "<form class=\"add-device\" data-add-device><label for=\"add-device-name\">Add managed device</label><input id=\"add-device-name\" name=\"name\" autocomplete=\"off\" maxlength=64 pattern=\"[A-Za-z0-9._-]+\" required><select aria-label=\"Installed system image\"><option value=\"\">Installed default image</option></select><button type=\"submit\">Add device</button><span data-add-status class=\"muted small\" aria-live=\"polite\"></span></form>";
     let rows = if rows.is_empty() {
         "<tr><td class=\"empty\" colspan=\"7\">No managed or external AVDs found.</td></tr>"
             .to_owned()
     } else {
         rows
     };
-    let table = format!("{add_form}<div data-operation-results aria-live=\"polite\"></div><div class=\"scroll\"><table><thead><tr><th>AVD</th><th>Target</th><th>Lifecycle</th><th>Operation</th><th class=\"num\">CPU</th><th class=\"num\">Host memory</th><th class=\"num\">Guest RAM</th></tr></thead><tbody data-live-rows>{rows}</tbody></table></div>");
-    page(
-        "",
-        &format!(
-            "{header}<p class=\"callout warn live-error\" data-live-error hidden></p>{notices}<div class=\"cards\">{cards}</div><section>{table}</section><footer>CPU: share of one logical core over the last sampling interval ({}s); host memory: resident memory of the managed Emulator processes, not configured guest RAM. Shared helpers without an AVD (for example netsimd) are not attributed. Live values poll every {REFRESH_SECONDS}s.</footer>",
-            COLLECT_INTERVAL.as_secs()
-        ),
-    )
+    page("", &dashboard_shell(&header, &notices, &cards, &rows))
+}
+
+fn dashboard_shell(header: &str, notices: &str, cards: &str, rows: &str) -> String {
+    let add_form = "<button class=\"control\" type=\"button\" data-add-open>Add managed device</button><dialog data-add-dialog aria-labelledby=\"add-title\"><form class=\"add-device\" data-add-device><h2 id=\"add-title\">Add managed device</h2><p class=\"muted small\">Choose an installed compatible image. Provisioning prerequisites must already be installed; this form does not download SDK components or accept licenses.</p><label for=\"add-device-name\">Device name</label><input id=\"add-device-name\" name=\"name\" autocomplete=\"off\" maxlength=64 pattern=\"[A-Za-z0-9._-]+\" required><label for=\"add-device-image\">System image</label><select id=\"add-device-image\" aria-label=\"Installed system image\"><option value=\"\">Installed default image</option></select><div class=\"dialog-actions\"><button type=\"button\" data-add-cancel>Cancel</button><button type=\"submit\">Add device</button></div><span data-add-status class=\"muted small\" aria-live=\"polite\"></span></form></dialog>";
+    let table = format!("<div class=\"fleet-actions\">{add_form}<label class=\"theme-picker\">Appearance <select data-theme aria-label=\"Appearance\"><option value=\"system\">System</option><option value=\"light\">Light</option><option value=\"dark\">Dark</option></select></label></div><div class=\"operation-results\" data-operation-results aria-live=\"polite\"></div><div class=\"scroll\"><table><thead><tr><th>AVD</th><th>Target</th><th>Lifecycle</th><th>Operation</th><th class=\"num\">CPU</th><th class=\"num\">Host memory</th><th class=\"num\">Guest RAM</th></tr></thead><tbody data-live-rows>{rows}</tbody></table></div><dialog data-confirm-dialog aria-labelledby=\"confirm-title\"><h2 id=\"confirm-title\">Confirm destructive action</h2><p data-confirm-text></p><div class=\"dialog-actions\"><button type=\"button\" data-dialog-cancel autofocus>Cancel</button><button type=\"button\" class=\"confirm\" data-dialog-confirm>Confirm</button></div></dialog>");
+    format!("{header}<p class=\"callout warn live-error\" data-live-error hidden></p><div class=\"notice-list\" data-live-notices>{notices}</div><div class=\"cards\">{cards}</div><section>{table}</section><footer>CPU: share of one logical core over the last sampling interval ({}s); host memory: resident memory of the managed Emulator processes, not configured guest RAM. Shared helpers without an AVD (for example netsimd) are not attributed. Live values poll every {REFRESH_SECONDS}s.</footer>", COLLECT_INTERVAL.as_secs())
 }
 
 fn respond(
@@ -1340,7 +1475,7 @@ fn respond(
             ("GET", "/inventory") => (
                 "200 OK",
                 "text/html; charset=utf-8",
-                crate::commands::devices::render_inventory(&inventory()),
+                inventory_page(&inventory()),
             ),
             ("POST", operation_path)
                 if operation_path.starts_with("/api/instances/")
@@ -1567,6 +1702,19 @@ fn return_json(status: &str, error: &str) -> (&'static str, &'static str, String
             serde_json::to_string(error).unwrap_or_else(|_| "\"operation rejected\"".into())
         ),
     )
+}
+
+fn inventory_page(inventory: &crate::commands::devices::Inventory) -> String {
+    let mut html = crate::commands::devices::render_inventory(inventory);
+    if let (Some(start), Some(end)) = (html.find("<style>"), html.find("</style>")) {
+        if end >= start {
+            html.replace_range(
+                start..end + "</style>".len(),
+                "<link rel=\"stylesheet\" href=\"/dashboard.css\"><script src=\"/dashboard.js\" defer></script>",
+            );
+        }
+    }
+    html
 }
 
 fn safe_error(error: &str) -> String {
