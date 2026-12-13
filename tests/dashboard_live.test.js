@@ -85,6 +85,12 @@ function harness(withAdd = false) {
   vm.runInNewContext(script, context, { filename: 'dashboard.js' });
   return {
     requests, timers, row, button, handlers, dialog, dialogText, cancel, confirm, rows, notices, cards: cardNodes, liveError, theme, html,
+    seedResourceMarkup() {
+      const unavailableCpu = node('span'); unavailableCpu.className = 'na'; unavailableCpu.title = 'old CPU reason'; unavailableCpu.textContent = 'unavailable';
+      const unavailableMemory = node('span'); unavailableMemory.className = 'na'; unavailableMemory.title = 'old memory reason'; unavailableMemory.textContent = 'unavailable';
+      const oldPid = node('div'); oldPid.className = 'muted small'; oldPid.textContent = 'PID 321';
+      row.children[4].append(unavailableCpu); row.children[5].append(unavailableMemory, oldPid);
+    },
     confirmDialog() { confirm.listeners.click(); },
     tick() { const [id, timer] = timers.entries().next().value || []; if (id) { timers.delete(id); timer.fn(); } },
     resolveFleet(available = initialFleet, instances = true, lifecycle = 'stopped', extra = {}) { const data={...fleet(available, instances, lifecycle), ...extra}; requests.shift().resolve({ ok: true, status: 200, json: async () => data }); initialFleet = available; },
@@ -137,6 +143,31 @@ test('live reconciliation updates lifecycle pill tone classes', async () => {
   h.resolveFleet(true, true, 'ready');
   await flush();
   assert.equal(h.row.children[2].children[0].className, 'pill good');
+});
+
+test('live reconciliation replaces server resource markup across PID and metric transitions', async () => {
+  const h = harness();
+  h.seedResourceMarkup();
+  const snapshot = (lifecycle, pids, usage) => ({
+    fleet: {instances: [{avd: 'A', ownership: 'managed', api: '35', lifecycle, observed: lifecycle, serial: 'emulator-5554', console_port: 5554, process_pids: pids, reasons: [], pending_reset: false, operations: []}]},
+    instance_usage: [{avd: 'A', ownership: 'managed', usage}], fleet_usage: {}, counts: {}, collected_unix: 0, age_ms: 0, collection_ms: 0,
+  });
+  h.resolveFleet(false, true, 'ready', snapshot('ready', [321], {cpu_percent: null, resident_bytes: null, unavailable: ['PID 321: CPU and memory sample unavailable']}));
+  await flush();
+  assert.equal(h.row.children[4].children[0].textContent, 'unavailable');
+  assert.equal(h.row.children[5].children[1].textContent, 'PID 321');
+  h.tick(); h.resolve('/api/fleet', response(200, snapshot('ready', [654], {cpu_percent: 7.5, resident_bytes: 2 * 1048576}))); await flush();
+  assert.equal(h.row.children[4].textContent, '7.5%');
+  assert.equal(allText(h.row.children[5]), '2 MiB PID 654');
+  h.tick(); h.resolve('/api/fleet', response(200, snapshot('stopped', [], {}))); await flush();
+  assert.equal(h.row.children[4].textContent, '—');
+  assert.equal(h.row.children[5].children.length, 0);
+  h.tick(); h.resolve('/api/fleet', response(200, snapshot('ready', [777], {cpu_percent: null, resident_bytes: 3 * 1048576, unavailable: ['PID 777: CPU needs a second sample']}))); await flush();
+  assert.equal(h.row.children[4].children[0].textContent, 'unavailable');
+  assert.equal(h.row.children[5].children[0].textContent, 'PID 777');
+  h.tick(); h.resolve('/api/fleet', response(200, snapshot('ready', [777], {cpu_percent: 1.5, resident_bytes: 4 * 1048576}))); await flush();
+  assert.equal(h.row.children[4].textContent, '1.5%');
+  assert.equal(allText(h.row.children[5]), '4 MiB PID 777');
 });
 
 test('one snapshot reconciles notes, concurrency, notices, target, attribution, reasons and reset state', async () => {

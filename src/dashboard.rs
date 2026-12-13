@@ -761,6 +761,19 @@ const LIVE_SCRIPT: &str = r#"
     if (node.textContent !== value) node.textContent = value;
   };
   const child = (tag, className) => { const node = document.createElement(tag); if (className) node.className = className; return node; };
+  const resourceCell = (node, value, own, title, pids) => {
+    node.className = `num${value === '—' ? ' muted' : ''}`;
+    node.title = title;
+    node.replaceChildren();
+    if (value === 'unavailable') {
+      const unavailable = child('span', 'na'); unavailable.title = title; text(unavailable, value); node.append(unavailable);
+    } else if (value === 'not measured') {
+      const measured = child('span', 'muted'); text(measured, value); node.append(measured);
+    } else {
+      text(node, value);
+    }
+    if (own && pids) { const attribution = child('div', 'muted small'); text(attribution, `PID ${pids}`); node.append(attribution); }
+  };
   const rowParts = (row) => {
     const cells = [...row.children];
     const avd = cells[0].querySelector('.avd');
@@ -871,9 +884,11 @@ const LIVE_SCRIPT: &str = r#"
         ? `${instance.last_operation.operation} ${instance.last_operation.result}${instance.last_operation.finished_unix ? ` · ${ago(Math.max(0, Math.floor(Date.now()/1000)-instance.last_operation.finished_unix))}` : ''}`
         : '—';
     const pids = instance.process_pids?.length ? ` · PID ${instance.process_pids.join(', ')}` : '';
-    parts.memory.title = own && value.unavailable ? value.unavailable.join?.('; ') || value.unavailable : own ? `Managed process memory${pids}` : 'External AVD resources are not inspected';
-    parts.cpu.title = own && value.unavailable ? value.unavailable.join?.('; ') || value.unavailable : own ? `Managed process CPU${pids}` : 'External AVD resources are not inspected';
-    text(parts.cpu, cpu); text(parts.memory, memory); text(parts.ram, instance.ram_mb == null ? '—' : `${instance.ram_mb} MB`);
+    const memoryTitle = own && value.unavailable ? value.unavailable.join?.('; ') || value.unavailable : own ? `Managed process memory${pids}` : 'External AVD resources are not inspected';
+    const cpuTitle = own && value.unavailable ? value.unavailable.join?.('; ') || value.unavailable : own ? `Managed process CPU${pids}` : 'External AVD resources are not inspected';
+    resourceCell(parts.cpu, cpu, own, cpuTitle, '');
+    resourceCell(parts.memory, memory, own, memoryTitle, instance.process_pids?.join(', ') || '');
+    text(parts.ram, instance.ram_mb == null ? '—' : `${instance.ram_mb} MB`);
   };
   const update = (data) => {
     if (data.error) data.error = String(data.error);
