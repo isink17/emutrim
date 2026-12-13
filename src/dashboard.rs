@@ -667,11 +667,25 @@ fn instance_row(
     let controls = if external {
         "<span class=\"muted small\">read-only</span>".to_owned()
     } else {
-        let buttons = instance.operations.iter().filter(|availability| matches!(availability.operation, control::Control::Start | control::Control::Stop | control::Control::Restart)).map(|availability| format!(
-            "<button class=\"control control-{}\" data-operation=\"{}\" data-avd=\"{}\" {} title=\"{}\">{}</button>",
-            kebab(&availability.operation), kebab(&availability.operation), esc(&instance.avd),
-            if availability.available { "" } else { "disabled" }, esc(availability.reason.as_deref().unwrap_or("")), control_label(&kebab(&availability.operation))
-        )).collect::<String>();
+        let buttons = instance
+            .operations
+            .iter()
+            .filter(|availability| {
+                matches!(
+                    availability.operation,
+                    control::Control::Start | control::Control::Stop | control::Control::Restart
+                )
+            })
+            .map(|availability| {
+                let operation = kebab(&availability.operation);
+                format!(
+                    "<button class=\"control control-{operation}\" data-operation=\"{operation}\" data-avd=\"{}\" {} title=\"{}\">{operation}</button>",
+                    esc(&instance.avd),
+                    if availability.available { "" } else { "disabled" },
+                    esc(availability.reason.as_deref().unwrap_or("")),
+                )
+            })
+            .collect::<String>();
         let reset = instance
             .operations
             .iter()
@@ -696,13 +710,6 @@ fn instance_row(
             .ram_mb
             .map_or_else(|| "<span class=\"muted\">—</span>".into(), |ram| format!("{ram} MB")),
     )
-}
-
-fn control_label(operation: &str) -> &str {
-    match operation {
-        "reset" => "Reset data",
-        other => other,
-    }
 }
 
 fn card(label: &str, value: &str, note: &str) -> String {
