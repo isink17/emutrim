@@ -2,8 +2,12 @@ mod adb;
 mod avd;
 mod cli;
 mod commands;
+mod control;
+mod dashboard;
+mod launch_diagnostics;
 mod lifecycle;
 mod managed;
+mod metrics;
 mod output;
 mod platform;
 mod reservation;
@@ -11,6 +15,8 @@ mod reservation;
 mod reservation_acquisition;
 mod reservation_schema;
 mod slim;
+#[cfg(test)]
+mod test_support;
 
 use adb::protocol::remaining_until;
 use adb::shell::{boot_completed, metadata, shell_v2, DeviceMetadata};
@@ -82,12 +88,15 @@ fn run() -> io::Result<()> {
         }
         "tune-avd" => tune(args),
         "devices" => commands::devices::run(args),
-        "dashboard" if args.is_empty() => commands::devices::dashboard(),
+        "dashboard" if args.is_empty() => dashboard::run(),
         "dashboard" => Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             "usage: dashboard",
         )),
         "managed" => managed::run(args),
+        "logs" => launch_diagnostics::run(args),
+        "fleet" => control::run(args),
+        "restart" => control::run_restart(args),
         "start" => start(args),
         "reset" => commands::reset::run(args),
         "status" => {
@@ -298,52 +307,134 @@ fn tune(args: Vec<String>) -> io::Result<()> {
     println!("tuned {name}; backup config.ini.emutrim.bak preserved");
     Ok(())
 }
+fn sdk_adb(sdk: &std::path::Path) -> std::path::PathBuf {
+    sdk.join("platform-tools")
+        .join(if cfg!(windows) { "adb.exe" } else { "adb" })
+}
+
+fn same_adb(listener: &std::path::Path, expected: &std::path::Path) -> bool {
+    if cfg!(windows) {
+        listener
+            .to_string_lossy()
+            .eq_ignore_ascii_case(&expected.to_string_lossy())
+    } else {
+        listener == expected
+            || matches!(
+                (listener.canonicalize(), expected.canonicalize()),
+                (Ok(a), Ok(b)) if a == b
+            )
+    }
+}
+
+fn adb_start_hint(sdk: Option<&std::path::Path>) -> String {
+    match sdk {
+        Some(sdk) => format!(
+            "start the ADB server with: \"{}\" start-server",
+            sdk_adb(sdk).display()
+        ),
+        None => {
+            format!(
+                "start the ADB server with: {} start-server",
+                sdk_adb(std::path::Path::new("<ANDROID_SDK>")).display()
+            )
+        }
+    }
+}
+
 fn start(args: Vec<String>) -> io::Result<()> {
     let managed = args.iter().any(|arg| arg == "--managed");
     let args: Vec<String> = args.into_iter().filter(|arg| arg != "--managed").collect();
-    let (name, requested_ram, no_slim, timings, cold_boot, headless) = start_args(args)?;
-    let layout = managed::Layout::resolve()?;
-    managed::reset::refuse_named(&layout, &name)?;
-    if managed {
-        managed::resolve_managed_avd(&layout, &name)?;
+    let options = start_args(args)?;
+    let report = start_avd(&options, managed, &lifecycle::print_progress)?;
+    match report.slim {
+        Some(SlimResult::AlreadyApplied) => println!("already slimmed; no guest changes needed"),
+        Some(SlimResult::Slimmed(count)) => println!("slimmed {count} package(s)"),
+        None => println!("guest was not modified"),
     }
-    let launch = lifecycle::launch_and_wait(
-        &name,
-        requested_ram,
-        if cold_boot {
-            avd::SnapshotMode::ColdBoot
-        } else {
-            avd::SnapshotMode::Normal
-        },
-        headless,
-        managed,
-        !no_slim,
-        timings,
-    )?;
-    let serial = launch.serial;
-    let result = if no_slim {
-        Ok(())
-    } else {
-        match slim_after_boot(default_adb_addr(), &serial)? {
-            SlimResult::AlreadyApplied => {
-                println!("already slimmed; no guest changes needed");
-                Ok(())
-            }
-            SlimResult::Slimmed(count) => {
-                println!("slimmed {count} package(s)");
-                Ok(())
-            }
-        }
-    };
-    if no_slim && result.is_ok() {
-        println!("guest was not modified");
-    }
-    if result.is_ok() && timings {
-        let mut timing = launch.timing;
+    if options.timings {
+        let mut timing = report.timing;
         timing.ready = Some(Instant::now());
         println!("startup timing: {}", timing.format());
     }
-    result
+    Ok(())
+}
+
+pub(crate) struct StartReport {
+    pub serial: String,
+    pub port: u16,
+    pub slim: Option<SlimResult>,
+    timing: StartupTiming,
+}
+
+/// Start shared by the CLI and the fleet control API.
+pub(crate) fn start_avd(
+    options: &StartArgs,
+    managed: bool,
+    progress: lifecycle::Sink<'_>,
+) -> io::Result<StartReport> {
+    let layout = managed::Layout::resolve()?;
+    // Held until the launch is verified; afterwards the running process blocks reset and clear.
+    let launch = if managed {
+        managed::operation::begin(&layout, &options.name, managed::operation::Operation::Start)?
+            .finish(launch_locked(&layout, options, true, progress))?
+    } else {
+        launch_locked(&layout, options, false, progress)?
+    };
+    finish_start(options, launch)
+}
+
+/// Admission and verified launch; a managed caller already holds the AVD's lock.
+pub(crate) fn launch_locked(
+    layout: &managed::Layout,
+    options: &StartArgs,
+    managed: bool,
+    progress: lifecycle::Sink<'_>,
+) -> io::Result<lifecycle::VerifiedEmulator> {
+    managed::reset::refuse_named(layout, &options.name)?;
+    if managed {
+        managed::resolve_managed_avd(layout, &options.name)?;
+    } else {
+        managed::fleet::refuse_unmanaged_start(layout, &options.name)?;
+    }
+    let _launch_slot = managed
+        .then(|| managed::fleet::admit(layout, &options.name))
+        .transpose()?;
+    lifecycle::launch_and_wait(
+        &options.name,
+        options.ram,
+        lifecycle::LaunchOptions {
+            progress,
+            snapshot: if options.cold_boot {
+                avd::SnapshotMode::ColdBoot
+            } else {
+                avd::SnapshotMode::Normal
+            },
+            headless: options.headless,
+            managed,
+            verify_process: !options.no_slim,
+            timings: options.timings,
+            reservation_port: options.reservation_port,
+            reservation_sha256: options.reservation_sha256.clone(),
+        },
+    )
+}
+
+/// Guest slimming after a verified launch; runs outside the AVD lock.
+pub(crate) fn finish_start(
+    options: &StartArgs,
+    launch: lifecycle::VerifiedEmulator,
+) -> io::Result<StartReport> {
+    let slim = if options.no_slim {
+        None
+    } else {
+        Some(slim_after_boot(default_adb_addr(), &launch.serial)?)
+    };
+    Ok(StartReport {
+        serial: launch.serial,
+        port: launch.port,
+        slim,
+        timing: launch.timing,
+    })
 }
 
 #[derive(Debug, Default)]
@@ -396,7 +487,7 @@ impl StartupTiming {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum SlimResult {
+pub(crate) enum SlimResult {
     AlreadyApplied,
     Slimmed(usize),
 }
@@ -408,9 +499,23 @@ fn slim_after_boot(addr: SocketAddr, serial: &str) -> io::Result<SlimResult> {
     }
 }
 
-fn start_args(args: Vec<String>) -> io::Result<(String, Option<u32>, bool, bool, bool, bool)> {
+#[derive(Clone, Debug, Default)]
+pub(crate) struct StartArgs {
+    pub name: String,
+    pub ram: Option<u32>,
+    pub reservation_port: Option<u16>,
+    pub reservation_sha256: Option<String>,
+    pub no_slim: bool,
+    pub timings: bool,
+    pub cold_boot: bool,
+    pub headless: bool,
+}
+
+fn start_args(args: Vec<String>) -> io::Result<StartArgs> {
     let mut name = None;
     let mut ram = None;
+    let mut reservation_port = None;
+    let mut reservation_sha256 = None;
     let mut no_slim = false;
     let mut timings = false;
     let mut cold_boot = false;
@@ -436,6 +541,37 @@ fn start_args(args: Vec<String>) -> io::Result<(String, Option<u32>, bool, bool,
                     .parse()
                     .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "invalid --ram"))?,
             );
+        } else if let Some(value) = arg.strip_prefix("--reservation-port=") {
+            if reservation_port.is_some() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "duplicate --reservation-port",
+                ));
+            }
+            let port = value.parse().map_err(|_| {
+                io::Error::new(io::ErrorKind::InvalidInput, "invalid --reservation-port")
+            })?;
+            if !crate::reservation_schema::valid_port(port) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "--reservation-port must be an even supported console port",
+                ));
+            }
+            reservation_port = Some(port);
+        } else if let Some(value) = arg.strip_prefix("--reservation-sha256=") {
+            if reservation_sha256.is_some() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "duplicate --reservation-sha256",
+                ));
+            }
+            if value.len() != 64 || !value.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "--reservation-sha256 must be 64 hexadecimal characters",
+                ));
+            }
+            reservation_sha256 = Some(value.to_ascii_lowercase());
         } else if !arg.starts_with('-') {
             if name.is_some() {
                 return Err(io::Error::new(
@@ -451,14 +587,23 @@ fn start_args(args: Vec<String>) -> io::Result<(String, Option<u32>, bool, bool,
             ));
         }
     }
-    Ok((
-        name.ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "pass an AVD name"))?,
+    if reservation_sha256.is_some() && reservation_port.is_none() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "--reservation-sha256 requires --reservation-port",
+        ));
+    }
+    Ok(StartArgs {
+        name: name
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "pass an AVD name"))?,
         ram,
+        reservation_port,
+        reservation_sha256,
         no_slim,
         timings,
         cold_boot,
         headless,
-    ))
+    })
 }
 
 fn default_adb_addr() -> SocketAddr {
@@ -579,11 +724,8 @@ fn doctor(args: Vec<String>) -> io::Result<()> {
             if let Some(sdk) = &sdk {
                 match platform::tcp_listener_image(5037) {
                     Ok(Some((pid, path))) => {
-                        let expected = sdk.join("platform-tools").join("adb.exe");
-                        if path
-                            .to_string_lossy()
-                            .eq_ignore_ascii_case(&expected.to_string_lossy())
-                        {
+                        let expected = sdk_adb(sdk);
+                        if same_adb(&path, &expected) {
                             report_check(
                                 "PASS",
                                 &format!("ADB server listener: PID {pid}; {}", path.display()),
@@ -607,6 +749,7 @@ fn doctor(args: Vec<String>) -> io::Result<()> {
         }
         Err(error) => {
             report_check("FAIL", &format!("ADB smart socket: {error}"));
+            report_check("INFO", &adb_start_hint(sdk.as_deref()));
             failures += 1;
             None
         }
@@ -1130,9 +1273,11 @@ fn watch(config: Config) -> io::Result<()> {
         }
     );
     let mut state = WatchState::default();
+    let mut last_connect_error = None;
     loop {
         match Tracker::connect(addr) {
             Ok(mut tracker) => {
+                last_connect_error = None;
                 println!("  connected; blocked on ADB device events...");
                 loop {
                     let snapshot = match tracker.next_snapshot() {
@@ -1164,7 +1309,9 @@ fn watch(config: Config) -> io::Result<()> {
                 }
             }
             Err(err) => {
-                eprintln!("cannot connect to ADB server at {addr}: {err}; retrying in 2s");
+                if first_report(&mut last_connect_error, err.to_string()) {
+                    eprintln!("cannot connect to ADB server at {addr}: {err}; retrying every 2s");
+                }
                 thread::sleep(Duration::from_secs(2));
             }
         }
@@ -1330,12 +1477,61 @@ fn wait_for_boot_until(
     }
     Ok(BootWait::TimedOut)
 }
+/// True when `message` differs from the last reported one, so repeated retries print once.
+fn first_report(last: &mut Option<String>, message: String) -> bool {
+    if last.as_ref() == Some(&message) {
+        return false;
+    }
+    *last = Some(message);
+    true
+}
 fn watch_target_matches(target: Option<&str>, serial: &str) -> bool {
     target.is_none_or(|target| target == serial)
 }
 #[cfg(test)]
 mod target_tests {
     use super::*;
+
+    #[test]
+    fn adb_hint_names_the_selected_sdk_adb() {
+        let adb = if cfg!(windows) { "adb.exe" } else { "adb" };
+        let sdk = std::path::Path::new("/sdk");
+        assert_eq!(
+            adb_start_hint(Some(sdk)),
+            format!(
+                "start the ADB server with: \"{}\" start-server",
+                sdk.join("platform-tools").join(adb).display()
+            )
+        );
+        assert!(adb_start_hint(None).contains("<ANDROID_SDK>"));
+    }
+
+    #[test]
+    fn doctor_listener_matches_the_platform_sdk_adb() {
+        let sdk = std::path::Path::new("/sdk");
+        let expected = sdk_adb(sdk);
+        assert!(same_adb(&expected, &expected));
+        assert!(!same_adb(std::path::Path::new("/other/adb"), &expected));
+        if cfg!(windows) {
+            assert!(expected.ends_with("platform-tools/adb.exe"));
+            assert!(same_adb(
+                std::path::Path::new(&expected.to_string_lossy().to_uppercase()),
+                &expected
+            ));
+        } else {
+            assert!(expected.ends_with("platform-tools/adb"));
+        }
+    }
+
+    #[test]
+    fn repeated_connect_errors_are_reported_once_until_they_change() {
+        let mut last = None;
+        assert!(first_report(&mut last, "refused".into()));
+        assert!(!first_report(&mut last, "refused".into()));
+        assert!(first_report(&mut last, "timed out".into()));
+        last = None;
+        assert!(first_report(&mut last, "refused".into()));
+    }
     use crate::adb::test_support::{frame, FakeAdb};
     use crate::adb::track::parse_snapshot;
     use std::collections::VecDeque;
@@ -1643,23 +1839,58 @@ mod start_tests {
 
     #[test]
     fn start_defaults_ram_to_avd_config_and_accepts_no_slim() {
-        assert_eq!(
-            start_args(vec!["Test_AVD".into(), "--no-slim".into()]).unwrap(),
-            ("Test_AVD".into(), None, true, false, false, false)
-        );
-        assert_eq!(
-            start_args(vec!["Test_AVD".into(), "--ram=4096".into()]).unwrap(),
-            ("Test_AVD".into(), Some(4096), false, false, false, false)
-        );
-        assert_eq!(
-            start_args(vec!["Test_AVD".into(), "--timings".into()]).unwrap(),
-            ("Test_AVD".into(), None, false, true, false, false)
-        );
-        assert_eq!(
-            start_args(vec!["Test_AVD".into(), "--cold-boot".into()]).unwrap(),
-            ("Test_AVD".into(), None, false, false, true, false)
-        );
+        let parsed = start_args(vec!["Test_AVD".into(), "--no-slim".into()]).unwrap();
+        assert_eq!(parsed.name, "Test_AVD");
+        assert!(parsed.no_slim);
+        let parsed = start_args(vec!["Test_AVD".into(), "--ram=4096".into()]).unwrap();
+        assert_eq!(parsed.ram, Some(4096));
+        let parsed = start_args(vec!["Test_AVD".into(), "--timings".into()]).unwrap();
+        assert!(parsed.timings);
+        let parsed = start_args(vec!["Test_AVD".into(), "--cold-boot".into()]).unwrap();
+        assert!(parsed.cold_boot);
         assert!(start_args(vec!["Test_AVD".into(), "Other".into()]).is_err());
+    }
+
+    #[test]
+    fn start_exact_reservation_port_is_validated_and_not_retried() {
+        assert_eq!(
+            start_args(vec!["Test_AVD".into(), "--reservation-port=5574".into()])
+                .unwrap()
+                .reservation_port,
+            Some(5574)
+        );
+        for value in ["5575", "5684", "not-a-port"] {
+            assert!(start_args(vec![
+                "Test_AVD".into(),
+                format!("--reservation-port={value}")
+            ])
+            .is_err());
+        }
+        assert!(start_args(vec![
+            "Test_AVD".into(),
+            "--reservation-port=5574".into(),
+            "--reservation-port=5574".into()
+        ])
+        .is_err());
+        assert!(start_args(vec![
+            "Test_AVD".into(),
+            "--reservation-sha256=".to_owned() + &"a".repeat(64),
+        ])
+        .is_err());
+        assert!(start_args(vec![
+            "Test_AVD".into(),
+            "--reservation-port=5574".into(),
+            "--reservation-sha256=".to_owned() + &"z".repeat(64),
+        ])
+        .is_err());
+        assert!(start_args(vec![
+            "Test_AVD".into(),
+            "--reservation-port=5574".into(),
+            "--reservation-sha256=".to_owned() + &"a".repeat(64),
+        ])
+        .unwrap()
+        .reservation_sha256
+        .is_some());
     }
 
     #[test]
@@ -1683,7 +1914,7 @@ mod start_tests {
             args.extend(flags.into_iter().map(str::to_owned));
             let parsed = start_args(args).unwrap();
             assert_eq!(
-                (parsed.2, parsed.3, parsed.4),
+                (parsed.no_slim, parsed.timings, parsed.cold_boot),
                 (no_slim, timings, cold_boot)
             );
         }
@@ -1694,7 +1925,10 @@ mod start_tests {
             "--no-slim".into(),
         ])
         .unwrap();
-        assert_eq!((parsed.2, parsed.3, parsed.4), (true, true, true));
+        assert_eq!(
+            (parsed.no_slim, parsed.timings, parsed.cold_boot),
+            (true, true, true)
+        );
     }
 
     #[test]

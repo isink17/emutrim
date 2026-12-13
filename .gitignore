@@ -1,5 +1,8 @@
 /target
 .DS_Store
-.codegraph/*.sqlite
-.codegraph/*.sqlite-shm
-.codegraph/*.sqlite-wal
+/.codegraph/
+/tmp-ai/
+/.worktrees/
+
+# Local development artifacts (scripts/dev-env.sh)
+/.emutrim-dev/

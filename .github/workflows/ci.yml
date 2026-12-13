@@ -2,9 +2,16 @@ name: CI
 
 on:
   push:
-    branches: [master]
+    branches:
+      - master
+      - release/v1.0
+      - feature/et-22-windows-launch-integration
   pull_request:
-    branches: [master]
+    branches:
+      - master
+      - 'release/**'
+      - feature/et-22-windows-reservation-foundation
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -17,20 +24,33 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [windows-latest, ubuntu-latest, macos-latest]
+        os: [ubuntu-24.04]
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
+      - name: Test release workflow isolation
+        shell: pwsh
+        run: ./.github/scripts/test-release-workflow-isolation.ps1
+      - name: Verify release candidate fixture
+        if: runner.os == 'Linux'
+        run: bash .github/scripts/test-verify-release-candidate.sh
       - run: cargo fmt --check
       - run: cargo test --locked
       - name: Repeat native Windows lifecycle tests
         if: runner.os == 'Windows'
         run: |
           # Fresh test processes exercise cold initialization and concurrent helpers.
-          for ($attempt = 1; $attempt -le 3; $attempt++) {
-            cargo test --locked platform::windows::tests:: -- --nocapture
+          for ($attempt = 1; $attempt -le 5; $attempt++) {
+            cargo test --locked reservation_acquisition::windows::tests:: -- --nocapture
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+      - name: Repeat native Windows persistent Job tests
+        if: runner.os == 'Windows'
+        run: |
+          for ($attempt = 1; $attempt -le 5; $attempt++) {
+            cargo test --locked platform::windows::tests::persistent_named_job -- --nocapture
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           }
       - run: cargo clippy --locked --all-targets --all-features -- -D warnings

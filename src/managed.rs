@@ -5,6 +5,8 @@ use std::io::Write;
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 
+pub(crate) mod fleet;
+pub(crate) mod operation;
 pub(crate) mod reset;
 mod setup;
 
@@ -87,16 +89,204 @@ pub fn run(args: Vec<String>) -> io::Result<()> {
             }
             clean(&layout, args.iter().skip(1).any(|arg| arg == "--yes"))
         }
-        "setup" if args.len() == 1 => setup(&layout),
+        "setup" => setup(&layout, parse_setup(&args[1..])?),
+        "limit" => fleet::run_limit(&layout, &args[1..]),
         "help" if args.len() == 1 => {
-            println!("managed root|status|setup|clean [--yes]\nManaged setup supports Windows x86_64 and Apple Silicon macOS arm64.\nDefault EmuTrim managed root: ~/.emutrim\nOverride: EMUTRIM_HOME");
+            println!("managed root|status|limit [1-10|default]|setup [AVD] [--image=PACKAGE]|clean [--yes]\nsetup without AVD prepares or repairs the managed AVDs; with AVD it adds a new managed AVD sharing the installed SDK. --image selects its google_apis system image.\nManaged setup supports Windows x86_64 and Apple Silicon macOS arm64.\nDefault EmuTrim managed root: ~/.emutrim\nOverride: EMUTRIM_HOME\nlimit stores the managed instance limit (default 10, the hard ceiling); EMUTRIM_MAX_INSTANCES can only lower it for one command.");
             Ok(())
         }
         _ => Err(io::Error::new(
             io::ErrorKind::InvalidInput,
-            "usage: emutrim managed root|status|setup|clean [--yes]",
+            "usage: emutrim managed root|status|limit [1-10|default]|setup [AVD] [--image=PACKAGE]|clean [--yes]",
         )),
     }
+}
+
+fn parse_setup(args: &[String]) -> io::Result<setup::Request> {
+    let mut request = setup::Request::default();
+    for arg in args {
+        let slot = match arg.strip_prefix("--image=") {
+            Some(image) => (&mut request.image, image),
+            None if !arg.starts_with('-') => (&mut request.name, arg.as_str()),
+            None => (&mut request.image, ""),
+        };
+        if slot.1.is_empty() || slot.0.is_some() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "usage: emutrim managed setup [AVD] [--image=PACKAGE]",
+            ));
+        }
+        *slot.0 = Some(slot.1.to_owned());
+    }
+    Ok(request)
+}
+
+/// Exclusive lock serializing setup, clear and clean. It lives in the root, outside the
+/// managed tree that clean deletes, so it stays valid while clean holds it.
+pub(crate) fn lock_manifest(layout: &Layout) -> io::Result<fs::File> {
+    lock_file(
+        &layout.root.join("managed.lock"),
+        "another EmuTrim command is updating the managed manifest; retry when it finishes",
+    )
+}
+
+/// Locks every AVD the manifest lists. An unreadable manifest locks nothing: managed start
+/// cannot resolve its target then either.
+fn lock_manifest_avds(layout: &Layout) -> io::Result<Vec<fs::File>> {
+    let Ok(manifest) = read_manifest(layout) else {
+        return Ok(Vec::new());
+    };
+    manifest["avds"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(serde_json::Value::as_str)
+        .map(|name| lock_avd(layout, name))
+        .collect()
+}
+
+/// Exclusive per-AVD lock serializing start, reset and clear of one managed AVD.
+pub(crate) fn lock_avd(layout: &Layout, name: &str) -> io::Result<fs::File> {
+    let dir = lock_dir(layout, "avd-locks")?;
+    lock_file(
+        &dir.join(format!("{}.lock", avd_lock_id(name))),
+        &format!("another EmuTrim command is starting, resetting or clearing managed AVD {name:?}; retry when it finishes"),
+    )
+}
+
+fn lock_dir(layout: &Layout, name: &str) -> io::Result<PathBuf> {
+    let dir = layout.root.join(name);
+    match fs::symlink_metadata(&dir) {
+        Ok(metadata) if is_link_or_reparse(&metadata) || !metadata.is_dir() => {
+            return Err(invalid_manifest("lock directory is not a directory"))
+        }
+        Ok(_) => {}
+        Err(error) if error.kind() == io::ErrorKind::NotFound => fs::create_dir_all(&dir)?,
+        Err(error) => return Err(error),
+    }
+    Ok(dir)
+}
+
+// AVD names resolve case-insensitively on the default macOS and Windows file systems.
+fn avd_lock_id(name: &str) -> String {
+    name.to_ascii_lowercase()
+        .bytes()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
+/// Whether another handle holds the lock at `path`. A lock that cannot be opened or probed
+/// counts as held (fail closed). Probing may briefly take a free lock.
+pub(crate) fn lock_held(path: &Path) -> bool {
+    let Ok(file) = open_lock_no_follow(path) else {
+        return true;
+    };
+    // Same grace as `lock_file`: a spawning child may briefly share the descriptor.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(250);
+    loop {
+        match file.try_lock() {
+            Ok(()) => return false,
+            Err(fs::TryLockError::WouldBlock) if std::time::Instant::now() < deadline => {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            Err(_) => return true,
+        }
+    }
+}
+
+fn lock_file(path: &Path, busy: &str) -> io::Result<fs::File> {
+    match fs::symlink_metadata(path) {
+        Ok(metadata) if is_link_or_reparse(&metadata) || !metadata.is_file() => {
+            return Err(invalid_manifest("lock is not a regular file"))
+        }
+        Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
+        _ => {}
+    }
+    let file = open_lock_no_follow(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(invalid_manifest("lock is not a regular file"));
+    }
+    // A child spawned by any thread briefly shares this descriptor before exec, delaying
+    // release by a few milliseconds; only a lock still held after the grace period is busy.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(250);
+    loop {
+        match file.try_lock() {
+            Ok(()) => {
+                verify_lock_identity(path, &file)?;
+                return Ok(file);
+            }
+            Err(fs::TryLockError::WouldBlock) if std::time::Instant::now() < deadline => {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            Err(fs::TryLockError::WouldBlock) => {
+                return Err(io::Error::new(io::ErrorKind::WouldBlock, busy.to_owned()))
+            }
+            Err(fs::TryLockError::Error(error)) => return Err(error),
+        }
+    }
+}
+
+#[cfg(unix)]
+fn open_lock_no_follow(path: &Path) -> io::Result<fs::File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    const O_NOFOLLOW: i32 = 0x100;
+    #[cfg(all(
+        any(target_os = "linux", target_os = "android"),
+        any(target_arch = "aarch64", target_arch = "arm")
+    ))]
+    const O_NOFOLLOW: i32 = 0o100000;
+    #[cfg(all(
+        any(target_os = "linux", target_os = "android"),
+        not(any(target_arch = "aarch64", target_arch = "arm"))
+    ))]
+    const O_NOFOLLOW: i32 = 0o400000;
+    OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .custom_flags(O_NOFOLLOW)
+        .mode(0o600)
+        .open(path)
+}
+
+#[cfg(windows)]
+fn open_lock_no_follow(path: &Path) -> io::Result<fs::File> {
+    use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+    const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+    // No FILE_SHARE_DELETE: the lock file cannot be renamed or replaced while held.
+    let file = OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .share_mode(0x1 | 0x2)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)?;
+    if has_reparse_attribute(file.metadata()?.file_attributes()) {
+        return Err(invalid_manifest("lock is a reparse point"));
+    }
+    Ok(file)
+}
+
+/// The locked handle must still be the file at `path`; a rename or swap after open would
+/// leave this process locking an inode other EmuTrim commands no longer reach.
+#[cfg(unix)]
+fn verify_lock_identity(path: &Path, file: &fs::File) -> io::Result<()> {
+    use std::os::unix::fs::MetadataExt;
+    let opened = file.metadata()?;
+    let current = fs::symlink_metadata(path)?;
+    if current.file_type().is_symlink()
+        || !current.is_file()
+        || (current.dev(), current.ino()) != (opened.dev(), opened.ino())
+    {
+        return Err(invalid_manifest("lock file changed while it was opened"));
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn verify_lock_identity(_: &Path, _: &fs::File) -> io::Result<()> {
+    Ok(())
 }
 
 fn status(layout: &Layout) -> io::Result<()> {
@@ -124,6 +314,16 @@ fn status(layout: &Layout) -> io::Result<()> {
         }
     }
     println!("logical disk usage: {} bytes", disk_usage(&layout.managed)?);
+    let (limits, active) = fleet::usage(layout, fleet::ADMISSION_WAIT)?;
+    println!("{}", fleet::describe(&limits));
+    println!(
+        "managed instances: {} of {} in use",
+        active.len(),
+        limits.effective()
+    );
+    for instance in active {
+        println!("managed instance: {instance}");
+    }
     match fs::read_to_string(&layout.manifest) {
         Ok(data) => println!(
             "manifest: {}",
@@ -167,13 +367,39 @@ fn disk_usage(path: &Path) -> io::Result<u64> {
 }
 
 fn clean(layout: &Layout, yes: bool) -> io::Result<()> {
-    let plan = plan_managed_clean(layout);
-    println!(
-        "would remove {} ({})",
-        plan.path.display(),
-        plan.size
-            .map_or_else(|| "size unknown".into(), |size| format!("{size} bytes"))
-    );
+    clean_with(layout, yes, running_managed_emulators)
+}
+
+fn clean_with(
+    layout: &Layout,
+    yes: bool,
+    running: impl Fn(&Layout) -> io::Result<Vec<String>>,
+) -> io::Result<()> {
+    // Held from the final check through deletion so setup or clear cannot start in between.
+    let lock = match fs::symlink_metadata(&layout.root) {
+        Ok(_) => Some(lock_manifest(layout)),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+        Err(error) => return Err(error),
+    };
+    // Managed start holds only its AVD lock; holding every AVD lock keeps a launch from
+    // starting between the final process check and deletion.
+    let avd_locks = match &lock {
+        Some(Ok(_)) => Some(lock_manifest_avds(layout)),
+        _ => None,
+    };
+    let busy = match (&lock, &avd_locks) {
+        (Some(Err(error)), _) => Some(format!("managed manifest busy: {error}")),
+        (_, Some(Err(error))) => Some(format!("managed AVD busy: {error}")),
+        _ => None,
+    };
+    let mut plan = plan_managed_clean_with(layout, &running);
+    if plan.blocker.is_none() && plan.exists {
+        plan.blocker = busy.clone();
+    }
+    println!("{}", clean_summary(&plan));
+    if !plan.exists && plan.blocker.is_none() {
+        return Ok(());
+    }
     if let Some(reason) = &plan.blocker {
         println!("cleanup blocked: {reason}");
     } else {
@@ -186,7 +412,7 @@ fn clean(layout: &Layout, yes: bool) -> io::Result<()> {
         return Err(io::Error::new(io::ErrorKind::PermissionDenied, reason));
     }
     // Replan immediately before the mutation to catch changed paths or process state.
-    let current = plan_managed_clean(layout);
+    let current = plan_managed_clean_with(layout, &running);
     if let Some(reason) = current.blocker {
         return Err(io::Error::new(io::ErrorKind::PermissionDenied, reason));
     }
@@ -195,6 +421,21 @@ fn clean(layout: &Layout, yes: bool) -> io::Result<()> {
     }
     println!("managed payloads removed");
     Ok(())
+}
+
+fn clean_summary(plan: &ManagedCleanPlan) -> String {
+    if !plan.exists && plan.blocker.is_none() {
+        return format!(
+            "managed environment already absent: {}",
+            plan.path.display()
+        );
+    }
+    format!(
+        "would remove {} ({})",
+        plan.path.display(),
+        plan.size
+            .map_or_else(|| "size unknown".into(), |size| format!("{size} bytes"))
+    )
 }
 
 #[derive(Clone, Debug)]
@@ -337,6 +578,7 @@ pub(crate) struct ClearPlan {
     layout: Layout,
     manifest: serde_json::Value,
     targets: Vec<ClearTarget>,
+    environment: bool,
 }
 
 const FIRST_CONSOLE_PORT: u16 = 5554;
@@ -344,8 +586,17 @@ const LAST_CONSOLE_PORT: u16 = 5682;
 
 pub(crate) trait ClearOps {
     fn console_owner(&self, port: u16) -> io::Result<Option<u32>>;
+    /// Listening console ports in one query, or `None` to scan port by port.
+    fn console_ports(&self) -> io::Result<Option<Vec<u16>>> {
+        Ok(None)
+    }
     fn console_avd_name(&self, port: u16) -> io::Result<String>;
-    fn managed_emulator_pids(&self, _emulator_dir: &Path) -> io::Result<Vec<String>> {
+    /// `(pid, command)` for processes whose executable is under `emulator_dir`; `command`
+    /// starts at the executable path relative to `emulator_dir`.
+    fn managed_emulator_processes(
+        &self,
+        _emulator_dir: &Path,
+    ) -> io::Result<Vec<(String, String)>> {
         Ok(Vec::new())
     }
     fn remove_dir_all(&self, path: &Path) -> io::Result<()> {
@@ -365,11 +616,20 @@ impl ClearOps for SystemClearOps {
     fn console_owner(&self, port: u16) -> io::Result<Option<u32>> {
         crate::platform::console_owner_pid(port)
     }
+    #[cfg(target_os = "macos")]
+    fn console_ports(&self) -> io::Result<Option<Vec<u16>>> {
+        Ok(Some(
+            crate::platform::console_owners()?
+                .into_iter()
+                .map(|(port, _)| port)
+                .collect(),
+        ))
+    }
     fn console_avd_name(&self, port: u16) -> io::Result<String> {
         crate::avd::console::avd_name(port)
     }
-    fn managed_emulator_pids(&self, emulator_dir: &Path) -> io::Result<Vec<String>> {
-        running_managed_emulators_in(emulator_dir)
+    fn managed_emulator_processes(&self, emulator_dir: &Path) -> io::Result<Vec<(String, String)>> {
+        managed_emulator_processes_in(emulator_dir)
     }
 }
 
@@ -396,6 +656,7 @@ pub(crate) fn plan_clear(layout: &Layout, requested: Option<&str>) -> io::Result
         layout: layout.clone(),
         manifest,
         targets,
+        environment: requested.is_none(),
     })
 }
 
@@ -410,6 +671,43 @@ pub(crate) fn resolve_managed_avd(layout: &Layout, name: &str) -> io::Result<Cle
                 format!("managed AVD {name:?} not found"),
             )
         })
+}
+
+/// AVD names the managed manifest lists; none when no managed environment exists.
+pub(crate) fn managed_avd_names(layout: &Layout) -> io::Result<Vec<String>> {
+    let manifest = match read_manifest(layout) {
+        Ok(manifest) => manifest,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(error),
+    };
+    Ok(manifest["avds"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(serde_json::Value::as_str)
+        .map(str::to_owned)
+        .collect())
+}
+
+/// `(pid, AVD names)` of managed Emulator processes; shared helpers are left out and an
+/// empty name list means the AVD could not be identified.
+pub(crate) fn managed_processes(layout: &Layout) -> io::Result<Vec<(u32, Vec<String>)>> {
+    let emulator_dir = layout.sdk.join("emulator");
+    Ok(
+        emulator_processes(&process_table(&emulator_dir)?, &emulator_dir)
+            .into_iter()
+            .filter_map(|(pid, command)| {
+                let avds = process_avds(&command)?;
+                Some((
+                    pid.parse().ok()?,
+                    avds.into_iter()
+                        .filter(|avd| !avd.is_empty())
+                        .map(str::to_owned)
+                        .collect(),
+                ))
+            })
+            .collect(),
+    )
 }
 
 fn read_manifest(layout: &Layout) -> io::Result<serde_json::Value> {
@@ -533,7 +831,7 @@ fn invalid_manifest(message: impl std::fmt::Display) -> io::Error {
     )
 }
 
-fn safe_avd_name(name: &str) -> bool {
+pub(crate) fn safe_avd_name(name: &str) -> bool {
     let valid = !name.is_empty()
         && name != "."
         && name != ".."
@@ -541,27 +839,20 @@ fn safe_avd_name(name: &str) -> bool {
         && name
             .bytes()
             .all(|c| c.is_ascii_alphanumeric() || b"._-".contains(&c));
-    if !valid {
-        return false;
-    }
-    #[cfg(windows)]
-    {
-        let stem = name
-            .split('.')
-            .next()
-            .unwrap_or_default()
-            .to_ascii_uppercase();
-        if matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL")
-            || ["COM", "LPT"].iter().any(|prefix| {
-                stem.strip_prefix(prefix).is_some_and(|digit| {
-                    digit.len() == 1 && matches!(digit.as_bytes()[0], b'1'..=b'9')
-                })
-            })
-        {
-            return false;
-        }
-    }
-    true
+    valid && !(cfg!(windows) && is_windows_reserved_device_name(name))
+}
+
+fn is_windows_reserved_device_name(name: &str) -> bool {
+    let stem = name
+        .split('.')
+        .next()
+        .unwrap_or_default()
+        .to_ascii_uppercase();
+    matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL")
+        || ["COM", "LPT"].iter().any(|prefix| {
+            stem.strip_prefix(prefix)
+                .is_some_and(|digit| digit.len() == 1 && matches!(digit.as_bytes()[0], b'1'..=b'9'))
+        })
 }
 
 fn canonical_avd_root(layout: &Layout) -> io::Result<PathBuf> {
@@ -672,7 +963,7 @@ fn validate_tree_no_links_on_device(path: &Path, _device: Option<u64>) -> io::Re
 }
 
 #[cfg(windows)]
-fn is_link_or_reparse(metadata: &fs::Metadata) -> bool {
+pub(crate) fn is_link_or_reparse(metadata: &fs::Metadata) -> bool {
     use std::os::windows::fs::MetadataExt;
     metadata.file_type().is_symlink() || has_reparse_attribute(metadata.file_attributes())
 }
@@ -683,7 +974,7 @@ fn has_reparse_attribute(attributes: u32) -> bool {
 }
 
 #[cfg(not(windows))]
-fn is_link_or_reparse(metadata: &fs::Metadata) -> bool {
+pub(crate) fn is_link_or_reparse(metadata: &fs::Metadata) -> bool {
     metadata.file_type().is_symlink()
 }
 
@@ -693,17 +984,36 @@ impl ClearPlan {
     }
     pub(crate) fn only(mut self, name: &str) -> Self {
         self.targets.retain(|target| target.name == name);
+        self.environment = false;
         self
     }
 
+    /// Per-AVD locks held across the running check and deletion so start and reset cannot race.
+    /// One recorded clear operation per target; each holds that AVD's lock.
+    pub(crate) fn begin_targets(&self) -> io::Result<Vec<operation::Guard>> {
+        let names: Vec<&str> = self
+            .targets
+            .iter()
+            .map(|target| target.name.as_str())
+            .collect();
+        operation::begin_all(&self.layout, &names, operation::Operation::Clear)
+    }
+
     pub(crate) fn check_running(&self, ops: &impl ClearOps) -> io::Result<()> {
-        check_targets_not_running(&self.targets, &self.layout, ops)
+        check_targets_not_running(&self.targets, &self.layout, ops, self.environment)
     }
 
     pub(crate) fn execute_with(mut self, ops: &impl ClearOps) -> io::Result<()> {
         validate_manifest_file(&self.layout)?;
         if self.targets.is_empty() {
             return Ok(());
+        }
+        let _lock = lock_manifest(&self.layout)?;
+        if read_manifest(&self.layout)? != self.manifest {
+            return Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "managed manifest changed after the clear plan; rerun clear",
+            ));
         }
         for target in &self.targets {
             reset::refuse_if_pending(&self.layout, target)?;
@@ -723,6 +1033,13 @@ impl ClearPlan {
             .and_then(serde_json::Value::as_array_mut)
             .ok_or_else(|| invalid_manifest("manifest avds changed after validation"))?;
         avds.retain(|entry| !entry.as_str().is_some_and(|name| removed.contains(name)));
+        if let Some(images) = self
+            .manifest
+            .get_mut("avd_images")
+            .and_then(serde_json::Value::as_object_mut)
+        {
+            images.retain(|name, _| !removed.contains(name.as_str()));
+        }
         let prepared_manifest = prepare_manifest(&self.layout.manifest, &self.manifest)?;
         for target in &self.targets {
             if target.avd_dir.exists() {
@@ -751,7 +1068,7 @@ pub(crate) fn check_target_not_running(
     layout: &Layout,
     ops: &impl ClearOps,
 ) -> io::Result<()> {
-    check_targets_not_running(std::slice::from_ref(target), layout, ops)
+    check_targets_not_running(std::slice::from_ref(target), layout, ops, false)
 }
 
 pub(crate) fn assess_testlab_avd_cleanup(
@@ -780,14 +1097,20 @@ fn check_targets_not_running(
     targets: &[ClearTarget],
     layout: &Layout,
     ops: &impl ClearOps,
+    environment: bool,
 ) -> io::Result<()> {
     if !targets.is_empty() {
-        let pids = ops.managed_emulator_pids(&layout.sdk.join("emulator"))?;
+        let processes = ops.managed_emulator_processes(&layout.sdk.join("emulator"))?;
+        let pids = if environment {
+            processes.into_iter().map(|(pid, _)| pid).collect()
+        } else {
+            blocking_pids(&processes, targets)
+        };
         if !pids.is_empty() {
             return Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
                 format!(
-                    "managed Emulator process running; PID(s): {}",
+                    "managed Emulator process running for a target or with unknown AVD; PID(s): {}",
                     pids.join(", ")
                 ),
             ));
@@ -795,8 +1118,13 @@ fn check_targets_not_running(
     }
     let names: std::collections::HashSet<_> =
         targets.iter().map(|target| target.name.as_str()).collect();
+    let batched = ops.console_ports()?;
     for port in (FIRST_CONSOLE_PORT..=LAST_CONSOLE_PORT).step_by(2) {
-        if ops.console_owner(port)?.is_none() {
+        let listening = match &batched {
+            Some(ports) => ports.contains(&port),
+            None => ops.console_owner(port)?.is_some(),
+        };
+        if !listening {
             continue;
         }
         let name = ops.console_avd_name(port).map_err(|error| {
@@ -851,12 +1179,12 @@ fn prepare_manifest(path: &Path, value: &serde_json::Value) -> io::Result<PathBu
 }
 
 #[cfg(not(windows))]
-fn replace_file(from: &Path, to: &Path) -> io::Result<()> {
+pub(crate) fn replace_file(from: &Path, to: &Path) -> io::Result<()> {
     fs::rename(from, to)
 }
 
 #[cfg(windows)]
-fn replace_file(from: &Path, to: &Path) -> io::Result<()> {
+pub(crate) fn replace_file(from: &Path, to: &Path) -> io::Result<()> {
     use std::os::windows::ffi::OsStrExt;
     #[link(name = "Kernel32")]
     unsafe extern "system" {
@@ -873,67 +1201,194 @@ fn replace_file(from: &Path, to: &Path) -> io::Result<()> {
 }
 
 fn emulator_pids(processes: &str, emulator_dir: &Path) -> Vec<String> {
+    emulator_processes(processes, emulator_dir)
+        .into_iter()
+        .map(|(pid, _)| pid)
+        .collect()
+}
+
+fn emulator_processes(processes: &str, emulator_dir: &Path) -> Vec<(String, String)> {
     let root = emulator_dir.to_string_lossy();
     processes
         .lines()
         .filter_map(|line| {
             let pid = line.split_whitespace().next()?;
-            (pid.bytes().all(|byte| byte.is_ascii_digit()) && line.contains(root.as_ref()))
-                .then(|| pid.to_owned())
+            let (_, command) = line.split_once(root.as_ref())?;
+            pid.bytes()
+                .all(|byte| byte.is_ascii_digit())
+                .then(|| (pid.to_owned(), command.to_owned()))
         })
         .collect()
 }
 
-#[cfg(windows)]
-fn running_managed_emulators(layout: &Layout) -> io::Result<Vec<String>> {
-    running_managed_emulators_in(&layout.sdk.join("emulator"))
+/// Shared SDK helpers that never name an AVD and must stay up for other running AVDs.
+const SHARED_HELPERS: [&str; 2] = ["netsimd", "crashpad_handler"];
+
+/// AVD names a managed process runs; `None` for shared helpers. An empty list or an empty
+/// name means the AVD cannot be identified.
+fn process_avds(command: &str) -> Option<Vec<&str>> {
+    let mut tokens = command
+        .split_whitespace()
+        .map(|token| token.trim_matches('"'));
+    let program = tokens.next().unwrap_or_default();
+    let program = program
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    let program = program.strip_suffix(".exe").unwrap_or(&program);
+    if SHARED_HELPERS.contains(&program) {
+        return None;
+    }
+    let args: Vec<_> = tokens.collect();
+    Some(
+        args.iter()
+            .enumerate()
+            .filter_map(|(index, arg)| {
+                if *arg == "-avd" {
+                    Some(args.get(index + 1).copied().unwrap_or_default())
+                } else {
+                    arg.strip_prefix('@').map(|avd| avd.trim_matches('"'))
+                }
+            })
+            .collect(),
+    )
 }
 
+/// PIDs that run one of `targets` or whose AVD cannot be identified (fail closed).
+fn blocking_pids(processes: &[(String, String)], targets: &[ClearTarget]) -> Vec<String> {
+    processes
+        .iter()
+        .filter(|(_, command)| {
+            process_avds(command).is_some_and(|avds| {
+                avds.is_empty()
+                    || avds.iter().any(|avd| {
+                        avd.is_empty()
+                            || targets
+                                .iter()
+                                .any(|target| target.name.eq_ignore_ascii_case(avd))
+                    })
+            })
+        })
+        .map(|(pid, _)| pid.clone())
+        .collect()
+}
+
+fn running_managed_emulators(layout: &Layout) -> io::Result<Vec<String>> {
+    let emulator_dir = layout.sdk.join("emulator");
+    Ok(emulator_pids(&process_table(&emulator_dir)?, &emulator_dir))
+}
+
+fn managed_emulator_processes_in(emulator_dir: &Path) -> io::Result<Vec<(String, String)>> {
+    Ok(emulator_processes(
+        &process_table(emulator_dir)?,
+        emulator_dir,
+    ))
+}
+
+/// One `<pid> <executable path> <arguments>` line per process under `emulator_dir`.
 #[cfg(windows)]
-fn running_managed_emulators_in(emulator_dir: &Path) -> io::Result<Vec<String>> {
+fn process_table(emulator_dir: &Path) -> io::Result<String> {
     let output = Command::new("powershell")
-        .args(["-NoProfile", "-Command", "Get-CimInstance Win32_Process | ForEach-Object { if ($_.ExecutablePath) { \"$($_.ProcessId)|$($_.ExecutablePath)\" } }"])
+        .args(["-NoProfile", "-Command", "Get-CimInstance Win32_Process | ForEach-Object { if ($_.ExecutablePath) { \"$($_.ProcessId)|$($_.ExecutablePath)|$($_.CommandLine)\" } }"])
         .output()?;
     if !output.status.success() {
         return Err(io::Error::other(
             "failed to inspect running Windows processes",
         ));
     }
-    let processes: String = String::from_utf8_lossy(&output.stdout)
+    Ok(String::from_utf8_lossy(&output.stdout)
         .lines()
-        .filter_map(|line| {
-            let (pid, path) = line.split_once('|')?;
-            Path::new(path)
-                .starts_with(emulator_dir)
-                .then(|| format!("{pid} {path}\n"))
-        })
-        .collect();
-    Ok(emulator_pids(&processes, emulator_dir))
+        .filter_map(|line| windows_process_line(line, emulator_dir))
+        .collect())
+}
+
+#[cfg(windows)]
+fn windows_process_line(line: &str, emulator_dir: &Path) -> Option<String> {
+    let (pid, rest) = line.split_once('|')?;
+    let (path, command) = rest.split_once('|').unwrap_or((rest, ""));
+    // Windows paths compare case-insensitively; WMI casing may differ from the layout's.
+    let root = emulator_dir.to_string_lossy();
+    let relative = path.get(root.len()..)?;
+    if !path[..root.len()].eq_ignore_ascii_case(&root)
+        || !(relative.is_empty() || relative.starts_with(['\\', '/']))
+    {
+        return None;
+    }
+    let command = command.trim_start();
+    let arguments = match command.strip_prefix('"') {
+        Some(quoted) => quoted.split_once('"').map_or("", |(_, rest)| rest),
+        None => command
+            .split_once(char::is_whitespace)
+            .map_or("", |(_, rest)| rest),
+    };
+    Some(format!("{pid} {root}{relative} {}\n", arguments.trim()))
 }
 
 #[cfg(unix)]
-fn running_managed_emulators(layout: &Layout) -> io::Result<Vec<String>> {
-    running_managed_emulators_in(&layout.sdk.join("emulator"))
-}
-
-#[cfg(unix)]
-fn running_managed_emulators_in(emulator_dir: &Path) -> io::Result<Vec<String>> {
+fn process_table(_: &Path) -> io::Result<String> {
     let output = Command::new("ps")
-        .args(["-axo", "pid=,command="])
+        .args(["-axww", "-o", "pid=,command="])
         .output()?;
     if !output.status.success() {
         return Err(io::Error::other(
             "failed to inspect running managed Emulator processes",
         ));
     }
-    Ok(emulator_pids(
-        &String::from_utf8_lossy(&output.stdout),
-        emulator_dir,
-    ))
+    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
 }
 
-fn setup(layout: &Layout) -> io::Result<()> {
-    setup::run(layout)
+fn setup(layout: &Layout, request: setup::Request) -> io::Result<()> {
+    setup::run(layout, &request, true)
+}
+
+/// Adds or repairs one managed AVD through the same locked setup path as the CLI.
+pub(crate) fn setup_named(layout: &Layout, name: &str, image: Option<&str>) -> io::Result<()> {
+    setup::run(
+        layout,
+        &setup::Request {
+            name: Some(name.to_owned()),
+            image: image.map(str::to_owned),
+        },
+        false,
+    )
+}
+
+pub(crate) fn configured_images(layout: &Layout) -> io::Result<Vec<(String, bool)>> {
+    let bytes = fs::read(&layout.manifest)?;
+    let manifest: serde_json::Value = serde_json::from_slice(&bytes)
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+    let mut images = std::collections::BTreeSet::new();
+    if let Some(image) = manifest
+        .get("system_image")
+        .and_then(serde_json::Value::as_str)
+    {
+        images.insert(image.to_owned());
+    }
+    if let Some(values) = manifest
+        .get("avd_images")
+        .and_then(serde_json::Value::as_object)
+    {
+        values
+            .values()
+            .filter_map(serde_json::Value::as_str)
+            .for_each(|image| {
+                images.insert(image.to_owned());
+            });
+    }
+    images
+        .into_iter()
+        .map(|image| {
+            if !setup::valid_host_image(&image)? {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "managed manifest contains an ineligible system image",
+                ));
+            }
+            let installed = setup::package_installed(layout, &image)?;
+            Ok((image, installed))
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -1003,9 +1458,132 @@ mod tests {
         fn console_avd_name(&self, _: u16) -> io::Result<String> {
             unreachable!()
         }
-        fn managed_emulator_pids(&self, _: &Path) -> io::Result<Vec<String>> {
-            Ok(vec!["1234".into()])
+        fn managed_emulator_processes(&self, _: &Path) -> io::Result<Vec<(String, String)>> {
+            Ok(vec![("1234".into(), "/qemu-system-aarch64".into())])
         }
+    }
+
+    struct Processes(Vec<(&'static str, &'static str)>);
+    impl ClearOps for Processes {
+        fn console_owner(&self, _: u16) -> io::Result<Option<u32>> {
+            Ok(None)
+        }
+        fn console_avd_name(&self, _: u16) -> io::Result<String> {
+            unreachable!()
+        }
+        fn managed_emulator_processes(&self, _: &Path) -> io::Result<Vec<(String, String)>> {
+            Ok(self
+                .0
+                .iter()
+                .map(|(pid, command)| ((*pid).into(), (*command).into()))
+                .collect())
+        }
+    }
+
+    #[test]
+    fn per_avd_check_ignores_other_avds_and_shared_helpers_but_fails_closed() {
+        let layout = clear_fixture(&["Alpha", "Beta"]);
+        let alpha = plan_clear(&layout, Some("Alpha")).unwrap();
+        let other = Processes(vec![
+            (
+                "10",
+                "/qemu/darwin-aarch64/qemu-system-aarch64 -netdelay none -avd Beta -port 5556",
+            ),
+            ("11", "/emulator @Beta -no-window"),
+            ("12", "/netsimd/netsimd --no-cli-ui"),
+            ("13", "\\crashpad_handler.exe --database=x"),
+        ]);
+        assert!(alpha.check_running(&other).is_ok());
+        for (command, pid) in [
+            ("/qemu/darwin-aarch64/qemu-system-aarch64 -avd alpha", "20"),
+            ("/emulator @Alpha", "20"),
+            ("\\emulator.exe @\"Alpha\"", "20"),
+            ("\\emulator.exe -avd \"ALPHA\"", "20"),
+            ("/qemu-img convert x y", "20"),
+            ("/emulator -avd", "20"),
+        ] {
+            let error = alpha
+                .check_running(&Processes(vec![("20", command)]))
+                .unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::PermissionDenied, "{command}");
+            assert!(error.to_string().contains(pid));
+        }
+        let all = plan_clear(&layout, None).unwrap();
+        assert!(all.check_running(&other).is_err());
+        assert!(all.only("Alpha").check_running(&other).is_ok());
+        fs::remove_dir_all(layout.root).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_process_line_keeps_arguments_only_for_managed_executables() {
+        let dir = Path::new(r"C:\sdk\emulator");
+        assert_eq!(
+            windows_process_line(
+                r#"7|C:\sdk\emulator\qemu\windows-x86_64\qemu-system-x86_64.exe|"C:\sdk\emulator\qemu\windows-x86_64\qemu-system-x86_64.exe" -avd Beta"#,
+                dir
+            )
+            .unwrap(),
+            "7 C:\\sdk\\emulator\\qemu\\windows-x86_64\\qemu-system-x86_64.exe -avd Beta\n"
+        );
+        assert_eq!(
+            windows_process_line(r"8|C:\sdk\emulator\emulator.exe|", dir).unwrap(),
+            "8 C:\\sdk\\emulator\\emulator.exe \n"
+        );
+        assert!(windows_process_line(r"9|C:\other\emulator.exe|x -avd Beta", dir).is_none());
+        assert!(windows_process_line(r"9|C:\sdk\emulator2\x.exe|x -avd Beta", dir).is_none());
+        assert_eq!(
+            windows_process_line(r"10|c:\SDK\Emulator\emulator.exe|emulator.exe @Beta", dir)
+                .unwrap(),
+            "10 C:\\sdk\\emulator\\emulator.exe @Beta\n"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn lock_open_never_follows_symlinks_and_detects_swapped_lock_files() {
+        let layout = clear_fixture(&["Alpha"]);
+        fs::create_dir_all(&layout.root).unwrap();
+        let outside = layout.root.join("outside");
+        let link = layout.root.join("link.lock");
+        std::os::unix::fs::symlink(&outside, &link).unwrap();
+        assert!(open_lock_no_follow(&link).is_err());
+        assert!(!outside.exists());
+        assert!(lock_file(&link, "busy").is_err());
+
+        let path = layout.root.join("swap.lock");
+        let file = open_lock_no_follow(&path).unwrap();
+        verify_lock_identity(&path, &file).unwrap();
+        fs::rename(&path, layout.root.join("moved.lock")).unwrap();
+        fs::write(&path, b"").unwrap();
+        assert_eq!(
+            verify_lock_identity(&path, &file).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+        fs::remove_file(&path).unwrap();
+        std::os::unix::fs::symlink(layout.root.join("moved.lock"), &path).unwrap();
+        assert!(verify_lock_identity(&path, &file).is_err());
+        fs::remove_dir_all(layout.root).unwrap();
+    }
+
+    #[test]
+    fn avd_lock_is_exclusive_per_name_and_case_insensitive() {
+        let layout = clear_fixture(&["Alpha", "Beta"]);
+        let held = lock_avd(&layout, "Alpha").unwrap();
+        assert_eq!(
+            lock_avd(&layout, "ALPHA").unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+        let plan = plan_clear(&layout, Some("Alpha")).unwrap();
+        assert_eq!(
+            plan.begin_targets().err().unwrap().kind(),
+            io::ErrorKind::WouldBlock
+        );
+        let beta = lock_avd(&layout, "Beta").unwrap();
+        drop(held);
+        assert_eq!(plan.begin_targets().unwrap().len(), 1);
+        drop(beta);
+        fs::remove_dir_all(layout.root).unwrap();
     }
 
     struct OneConsole {
@@ -1094,6 +1672,22 @@ mod tests {
             PathBuf::from("/Users/test/.emutrim")
         );
         assert!(Layout::resolve_from(|_| None, PathBuf::from("/cwd"), false).is_err());
+    }
+
+    #[test]
+    fn clean_reports_absent_environment_instead_of_removal() {
+        let plan = |exists, blocker: Option<&str>| ManagedCleanPlan {
+            path: PathBuf::from("/x/managed"),
+            exists,
+            size: Some(0),
+            blocker: blocker.map(Into::into),
+        };
+        assert_eq!(
+            clean_summary(&plan(false, None)),
+            "managed environment already absent: /x/managed"
+        );
+        assert!(clean_summary(&plan(true, None)).starts_with("would remove"));
+        assert!(clean_summary(&plan(false, Some("inaccessible"))).starts_with("would remove"));
     }
 
     #[test]
@@ -1202,6 +1796,122 @@ mod tests {
             ),
             ["14454"]
         );
+    }
+
+    #[test]
+    fn clear_fails_closed_when_manifest_changes_or_is_locked() {
+        let layout = clear_fixture(&["Alpha", "Beta"]);
+        let plan = plan_clear(&layout, Some("Alpha")).unwrap();
+        let mut changed: serde_json::Value =
+            serde_json::from_slice(&fs::read(&layout.manifest).unwrap()).unwrap();
+        changed["avds"] = serde_json::json!(["Alpha", "Beta", "Gamma"]);
+        fs::write(&layout.manifest, serde_json::to_vec(&changed).unwrap()).unwrap();
+        let error = plan.execute_with(&NoConsoles).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
+        assert!(layout.avd.join("Alpha.avd/userdata.img").exists());
+
+        let plan = plan_clear(&layout, Some("Alpha")).unwrap();
+        let held = lock_manifest(&layout).unwrap();
+        assert_eq!(
+            lock_manifest(&layout).unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+        let error = plan.clone().execute_with(&NoConsoles).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
+        assert!(layout.avd.join("Alpha.avd/userdata.img").exists());
+        drop(held);
+        plan.execute_with(&NoConsoles).unwrap();
+        let manifest: serde_json::Value =
+            serde_json::from_slice(&fs::read(&layout.manifest).unwrap()).unwrap();
+        assert_eq!(manifest["avds"], serde_json::json!(["Beta", "Gamma"]));
+        assert!(layout.avd.join("Beta.avd/userdata.img").exists());
+        fs::remove_dir_all(layout.root).unwrap();
+    }
+
+    #[test]
+    fn clean_holds_the_root_lock_through_deletion() {
+        let layout = clear_fixture(&["Alpha"]);
+        let held = lock_manifest(&layout).unwrap();
+        // Read-only planning (dashboard) never takes the lock, so it cannot make setup busy.
+        assert!(plan_managed_clean_with(&layout, |_| Ok(Vec::new()))
+            .blocker
+            .is_none());
+        assert!(!layout
+            .root
+            .join("managed.lock")
+            .starts_with(&layout.managed));
+        let error = clean_with(&layout, true, |_| Ok(Vec::new())).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+        assert!(error.to_string().contains("busy"), "{error}");
+        assert!(layout.avd.join("Alpha.avd/userdata.img").exists());
+        drop(held);
+
+        // A managed start holding its AVD lock blocks clean.
+        let starting = lock_avd(&layout, "alpha").unwrap();
+        let error = clean_with(&layout, true, |_| Ok(Vec::new())).unwrap_err();
+        assert!(error.to_string().contains("managed AVD busy"), "{error}");
+        assert!(layout.avd.join("Alpha.avd/userdata.img").exists());
+        drop(starting);
+
+        // Setup, clear or a managed start beginning while clean runs sees the locks.
+        clean_with(&layout, true, |layout| {
+            assert_eq!(
+                lock_manifest(layout).unwrap_err().kind(),
+                io::ErrorKind::WouldBlock
+            );
+            assert_eq!(
+                lock_avd(layout, "Alpha").unwrap_err().kind(),
+                io::ErrorKind::WouldBlock
+            );
+            Ok(Vec::new())
+        })
+        .unwrap();
+        assert!(!layout.managed.exists());
+        lock_manifest(&layout).unwrap();
+        fs::remove_dir_all(layout.root).unwrap();
+    }
+
+    #[test]
+    fn clearing_one_avd_drops_only_its_image_entry() {
+        let layout = clear_fixture(&["Alpha", "Beta"]);
+        let mut manifest: serde_json::Value =
+            serde_json::from_slice(&fs::read(&layout.manifest).unwrap()).unwrap();
+        manifest["avd_images"] = serde_json::json!({"Alpha": "a", "Beta": "b"});
+        fs::write(&layout.manifest, serde_json::to_vec(&manifest).unwrap()).unwrap();
+        plan_clear(&layout, Some("Alpha"))
+            .unwrap()
+            .execute_with(&NoConsoles)
+            .unwrap();
+        let manifest: serde_json::Value =
+            serde_json::from_slice(&fs::read(&layout.manifest).unwrap()).unwrap();
+        assert_eq!(manifest["avds"], serde_json::json!(["Beta"]));
+        assert_eq!(manifest["avd_images"], serde_json::json!({"Beta": "b"}));
+        assert!(layout.avd.join("Beta.avd/userdata.img").exists());
+        fs::remove_dir_all(layout.root).unwrap();
+    }
+
+    #[test]
+    fn setup_arguments_accept_an_optional_name_and_image() {
+        let parse = |args: &[&str]| {
+            parse_setup(&args.iter().map(|arg| (*arg).to_owned()).collect::<Vec<_>>())
+        };
+        let request = parse(&[]).unwrap();
+        assert!(request.name.is_none() && request.image.is_none());
+        let request = parse(&[
+            "Second",
+            "--image=system-images;android-37.0;google_apis;arm64-v8a",
+        ])
+        .unwrap();
+        assert_eq!(request.name.as_deref(), Some("Second"));
+        assert!(request.image.is_some());
+        for bad in [
+            &["A", "B"][..],
+            &["--image="],
+            &["--yes"],
+            &["--image=a", "--image=b"],
+        ] {
+            assert!(parse(bad).is_err(), "{bad:?}");
+        }
     }
 
     #[test]
@@ -1428,6 +2138,28 @@ mod tests {
             io::ErrorKind::NotFound
         );
         fs::remove_dir_all(layout.root).unwrap();
+    }
+
+    #[test]
+    fn windows_reserved_device_names_are_refused_only_on_windows() {
+        for reserved in [
+            "CON", "prn", "Aux.avd", "nul", "COM1", "com9.x", "LPT1", "lpt9",
+        ] {
+            assert!(is_windows_reserved_device_name(reserved), "{reserved}");
+            assert_eq!(safe_avd_name(reserved), !cfg!(windows), "{reserved}");
+        }
+        for allowed in [
+            "CONSOLE",
+            "COM",
+            "COM0",
+            "COM10",
+            "LPT0",
+            "Pixel_CON",
+            "AUXX",
+        ] {
+            assert!(!is_windows_reserved_device_name(allowed), "{allowed}");
+            assert!(safe_avd_name(allowed), "{allowed}");
+        }
     }
 
     #[test]

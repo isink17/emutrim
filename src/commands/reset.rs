@@ -4,11 +4,51 @@ use crate::managed::{self, ClearTarget, Layout};
 use crate::{platform, slim};
 use std::io;
 
-const USAGE: &str = "usage: emutrim reset <AVD_NAME> [--yes]";
+const USAGE: &str = "usage: emutrim reset <AVD_NAME> [--yes] [--reservation-port=N]";
 
 pub fn run(args: Vec<String>) -> io::Result<()> {
-    let (name, yes) = parse_args(&args)?;
+    let (name, yes, reservation_port) = parse_args(&args)?;
+    if yes {
+        return Ok(crate::control::reset(
+            name,
+            reservation_port,
+            &lifecycle::print_progress,
+        )?);
+    }
+    reset_avd(name, false, reservation_port, &lifecycle::print_progress)
+}
+
+/// Reset shared by the CLI and the fleet control API; without `yes` it only validates and
+/// prints the plan. A confirmed reset is recorded as the AVD's operation.
+pub(crate) fn reset_avd(
+    name: &str,
+    yes: bool,
+    reservation_port: Option<u16>,
+    progress: lifecycle::Sink<'_>,
+) -> io::Result<()> {
     let layout = Layout::resolve()?;
+    if !yes {
+        let _lock = managed::lock_avd(&layout, name)?;
+        return reset_locked(&layout, name, false, reservation_port, progress);
+    }
+    let operation = managed::operation::begin(&layout, name, managed::operation::Operation::Reset)?;
+    operation.finish(reset_locked(
+        &layout,
+        name,
+        true,
+        reservation_port,
+        progress,
+    ))
+}
+
+fn reset_locked(
+    layout: &Layout,
+    name: &str,
+    yes: bool,
+    reservation_port: Option<u16>,
+    progress: lifecycle::Sink<'_>,
+) -> io::Result<()> {
+    let layout = layout.clone();
     let pending = managed::reset::validate_named(&layout, name)?;
     let target = managed::resolve_managed_avd(&layout, name).map_err(|error| {
         if pending {
@@ -45,29 +85,46 @@ pub fn run(args: Vec<String>) -> io::Result<()> {
     }
     #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
     avd::available_console_port()?;
-    print_plan(name);
+    progress(lifecycle::Progress::ResetPlan { avd: name });
     if !yes {
         println!("No changes made. Re-run with --yes to reset.");
         return Ok(());
     }
     if pending {
-        println!("retrying pending reset for {name}");
+        progress(lifecycle::Progress::RetryingPendingReset { avd: name });
     }
+    let _launch_slot = managed::fleet::admit(&layout, name)?;
     execute_reset(
         &target,
         &SystemResetOps {
             layout: &layout,
             target: &target,
+            reservation_port,
+            progress,
         },
+        progress,
     )
 }
 
-fn parse_args(args: &[String]) -> io::Result<(&str, bool)> {
-    match args {
-        [name] if safe_cli_name(name) => Ok((name, false)),
-        [name, yes] if safe_cli_name(name) && yes == "--yes" => Ok((name, true)),
-        _ => Err(io::Error::new(io::ErrorKind::InvalidInput, USAGE)),
+fn parse_args(args: &[String]) -> io::Result<(&str, bool, Option<u16>)> {
+    let usage = || io::Error::new(io::ErrorKind::InvalidInput, USAGE);
+    let (mut name, mut yes, mut port) = (None, false, None);
+    for arg in args {
+        if arg == "--yes" && !yes {
+            yes = true;
+        } else if let Some(value) = arg.strip_prefix("--reservation-port=") {
+            let value: u16 = value.parse().map_err(|_| usage())?;
+            if port.is_some() || !crate::reservation_schema::valid_port(value) {
+                return Err(usage());
+            }
+            port = Some(value);
+        } else if name.is_none() && safe_cli_name(arg) {
+            name = Some(arg.as_str());
+        } else {
+            return Err(usage());
+        }
     }
+    Ok((name.ok_or_else(usage)?, yes, port))
 }
 
 fn safe_cli_name(name: &str) -> bool {
@@ -80,14 +137,6 @@ fn safe_cli_name(name: &str) -> bool {
             .all(|byte| byte.is_ascii_alphanumeric() || b"._-".contains(&byte))
 }
 
-fn print_plan(name: &str) {
-    println!("Reset plan for managed AVD {name:?}:");
-    println!("  preserve AVD definition, managed SDK/system image, and SD-card image");
-    println!("  launch with -wipe-data -no-snapshot-load");
-    println!("  wait for verified boot; prove EmuTrim guest state is absent");
-    println!("  stop exact emulator and leave AVD stopped");
-}
-
 trait ResetOps {
     fn persist_marker(&self) -> io::Result<()>;
     fn launch(&self) -> io::Result<VerifiedEmulator>;
@@ -96,7 +145,11 @@ trait ResetOps {
     fn clear_marker(&self) -> io::Result<()>;
 }
 
-fn execute_reset(target: &ClearTarget, ops: &impl ResetOps) -> io::Result<()> {
+fn execute_reset(
+    target: &ClearTarget,
+    ops: &impl ResetOps,
+    progress: lifecycle::Sink<'_>,
+) -> io::Result<()> {
     ops.persist_marker()?;
     let launched = ops.launch()?;
     if launched.name != target.name() || avd::console_port(&launched.serial) != Some(launched.port)
@@ -114,13 +167,17 @@ fn execute_reset(target: &ClearTarget, ops: &impl ResetOps) -> io::Result<()> {
     }
     ops.stop(&launched)?;
     ops.clear_marker()?;
-    println!("reset complete; {name} is stopped", name = launched.name);
+    progress(lifecycle::Progress::ResetComplete {
+        avd: &launched.name,
+    });
     Ok(())
 }
 
 struct SystemResetOps<'a> {
     layout: &'a Layout,
     target: &'a ClearTarget,
+    reservation_port: Option<u16>,
+    progress: lifecycle::Sink<'a>,
 }
 
 impl ResetOps for SystemResetOps<'_> {
@@ -131,11 +188,16 @@ impl ResetOps for SystemResetOps<'_> {
         lifecycle::launch_and_wait(
             self.target.name().as_str(),
             None,
-            SnapshotMode::Reset,
-            false,
-            true,
-            true,
-            false,
+            lifecycle::LaunchOptions {
+                progress: self.progress,
+                snapshot: SnapshotMode::Reset,
+                headless: false,
+                managed: true,
+                verify_process: true,
+                timings: false,
+                reservation_port: self.reservation_port,
+                reservation_sha256: None,
+            },
         )
     }
     fn guest_state_absent(&self, serial: &str) -> io::Result<bool> {
@@ -277,13 +339,34 @@ mod tests {
 
     #[test]
     fn reset_arguments_require_one_safe_name_and_optional_yes() {
-        assert_eq!(parse_args(&["Pixel_9".into()]).unwrap(), ("Pixel_9", false));
+        assert_eq!(
+            parse_args(&["Pixel_9".into()]).unwrap(),
+            ("Pixel_9", false, None)
+        );
         assert_eq!(
             parse_args(&["Pixel_9".into(), "--yes".into()]).unwrap(),
-            ("Pixel_9", true)
+            ("Pixel_9", true, None)
+        );
+        assert_eq!(
+            parse_args(&[
+                "Pixel_9".into(),
+                "--reservation-port=5574".into(),
+                "--yes".into()
+            ])
+            .unwrap(),
+            ("Pixel_9", true, Some(5574))
         );
         for args in [
             vec![],
+            vec!["Pixel_9".into(), "--yes".into(), "--yes".into()],
+            vec!["Pixel_9".into(), "--reservation-port=5575".into()],
+            vec!["Pixel_9".into(), "--reservation-port=1".into()],
+            vec!["Pixel_9".into(), "--reservation-port=x".into()],
+            vec![
+                "Pixel_9".into(),
+                "--reservation-port=5574".into(),
+                "--reservation-port=5576".into(),
+            ],
             vec!["../external".into(), "--yes".into()],
             vec!["Pixel_9".into(), "--force".into()],
             vec!["A".into(), "B".into()],
@@ -296,7 +379,7 @@ mod tests {
     fn marker_failure_prevents_any_launch() {
         let (layout, target) = fixture();
         let ops = fake(Some("marker"), true);
-        assert!(execute_reset(&target, &ops).is_err());
+        assert!(execute_reset(&target, &ops, &|_| {}).is_err());
         assert_eq!(*ops.events.borrow(), ["marker"]);
         assert!(!ops.marker.get());
         fs::remove_dir_all(layout.root).unwrap();
@@ -306,7 +389,7 @@ mod tests {
     fn reset_clears_marker_only_after_state_proof_and_exact_stop() {
         let (layout, target) = fixture();
         let ops = fake(None, true);
-        assert!(execute_reset(&target, &ops).is_ok());
+        assert!(execute_reset(&target, &ops, &|_| {}).is_ok());
         assert_eq!(
             *ops.events.borrow(),
             ["marker", "launch", "state", "stop", "clear"]
@@ -320,7 +403,7 @@ mod tests {
         let (layout, target) = fixture();
         let mut ops = fake(None, true);
         ops.launch_name = "Other";
-        assert!(execute_reset(&target, &ops).is_err());
+        assert!(execute_reset(&target, &ops, &|_| {}).is_err());
         assert_eq!(*ops.events.borrow(), ["marker", "launch"]);
         assert!(ops.marker.get());
         fs::remove_dir_all(layout.root).unwrap();
@@ -355,7 +438,7 @@ mod tests {
         ] {
             let (layout, target) = fixture();
             let ops = fake(fail, state_absent);
-            assert!(execute_reset(&target, &ops).is_err());
+            assert!(execute_reset(&target, &ops, &|_| {}).is_err());
             assert_eq!(*ops.events.borrow(), expected);
             assert!(ops.marker.get());
             fs::remove_dir_all(layout.root).unwrap();

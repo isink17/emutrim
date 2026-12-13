@@ -202,6 +202,14 @@ pub(crate) fn refuse_for_name(markers: &[PendingReset], name: &str) -> io::Resul
     Ok(())
 }
 
+/// Names of AVDs with a validated pending reset marker.
+pub(crate) fn pending_names(layout: &Layout) -> io::Result<Vec<String>> {
+    Ok(read_all(layout)?
+        .into_iter()
+        .map(|marker| marker.avd_name)
+        .collect())
+}
+
 fn read_all(layout: &Layout) -> io::Result<Vec<PendingReset>> {
     let directory = marker_directory(layout, false)?;
     let Some(directory) = directory else {

@@ -1,0 +1,47 @@
+name: npm package
+
+on:
+  pull_request:
+    branches:
+      - master
+      - 'release/**'
+    paths:
+      - 'npm/**'
+      - '.github/workflows/npm-package.yml'
+      - '.github/scripts/**'
+  push:
+    branches: [master]
+    paths:
+      - 'npm/**'
+      - '.github/workflows/npm-package.yml'
+      - '.github/scripts/**'
+
+permissions:
+  contents: read
+
+jobs:
+  package:
+    name: npm package smoke (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Test release artifact verification
+        if: runner.os == 'Linux'
+        run: bash .github/scripts/test-stage-npm-release-artifacts.sh
+      - name: Validate package version
+        run: node npm/test/check-version.js
+      - name: Test platform launcher
+        run: node npm/test/smoke.js
+      - name: Pack without publishing (Windows)
+        if: runner.os == 'Windows'
+        run: npm pack ./npm --pack-destination $env:RUNNER_TEMP
+      - name: Pack without publishing (Unix)
+        if: runner.os != 'Windows'
+        run: npm pack ./npm --pack-destination "$RUNNER_TEMP"

@@ -3,9 +3,15 @@
 
 use crate::reservation_schema::{Record, State};
 use serde::Serialize;
-#[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+#[cfg(not(any(windows, all(target_os = "macos", target_arch = "aarch64"))))]
 use std::io;
 use std::path::PathBuf;
+
+mod recovery;
+#[allow(unused_imports)]
+pub(crate) use recovery::{
+    validate as validate_recovery, Evidence as RecoveryEvidence, OriginalIdentity,
+};
 
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 #[path = "observer_macos.rs"]
@@ -13,8 +19,13 @@ mod macos;
 
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 pub(crate) use macos::inspect;
+#[cfg(all(test, target_os = "macos", target_arch = "aarch64"))]
+pub(crate) use macos::inspect_at;
 
-#[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+#[cfg(windows)]
+pub(crate) use crate::reservation_acquisition::inspect_windows as inspect;
+
+#[cfg(not(any(windows, all(target_os = "macos", target_arch = "aarch64"))))]
 pub(crate) fn inspect() -> io::Result<Vec<ReservationInfo>> {
     Err(io::Error::new(
         io::ErrorKind::Unsupported,
@@ -51,13 +62,14 @@ pub(crate) fn inventory_items(records: Vec<ReservationInfo>) -> Vec<InventoryIte
             let (state, schema_version, avd_name, avd_path, quarantined) = match item.record {
                 Some(record) => (
                     match (record.state, record.avd.is_none()) {
-                        (State::SafeAbort, true) => "unknown",
+                        (State::SafeAbort, true) => "unused",
                         (State::Reserved, _) => "reserved",
                         (State::SocketsConfirmed, _) => "sockets-confirmed",
                         (State::LaunchIntent, _) => "launch-intent",
                         (State::SpawnedUnverified, _) => "spawned-unverified",
                         (State::VerifiedActive, _) => "verified-active",
                         (State::SafeAbort, false) => "safe-abort",
+                        (State::Retired, _) => "retired",
                         (State::Quarantined, _) => "quarantined",
                     }
                     .into(),
