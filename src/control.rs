@@ -652,8 +652,6 @@ pub(crate) struct Started {
     pub guest: &'static str,
 }
 
-// ponytail: no in-tree caller until the dashboard wires its controls.
-#[allow(dead_code)]
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 pub(crate) struct Stopped {
     pub avd: String,
@@ -723,8 +721,6 @@ pub(crate) fn authorize_operation(name: &str, operation: Control) -> Result<(), 
     }
 }
 
-// ponytail: no in-tree caller until the dashboard wires its controls.
-#[allow(dead_code)]
 pub(crate) fn start(
     options: &crate::StartArgs,
     progress: Sink<'_>,
@@ -746,15 +742,11 @@ fn started(options: &crate::StartArgs, report: crate::StartReport) -> Started {
     }
 }
 
-// ponytail: no in-tree caller until the dashboard wires its controls.
-#[allow(dead_code)]
 pub(crate) fn stop(name: &str) -> Result<Stopped, ControlError> {
     require_managed(&Layout::resolve()?, name, &external_names())?;
     Ok(stopped(name, crate::commands::stop::stop_avd(name)?))
 }
 
-// ponytail: no in-tree caller until the dashboard wires its controls.
-#[allow(dead_code)]
 fn stopped(name: &str, outcome: crate::commands::stop::StopOutcome) -> Stopped {
     Stopped {
         avd: name.to_owned(),
@@ -809,8 +801,6 @@ pub(crate) fn reset(
     )?)
 }
 
-// ponytail: no in-tree caller until the dashboard wires its controls.
-#[allow(dead_code)]
 /// Confirmed clear of one stopped managed AVD's resources.
 pub(crate) fn clear(name: &str) -> Result<(), ControlError> {
     let layout = Layout::resolve()?;
