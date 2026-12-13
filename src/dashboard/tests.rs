@@ -349,7 +349,12 @@ fn stale_errors_and_missing_snapshot_are_visible() {
     assert!(failed.contains("Fleet status unavailable."));
     assert!(failed.contains("managed root &lt;unreadable&gt;"));
 
-    assert!(render(None, Instant::now(), 0).contains("Collecting the first observation"));
+    let collecting = render(None, Instant::now(), 0);
+    assert!(collecting.contains("Collecting the first observation"));
+    assert!(collecting.contains("data-card=\"Concurrency\""));
+    assert!(collecting.contains("data-live-rows"));
+    assert!(collecting.contains("data-add-dialog"));
+    assert!(collecting.contains("data-confirm-dialog"));
 }
 
 #[test]
@@ -435,6 +440,9 @@ fn server_routes_only_loopback_get_requests() {
     assert!(api.contains("200 OK") && api.contains("application/json"));
     let inventory = get("/inventory", "localhost");
     assert!(inventory.contains("200 OK") && inventory.contains("Port Reservations"));
+    assert!(inventory.contains("<link rel=\"stylesheet\" href=\"/dashboard.css\">"));
+    assert!(inventory.contains("<script src=\"/dashboard.js\" defer></script>"));
+    assert!(!inventory.contains("<style>") && !inventory.contains("style=\""));
     assert!(get("/other", "localhost").contains("404 Not Found"));
     assert!(get("/", "attacker.example").contains("403 Forbidden"));
     assert!(
