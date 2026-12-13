@@ -1332,19 +1332,19 @@ fn respond(
     let body_too_large = content_length > 16 * 1024;
     let request_line = header_text.lines().next().unwrap_or("");
     let mut request_parts = request_line.split_whitespace();
-    let request_method = request_parts.next().unwrap_or("");
-    let request_path = request_parts.next().unwrap_or("");
+    let method = request_parts.next().unwrap_or("");
+    let path = request_parts.next().unwrap_or("");
+    let version = request_parts.next().unwrap_or("");
     let request_host = hosts.first().copied().unwrap_or("");
     let request_origin = origins.first().copied().unwrap_or("");
     let request_csrf = csrf_tokens.first().copied();
-    let request_mutation = (request_path.starts_with("/api/instances/")
-        && request_path.ends_with("/operations"))
-        || request_path == "/api/managed/avds";
+    let request_mutation = (path.starts_with("/api/instances/") && path.ends_with("/operations"))
+        || path == "/api/managed/avds";
     let csrf_valid = csrf_token().is_some_and(|token| request_csrf == Some(token));
     let body_authorized = matches!(
         request_host,
         "127.0.0.1" | "127.0.0.1:8765" | "localhost" | "localhost:8765"
-    ) && (request_method == "GET"
+    ) && (method == "GET"
         || !request_mutation
         || ((request_origin == "http://127.0.0.1:8765"
             && matches!(request_host, "127.0.0.1" | "127.0.0.1:8765"))
@@ -1373,36 +1373,7 @@ fn respond(
         body.extend_from_slice(&chunk[..read]);
     }
     let body_truncated = header_valid && body.len() < content_length;
-    let text = header_text;
-    let line = text.lines().next().unwrap_or("");
-    let host = text
-        .lines()
-        .skip(1)
-        .find_map(|line| {
-            let (name, value) = line.split_once(':')?;
-            name.eq_ignore_ascii_case("host").then(|| value.trim())
-        })
-        .unwrap_or("");
-    let mut parts = line.split_whitespace();
-    let method = parts.next().unwrap_or("");
-    let path = parts.next().unwrap_or("");
-    let version = parts.next().unwrap_or("");
     let plain = "text/plain; charset=utf-8";
-    let origin = origins.first().copied().unwrap_or("");
-    let valid_host = matches!(
-        host,
-        "127.0.0.1" | "127.0.0.1:8765" | "localhost" | "localhost:8765"
-    );
-    let mutation_path = (path.starts_with("/api/instances/") && path.ends_with("/operations"))
-        || path == "/api/managed/avds";
-    let secure_headers = valid_host
-        && (method == "GET"
-            || !mutation_path
-            || (((origin == "http://127.0.0.1:8765"
-                && matches!(host, "127.0.0.1" | "127.0.0.1:8765"))
-                || (origin == "http://localhost:8765"
-                    && matches!(host, "localhost" | "localhost:8765")))
-                && csrf_valid));
     let (status, content_type, body) = if !complete || !matches!(version, "HTTP/1.0" | "HTTP/1.1") {
         ("400 Bad Request", plain, "Bad request".to_owned())
     } else if framing_error {
@@ -1429,7 +1400,7 @@ fn respond(
             plain,
             "Method not allowed".to_owned(),
         )
-    } else if !secure_headers {
+    } else if !body_authorized {
         ("403 Forbidden", plain, "Forbidden".to_owned())
     } else {
         match (method, path) {
@@ -1503,7 +1474,7 @@ fn respond(
                 if operation_path.starts_with("/api/instances/")
                     && operation_path.ends_with("/operations") =>
             {
-                if !secure_headers || content_type != Some("application/json") {
+                if !body_authorized || content_type != Some("application/json") {
                     (
                         "403 Forbidden",
                         "application/json",
